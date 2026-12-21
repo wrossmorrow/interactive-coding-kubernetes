@@ -102,6 +102,21 @@ const T = {
 };
 let bashSeq = 0;
 let resyncing = null;
+// Issue #770: transcript rebuilds (the per-flush automated session_updated
+// refresh, resync) destroy the DOM and drop the .open class the user toggled
+// on thought/tool cells. openCellKeys remembers open cells across rebuilds,
+// keyed by stable ids (tool-call id; msgKey + content index for finalized
+// thinking). The ids are only stable WITHIN a session (tool-call ids like
+// "call_1" are sequential per provider), so selectSession() clears the set on
+// a session switch — otherwise a cell expanded in one session would auto-expand
+// its same-id twin in another, and the set would grow without bound.
+const openCellKeys = new Set();
+function syncOpenCell(node, key) {
+  node.classList.toggle("open");
+  if (!key) return;
+  if (node.classList.contains("open")) openCellKeys.add(key);
+  else openCellKeys.delete(key);
+}
 
 function sessionAPI(path) {
   return `/s/${encodeURIComponent(H.currentId)}${path}`;
@@ -408,7 +423,10 @@ function thinkingBlock(parent) {
   copy.hidden = true;
   head.append(label, copy);
   b.el.append(head, body);
-  head.addEventListener("click", () => b.el.classList.toggle("open"));
+  // Issue #770: finalizeAssistant assigns b.key (msgKey + content index) on
+  // finalized cells, so the remembered open state survives transcript
+  // rebuilds.
+  head.addEventListener("click", () => syncOpenCell(b.el, b.key));
   b.paint = () => {
     const n = b.text.length;
     label.textContent = `∴ ${b.live ? "thinking…" : "thought"}  ${n ? fmtNum(n) + " chars" : ""}`;
@@ -505,9 +523,13 @@ function toolView(id, name, args, opts = {}) {
   argsHead.append(el("span", "tool-args-label", "args"), argsCopy);
   const argsBlock = el("div", "tool-args");
   argsBlock.append(argsHead, argsPre);
+  t.body = body; // issue #770: scroll-offset preservation across rebuilds
   t.el.append(head, tail, argsBlock, body);
   t.paintArgs = () => { argsPre.textContent = fullArgsText(t); };
-  head.addEventListener("click", () => t.el.classList.toggle("open"));
+  // Issue #770: the tool-call id is a stable key, so an expanded cell stays
+  // expanded across automated-transcript rebuilds.
+  head.addEventListener("click", () => syncOpenCell(t.el, t.id));
+  if (openCellKeys.has(id)) t.el.classList.add("open");
   // Issue #402: refresh only the meta span. The 500ms running tick uses this
   // instead of full paint(): rebuilding the body DOM twice a second would
   // reset .tool-body pre scrollTop and destroy text selection while a tool's
@@ -564,6 +586,10 @@ function finalizeAssistant(v, m) {
       b = keep.get(i)?.kind === "thinking" ? keep.get(i) : thinkingBlock(v.el);
       v.el.append(b.el);
       b.text = c.thinking || ""; b.live = false; b.paint();
+      // Issue #770: stable key (message key + content index) so the
+      // remembered open state survives transcript rebuilds.
+      b.key = msgKey(m) + "#" + i;
+      if (openCellKeys.has(b.key)) b.el.classList.add("open");
       if (!b.text.trim()) b.el.remove();
     } else if (c.type === "toolCall") {
       b = T.tools.get(c.id) || toolView(c.id, c.name, c.arguments);
@@ -1213,6 +1239,10 @@ async function selectSession(id, force = false, claim = null) {
   if (!force && H.currentId === id && H.es) return;
   disconnectSessionES();
   hideProvisionBanner();
+  // A genuine session switch drops the open-cell memory (bare ids are only
+  // unique per session); re-selecting the same session keeps it, so
+  // same-session transcript rebuilds still preserve open state.
+  if (H.currentId !== id) openCellKeys.clear();
   H.currentId = id;
   location.hash = "s/" + id;
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
@@ -1525,14 +1555,43 @@ function showArchiveBanner(meta) {
   }
 }
 
+// Issue #770: message count of the last full-snapshot render per session,
+// recorded by renderTranscriptMessages. refreshAutomatedTranscript uses it
+// to skip a rebuild whose archive snapshot is strictly SHORTER than the
+// rendered view: the archived JSONL can lag the live render by a flush, and
+// a staler shorter snapshot must not regress the transcript.
+const renderedTranscriptCounts = new Map();
+
+// firstPre returns the first <pre> child of a container (tool-body output).
+function firstPre(container) {
+  if (!container) return null;
+  for (const c of container.children) if (c && c.tagName === "PRE") return c;
+  return null;
+}
+
 // renderTranscriptMessages repaints the transcript from `msgs`. History push
 // side effects (S.history) are rolled back so repeated refreshes of a live
 // session do not accumulate duplicate entries.
 function renderTranscriptMessages(msgs) {
+  renderedTranscriptCounts.set(H.currentId, msgs.length);
+  // Issue #770: preserve per-tool-body scroll offsets across the rebuild so
+  // an open output pane does not jump back to the top on each refresh.
+  const savedScroll = new Map();
+  for (const [id, t] of T.tools) {
+    const pre = firstPre(t.body);
+    if (pre && pre.scrollTop) savedScroll.set(id, pre.scrollTop);
+  }
   clearTranscript();
   const prevHistoryLen = S.history.length;
   for (const m of msgs) historyMessage(m);
   S.history.length = prevHistoryLen;
+  for (const [id, t] of T.tools) {
+    const top = savedScroll.get(id);
+    if (top != null) {
+      const pre = firstPre(t.body);
+      if (pre) pre.scrollTop = top;
+    }
+  }
   if (!msgs.length) {
     T.root.append(el("div", "empty", "No messages recorded in this session yet."));
   }
@@ -1582,12 +1641,40 @@ async function loadArchivedTranscript(id) {
   afterContent();
 }
 
+// hasTranscriptSelection reports whether the user has a non-collapsed text
+// selection anchored (or focused) inside the transcript (issue #770). A
+// rebuild would destroy it, so an active selection defers the next automated
+// refresh (the following session_updated retries). The focus endpoint is
+// checked too: a backward selection can start outside #transcript while the
+// anchor sits inside it.
+function hasTranscriptSelection() {
+  if (typeof document.getSelection !== "function") return false;
+  const sel = document.getSelection();
+  if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
+  const inside = (node) => {
+    let n = node;
+    if (n && n.nodeType === 3) n = n.parentNode;
+    while (n) {
+      if (n === T.root) return true;
+      n = n.parentNode;
+    }
+    return false;
+  };
+  return inside(sel.anchorNode) || inside(sel.focusNode);
+}
+
 // refreshAutomatedTranscript re-fetches and re-renders the transcript for a
 // live ARC session, preserving scroll position (jump-to-bottom only when the
-// user was already near the bottom).
+// user was already near the bottom). Issue #770: it defers while a text
+// selection is active — checked both before the fetch and again after it
+// resolves, since a selection may start mid-flight and the rebuild would
+// destroy it — and skips a rebuild whose archive snapshot is strictly
+// shorter than the rendered view — the archived JSONL can lag the live render
+// by a flush, and a staler shorter snapshot must not regress the transcript.
 async function refreshAutomatedTranscript() {
   const id = H.currentId;
   if (!id) return;
+  if (hasTranscriptSelection()) return;
   const seq = nextTranscriptSeq(id);
   const wasStick = stick;
   try {
@@ -1598,7 +1685,14 @@ async function refreshAutomatedTranscript() {
     // a stale response must not render into the current session.
     if (H.currentId !== id) return;
     if (!isLatestTranscriptSeq(id, seq)) return;
-    renderTranscriptMessages(data.messages || []);
+    // Issue #770: re-check AFTER the fetch — a selection started while the
+    // archive response was in flight would be destroyed by the rebuild below.
+    if (hasTranscriptSelection()) return;
+    const messages = data.messages || [];
+    // Issue #770: archive-lag guard — a snapshot strictly shorter than the
+    // last rendered one is staler, not newer; keep the current view.
+    if (messages.length < (renderedTranscriptCounts.get(id) || 0)) return;
+    renderTranscriptMessages(messages);
     stick = wasStick;
     afterContent();
   } catch {}

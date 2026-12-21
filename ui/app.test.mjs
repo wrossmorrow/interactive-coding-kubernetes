@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false } = {}) {
+  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -260,6 +260,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   const elements = new Map();
   const eventSources = [];
   const transcriptBodies = transcriptResponses ? [...transcriptResponses] : null;
+  // Optional per-session transcript pools (session_id -> bodies), used by
+  // multi-session tests (e.g. the openCellKeys session-switch regression).
+  const transcriptById = transcriptBodiesById ? { ...transcriptBodiesById } : null;
 
   const getEl = (sel) => {
     if (!elements.has(sel)) elements.set(sel, new FakeElement("div"));
@@ -561,13 +564,16 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const id = decodeURIComponent(url.split("/").pop());
       return ok({ success: true, task: { id, title: (body && body.title) || "", body: (body && body.body) || "", status: "draft" } });
     }
-    if (url === `/api/sessions/${meta.session_id}/transcript`) {
+    const tMatch = transcriptById ? /^\/api\/sessions\/([^/]+)\/transcript$/.exec(url) : null;
+    const tPool = tMatch && transcriptById[decodeURIComponent(tMatch[1])] !== undefined ? transcriptById[decodeURIComponent(tMatch[1])] : null;
+    if (url === `/api/sessions/${meta.session_id}/transcript` || tPool) {
       // Assign the body at issue time (fetch entry) so concurrent fetches are
       // stamped with distinct bodies even if they resolve out of order.
-      const body = transcriptBodies && transcriptBodies.length > 1
-        ? transcriptBodies.shift()
-        : transcriptBodies && transcriptBodies.length === 1
-          ? transcriptBodies[0]
+      const pool = tPool || transcriptBodies;
+      const body = pool && pool.length > 1
+        ? pool.shift()
+        : pool && pool.length === 1
+          ? pool[0]
           : { messages: [] };
       if (transcriptGate) await transcriptGate.promise;
       if (transcriptFetchGates) {
@@ -1997,6 +2003,188 @@ test("session_updated refreshes the transcript and swaps the banner on active→
   );
   const acts = env.element("#archive-actions").children.map((c) => c.textContent);
   assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
+});
+
+// ── Issue #770: preserve expand state across automated transcript refreshes ──
+
+const ciToolMsg = {
+  role: "assistant",
+  timestamp: 1735689600000,
+  content: [
+    { type: "thinking", thinking: "pondering the plan" },
+    { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo hi" } },
+  ],
+};
+const ciToolResult = { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "hi" }] };
+// Dedupe by element identity: the fake DOM's append() pushes rather than
+// moves (real DOM), so blocks appended by their builder AND by
+// finalizeAssistant surface twice in the test tree.
+const uniqueCells = (env, cls) => [...new Set(findChildrenByClass(env.element("#transcript"), cls))];
+const toolCell = (env) => uniqueCells(env, "tool")[0];
+const thinkingCell = (env) => uniqueCells(env, "thinking")[0];
+
+test("automated session_updated refresh preserves expanded thinking and tool cells", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciToolMsg, ciToolResult] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(uniqueCells(env, "tool").length, 1, "boot rendered the tool cell");
+  assert.equal(uniqueCells(env, "thinking").length, 1, "boot rendered the thinking cell");
+  // Expand both cells (clicking the head toggles .open).
+  toolCell(env).children[0].click();
+  thinkingCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), true);
+  assert.equal(thinkingCell(env).classList.contains("open"), true);
+
+  const before = env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(env.calls.filter((c) => c.url.endsWith("/transcript")).length > before, "transcript re-fetched on session_updated");
+  assert.equal(uniqueCells(env, "tool").length, 1, "rebuild rendered one tool cell");
+  assert.equal(uniqueCells(env, "thinking").length, 1, "rebuild rendered one thinking cell");
+  assert.equal(toolCell(env).classList.contains("open"), true, "tool cell stays expanded after the rebuild");
+  assert.equal(thinkingCell(env).classList.contains("open"), true, "thinking cell stays expanded after the rebuild");
+
+  // A closed cell must not reopen on the next rebuild (openCellKeys tracks closes too).
+  toolCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), false);
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(toolCell(env).classList.contains("open"), false, "closed cell stays closed across rebuilds");
+});
+
+test("switching sessions clears openCellKeys so bare tool-call ids never leak across sessions", async () => {
+  const secondMeta = { session_id: "sess_2", session_name: "second-review", running: false, status: "active", session_kind: "review" };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciToolMsg, ciToolResult] }],
+    secondMeta,
+    // sess_2 carries its own tool call with the SAME bare id "call_1"
+    // (fake-pi.mjs-style sequential ids collide across sessions).
+    transcriptBodiesById: {
+      sess_2: [{ messages: [userMsg("turn two"), ciToolMsg, ciToolResult] }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(uniqueCells(env, "tool").length, 1, "boot rendered sess_1's tool cell");
+  toolCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), true, "sess_1's 'call_1' expanded");
+
+  // Switch to sess_2: its 'call_1' must NOT auto-expand from sess_1's state.
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to sess_2");
+  assert.equal(uniqueCells(env, "tool").length, 1, "sess_2 rendered its tool cell");
+  assert.equal(toolCell(env).classList.contains("open"), false, "sess_2's 'call_1' must not auto-expand from sess_1's open state");
+
+  // Switching back must not resurrect the stale open state either.
+  vm.runInContext("selectSession('sess_1', true)", env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(toolCell(env).classList.contains("open"), false, "switching back does not resurrect the stale open state");
+
+  // Same-session automated refreshes still preserve open state (rebuild
+  // preservation is untouched by the switch-clear).
+  toolCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), true, "re-expanded within sess_1");
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(toolCell(env).classList.contains("open"), true, "same-session refresh still preserves open state");
+});
+
+test("automated refresh preserves the tool-body scroll offset across the rebuild", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciToolMsg, ciToolResult] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const body = findChildrenByClass(toolCell(env), "tool-body")[0];
+  const pre = body.children.find((c) => c.tagName === "PRE");
+  assert.ok(pre, "tool output pre rendered");
+  pre.scrollTop = 42; // simulate a reader scrolled through the output
+
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+
+  // The rebuild recreates the tool DOM (clearTranscript drops T.tools), so
+  // the restored scrollTop lives on a NEW pre element.
+  const rebuilt = findChildrenByClass(toolCell(env), "tool-body")[0];
+  const rebuiltPre = rebuilt.children.find((c) => c.tagName === "PRE");
+  assert.ok(rebuiltPre, "rebuilt tool output pre rendered");
+  assert.equal(rebuiltPre.scrollTop, 42, "tool-body scrollTop preserved across the rebuild");
+});
+
+test("automated refresh skips the rebuild when the archive snapshot is staler (shorter)", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+      // Stale flush: the archived JSONL lags and holds fewer messages.
+      { messages: [userMsg("turn one")] },
+      // A fresher, longer snapshot on the next refresh.
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }, userMsg("turn three")] },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(textTree(env.element("#transcript")).includes("turn two"), "boot rendered");
+
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("turn two"), `staler shorter snapshot must not regress the view, got: ${tree}`);
+
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  const tree2 = textTree(env.element("#transcript"));
+  assert.ok(tree2.includes("turn three"), `fresher longer snapshot must render, got: ${tree2}`);
+});
+
+test("automated transcript refresh defers while a text selection is active", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta, transcriptResponses: [{ messages: [userMsg("turn one")] }] });
+  await new Promise((r) => setTimeout(r, 50));
+  const calls = () => env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  const before = calls();
+  // The fake DOM has no selection API; install one whose anchor sits inside
+  // #transcript so hasTranscriptSelection() sees an active selection.
+  vm.runInContext(`document.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: document.querySelector("#transcript").children[0] });`, env.context);
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls(), before, "no transcript fetch while a selection is active");
+  // Clearing the selection lets the next session_updated refresh proceed.
+  vm.runInContext(`document.getSelection = () => ({ rangeCount: 1, isCollapsed: true, anchorNode: null });`, env.context);
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(calls() > before, "refresh resumes once the selection is cleared");
+});
+
+test("automated transcript refresh re-checks the selection after the fetch resolves (TOCTOU)", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      // Fresher, longer snapshot the refresh would render if it completed.
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(textTree(env.element("#transcript")).includes("turn one"), "boot rendered");
+
+  // Hold the refresh's transcript fetch in flight.
+  env.holdTranscripts();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // The user starts a selection WHILE the archive fetch is in flight; the
+  // post-fetch re-check must skip the rebuild so the selection survives.
+  vm.runInContext(`document.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: document.querySelector("#transcript").children[0] });`, env.context);
+  env.releaseTranscripts();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(!tree.includes("turn two"), `in-flight selection must skip the rebuild, got: ${tree}`);
+  assert.ok(tree.includes("turn one"), "existing render untouched");
+  assert.equal(vm.runInContext("renderedTranscriptCounts.get('sess_1')", env.context), 1,
+    "renderTranscriptMessages must not run (render count still the boot snapshot)");
 });
 
 test("session_updated paints the metrics chip for an automated session carrying resource_summary", async () => {
