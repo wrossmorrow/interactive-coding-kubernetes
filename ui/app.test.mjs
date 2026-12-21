@@ -2114,6 +2114,80 @@ test("automated refresh preserves the tool-body scroll offset across the rebuild
   assert.equal(rebuiltPre.scrollTop, 42, "tool-body scrollTop preserved across the rebuild");
 });
 
+// ── Issue #771: keep the latest in-flight tool cell inspectable ──
+
+// An archived transcript whose LAST assistant message carries a toolCall but
+// no toolResult yet — the flush-lag state a live CI watcher sees.
+const ciPendingToolMsg = {
+  role: "assistant",
+  timestamp: 1735689600000,
+  content: [{ type: "toolCall", id: "call_9", name: "bash", arguments: { command: "make build" } }],
+};
+
+test("in-flight tool cell keeps live partial output, stays expandable and copyable across the archive replay", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciPendingToolMsg] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(uniqueCells(env, "tool").length, 1, "boot rendered the in-flight tool cell");
+
+  // Live SSE delivers a start plus partial output (the session EventSource
+  // path for an active automated session).
+  vm.runInContext(`
+    handleEvent({ type: "tool_execution_start", toolCallId: "call_9", toolName: "bash", args: { command: "make build" } });
+    handleEvent({ type: "tool_execution_update", toolCallId: "call_9", partialResult: "compiling...\\nlinking...\\n" });
+  `, env.context);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Flush refresh: the archived transcript now has the toolCall but still no
+  // toolResult, so the archive replay alone would rebuild an empty cell.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.ok(env.calls.filter((c) => c.url.endsWith("/transcript")).length > 0, "refresh re-fetched the transcript");
+  const tool = toolCell(env);
+  assert.ok(tool, "tool cell re-rendered after the replay");
+  const t = vm.runInContext('T.tools.get("call_9")', env.context);
+  assert.ok(t, "tool view retained by call id");
+  assert.equal(t.status, "running", "cell still marked running (no toolResult in the archive yet)");
+  assert.ok(t.output.includes("compiling..."), "partial output survived the archive rebuild");
+
+  const head = findChildrenByClass(tool, "tool-head")[0];
+  const copy = findChildrenByClass(head, "mini-btn")[0];
+  assert.ok(copy, "tool head carries a copy button");
+  assert.equal(copy.hidden, false, "copy button visible for live partial output");
+  copy.click();
+  await waitFor(() => copy.title === "copied", { what: "tool copy confirms" });
+  assert.ok(env.clipboardWrites.some((w) => w.includes("linking...")), "copy payload carries the partial output");
+
+  // Expanding the head reveals the partial output (never a no-op).
+  head.click();
+  assert.equal(tool.classList.contains("open"), true, "head toggles the cell open");
+  const body = findChildrenByClass(tool, "tool-body")[0];
+  const pre = body.children.find((c) => c.tagName === "PRE");
+  assert.ok(pre, "expanded body renders the output pre");
+  assert.ok(pre.textContent.includes("compiling...\nlinking..."), "expanded body shows the partial output");
+  const tail = findChildrenByClass(tool, "tool-tail")[0];
+  assert.ok(tail.textContent.includes("linking..."), "collapsed tail shows the latest partial line");
+});
+
+test("tool cell with no known output shows an explicit running placeholder on expand, copy stays hidden", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciPendingToolMsg] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const tool = toolCell(env);
+  const head = findChildrenByClass(tool, "tool-head")[0];
+  const copy = findChildrenByClass(head, "mini-btn")[0];
+  assert.equal(copy.hidden, true, "copy stays hidden when the tool truly has no output");
+  head.click();
+  assert.equal(tool.classList.contains("open"), true, "head toggle is not a no-op");
+  const body = findChildrenByClass(tool, "tool-body")[0];
+  assert.ok(textTree(body).includes("running…"), "expanded pending cell shows the running placeholder body");
+});
+
 test("automated refresh skips the rebuild when the archive snapshot is staler (shorter)", async () => {
   const env = await bootApp({
     metaOverride: automatedMeta,
