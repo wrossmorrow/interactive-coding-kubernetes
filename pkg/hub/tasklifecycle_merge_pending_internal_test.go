@@ -104,3 +104,89 @@ func TestMergedPRDoneRetriedAfterTransientStoreError(t *testing.T) {
 		t.Fatal("o/r#77 still pending after the retry settled")
 	}
 }
+
+// TestMergedPRDoneRetriedAcrossRestart pins the #769 review follow-up: the
+// pending set is process-local, but the merged PR record it belongs to is
+// persisted to the shared board cache (and re-hydrated at boot with the
+// merged watermark). A hub restart between a transient markTaskDoneForPR
+// failure and the next PollOnce must not strand the PR-keyed task: warm
+// hydration re-enqueues every restored Merged pair into pendingTaskMerges,
+// so the first sweep after the restart re-attempts (and settles) the
+// transition even though no merge is observed again.
+func TestMergedPRDoneRetriedAcrossRestart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedPruneMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-mr-restart",
+		Repo:        "o/r",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		PRNumber:    77,
+	})
+	task := seedTaskRow(t, tasks, "task-pr-rs", "", "pr-keyed task", "body")
+	if _, err := tasks.UpdateTask(ctx, task.ID, func(cur *state.Task) (*state.Task, error) {
+		cur.Status = state.TaskStatusSolving
+		cur.ExternalRef = &state.TaskExternalRef{
+			Provider: taskSubmitExternalProvider,
+			Number:   77,
+			URL:      "https://github.com/o/r/pull/77",
+		}
+		return cur, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shared board-cache store: the restarted watcher warm-hydrates from the
+	// rows the pre-restart watcher wrote through.
+	boardCache := state.NewMemoryBoardCacheStore()
+
+	// Pre-restart watcher: the first merged-PR observation hits a transient
+	// TaskStore failure, so the done write never lands and the pending key is
+	// queued in-process. The merged record itself is persisted by the sweep's
+	// write-through — the evidence that survives the restart.
+	fetcherA := newPruneFakeFetcher()
+	fetcherA.pulls["o/r#77"] = &PullInfo{
+		Number: 77, State: "closed", Merged: true, MergedAt: "2026-01-01T00:00:00Z",
+		MergeCommitSHA: "msha", Head: "bot/issue-9", Base: "main", UpdatedAt: "2026-01-01T00:00:00Z",
+	}
+	wa := NewTaskWatcher(srv, fetcherA, 0, WithBoardCache(boardCache))
+	srv.tasks = &flakyTaskStore{TaskStore: tasks, nFail: 1}
+	wa.PollOnce(ctx)
+	if got := lifecycleStatus(t, tasks, "task-pr-rs"); got != state.TaskStatusSolving {
+		t.Fatalf("status after failed transition = %q, want solving (write never applied)", got)
+	}
+	// The pre-restart watcher (and its pending set) now dies — simulating a
+	// deploy/OOMKill mid-retry — and the task store recovers.
+	srv.tasks = tasks
+
+	// Post-restart watcher: warm hydration must restore the pending key from
+	// the persisted merged record alone.
+	fetcherB := newPruneFakeFetcher()
+	fetcherB.pulls["o/r#77"] = fetcherA.pulls["o/r#77"]
+	wb := NewTaskWatcher(srv, fetcherB, 0, WithBoardCache(boardCache))
+	if !wb.hydrateBoardCache(ctx) {
+		t.Fatal("warm hydration did not report a change (persisted merged record not restored?)")
+	}
+	wb.mu.Lock()
+	pending := wb.pendingTaskMerges["o/r#77"]
+	wb.mu.Unlock()
+	if !pending {
+		t.Fatal("o/r#77 not re-enqueued into pendingTaskMerges at hydrate time (restarted mid-retry would strand it)")
+	}
+
+	// The first sweep after the restart re-attempts the transition and
+	// settles it, even though no merge is observed again (prev != nil,
+	// watermark already fired).
+	wb.PollOnce(ctx)
+	if got := lifecycleStatus(t, tasks, "task-pr-rs"); got != state.TaskStatusDone {
+		t.Fatalf("status after restart retry sweep = %q, want done", got)
+	}
+	wb.mu.Lock()
+	_, stillPending := wb.pendingTaskMerges["o/r#77"]
+	wb.mu.Unlock()
+	if stillPending {
+		t.Fatal("o/r#77 still pending after the restart retry settled")
+	}
+}

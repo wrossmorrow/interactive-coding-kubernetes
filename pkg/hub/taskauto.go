@@ -179,6 +179,22 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 // BoardCacheStore from the Postgres pool, which must never run while an
 // Update transaction holds a pool connection — and only the TaskStore-side
 // mint (ensureTaskForPair) runs inside the caller's closure.
+//
+// Known limitation of the fail-open mint (#769 review): when the board
+// cache is cold or misses the pair but the issue is already closed / the
+// PR already merged on GitHub, the row is minted NON-terminal for work
+// that is over, and nothing can settle it afterwards. The merged-PR
+// retry (pendingTaskMerges) is NOT a backstop for this mint: it only
+// re-fires when a merge is observed (a webhook/poll transition, a
+// first-seen prev == nil record with Merged, or an existing pending
+// entry), and a pair already merged before the archive lands never
+// generates another observation — fetchPR/webhook see prev != nil with
+// the persisted merged watermark, and fetchIssue's close transition
+// needs an observed open → closed flip. The non-terminal solving/
+// in_review row then strands until a human settles it. Accepted for
+// fail-open (minting from a stale/misleading cache read is worse than a
+// recoverable-by-human wedge), but stated explicitly: do not read the
+// retry as covering this case.
 func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int, cache archivedTaskCache) (string, bool) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {

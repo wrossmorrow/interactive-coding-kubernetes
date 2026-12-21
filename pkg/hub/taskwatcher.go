@@ -197,7 +197,11 @@ type TaskWatcher struct {
 	// prev == nil), and a PR-keyed task has no issue-close compensation
 	// path, so a one-off store blip would otherwise strand the task in
 	// solving/in_review forever. Populated by webhookPullRequest/fetchPR
-	// when markTaskDoneForPR reports a transient failure; re-attempted by
+	// when markTaskDoneForPR reports a transient failure, and rebuilt from
+	// the hydrated board cache at hydrate time (requeueHydratedTaskMerges —
+	// the set is process-local, but the merged PR record and watermark that
+	// suppress re-detection are persisted, so a restart between the failure
+	// and the retry would otherwise strand the row); re-attempted by
 	// retryPendingTaskMerges on each PollOnce and cleared when the retry
 	// settles. Guarded by mu.
 	pendingTaskMerges map[string]bool
@@ -1053,7 +1057,10 @@ func (w *TaskWatcher) dropPendingTaskMergeKey(key string) {
 // task owns the PR — and a task-less retry settles too, which doubles as
 // the prune for keys whose PR record has since aged out of the cache.
 // Each retry passes the still-merged cached PullInfo when one exists so
-// the stitch/session resolution has its usual inputs.
+// the stitch/session resolution has its usual inputs. Hydrated Merged PR
+// records re-enter the set at hydrate time (requeueHydratedTaskMerges),
+// so a restart between a transient failure and this retry cannot strand
+// the pair either.
 func (w *TaskWatcher) retryPendingTaskMerges(ctx context.Context) {
 	if w == nil || w.hub == nil {
 		return
