@@ -2080,6 +2080,141 @@ test("live SSE event applied during an in-flight automated refresh is replayed, 
   assert.ok(tree.includes("live-only output"), `buffered live event must survive the rebuild, got: ${tree}`);
 });
 
+test("replay drops buffered deltas whose message is already in the rebuilt snapshot", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    // The snapshot caught up: the assistant message is fully archived, so a
+    // buffered message_start/message_update pair for it must not duplicate it.
+    transcriptResponses: [{
+      messages: [userMsg("turn one"), { role: "assistant", timestamp: 1735689600000, content: [{ type: "text", text: "hello" }] }],
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  env.holdTranscriptFetches();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(env.pendingTranscriptFetches(), 1, "refresh transcript fetch is in flight");
+
+  // Buffered while the fetch is in flight: a message_start matching the
+  // snapshot (skipped by `known`), then a text delta for the SAME message.
+  // Without the parent-message guard the delta would run with T.cur nulled by
+  // the rebuild and render a ghost entry containing only " world".
+  vm.runInContext(`handleEvent({ type: "message_start", message: { role: "assistant", timestamp: 1735689600000, content: [{ type: "text", text: "hello" }] } })`, env.context);
+  vm.runInContext(`handleEvent({ type: "message_update", message: { role: "assistant", timestamp: 1735689600000, content: [{ type: "text", text: "hello" }] }, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " world" } })`, env.context);
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(uniqueCells(env, "assistant").length, 1, "exactly one assistant entry — no ghost delta entry");
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("hello"), `snapshot content rendered: ${tree}`);
+  assert.ok(!tree.includes("world"), `the buffered delta must not resurrect the message: ${tree}`);
+});
+
+test("buffered events from a superseded refresh are handed to the in-flight newer refresh", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    // The snapshot carries the tool call but no result for call_1.
+    transcriptResponses: [{
+      messages: [userMsg("turn one"), { role: "assistant", timestamp: 1735689600000, content: [{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo hi" } }] }],
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  env.holdTranscriptFetches();
+  // Refresh #1 in flight; buffer a live event against it.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  vm.runInContext(`handleEvent({ type: "tool_execution_end", toolCallId: "call_1", result: [{ type: "text", text: "handed-off output" }] })`, env.context);
+
+  // A newer refresh supersedes the first; it must still be in flight when the
+  // stale one completes, so the stale buffer is handed off to it instead of
+  // being replayed onto (or lost against) an outdated view.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 2; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(env.pendingTranscriptFetches(), 2, "both refreshes in flight");
+
+  // Resolve the OLDER fetch first: superseded, so it hands its buffer over.
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!textTree(env.element("#transcript")).includes("handed-off output"), "the superseded refresh must not render on its own");
+
+  // Resolve the NEWER fetch: it renders the snapshot plus the handed-off event.
+  env.releaseTranscriptFetch(1);
+  await new Promise((r) => setTimeout(r, 50));
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("turn one"), `rebuild rendered the snapshot: ${tree}`);
+  assert.ok(tree.includes("handed-off output"), `handed-off buffer must replay on the newer refresh, got: ${tree}`);
+});
+
+test("expand toggled on a live thinking cell survives finalize and the next rebuild", async () => {
+  const streamed = { role: "assistant", timestamp: 1735689600000, content: [{ type: "thinking", thinking: "pondering the plan" }] };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    // Boot shows no assistant message; the next refresh snapshot carries it.
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      { messages: [userMsg("turn one"), streamed] },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Live stream: thinking starts, text arrives, the user expands the live cell.
+  vm.runInContext(`handleEvent({ type: "message_start", message: { role: "assistant", timestamp: 1735689600000, content: [] } })`, env.context);
+  vm.runInContext(`handleEvent({ type: "message_update", message: { role: "assistant", timestamp: 1735689600000, content: [] }, assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } })`, env.context);
+  vm.runInContext(`handleEvent({ type: "message_update", message: { role: "assistant", timestamp: 1735689600000, content: [] }, assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "pondering" } })`, env.context);
+  thinkingCell(env).children[0].click();
+  assert.equal(thinkingCell(env).classList.contains("open"), true, "live thinking cell expanded");
+
+  // message_end finalizes the entry: the provisional "stream:" key is
+  // translated into the finalized message key (msgKey + content index).
+  vm.runInContext(`handleEvent({ type: "message_end", message: ${JSON.stringify(streamed)} })`, env.context);
+  const keys = JSON.parse(vm.runInContext("JSON.stringify([...openCellKeys])", env.context));
+  assert.ok(keys.includes("assistant:1735689600000:#0"), `finalized key carries the open intent, got: ${keys}`);
+  assert.ok(!keys.includes("stream:0"), `provisional key translated away, got: ${keys}`);
+
+  // The next automated refresh rebuilds from the snapshot, which now carries
+  // the message: the expanded cell must come back expanded.
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(thinkingCell(env).classList.contains("open"), true, "expanded live cell stays expanded after the rebuild");
+});
+
+test("thinking cell stays expanded when a mid-stream rebuild replays buffered deltas", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    // The snapshot lags the stream: the assistant message is not archived yet.
+    transcriptResponses: [{ messages: [userMsg("turn one")] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Live stream, then expand the live thinking cell.
+  vm.runInContext(`handleEvent({ type: "message_start", message: { role: "assistant", timestamp: 1735689600000, content: [] } })`, env.context);
+  vm.runInContext(`handleEvent({ type: "message_update", message: { role: "assistant", timestamp: 1735689600000, content: [] }, assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } })`, env.context);
+  vm.runInContext(`handleEvent({ type: "message_update", message: { role: "assistant", timestamp: 1735689600000, content: [] }, assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "pon" } })`, env.context);
+  thinkingCell(env).children[0].click();
+  assert.equal(thinkingCell(env).classList.contains("open"), true, "live thinking cell expanded");
+
+  // Rebuild in flight; more deltas arrive and are buffered.
+  env.holdTranscriptFetches();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  vm.runInContext(`handleEvent({ type: "message_update", message: { role: "assistant", timestamp: 1735689600000, content: [] }, assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "dering" } })`, env.context);
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+
+  const cell = thinkingCell(env);
+  assert.ok(cell, "replayed thinking cell re-rendered");
+  assert.equal(cell.classList.contains("open"), true, "expansion survives the mid-stream rebuild");
+  assert.ok(textTree(cell).includes("dering"), `buffered delta replayed: ${textTree(cell)}`);
+});
+
 test("automated transcript refresh defers while a text selection is active", async () => {
   const env = await bootApp({ metaOverride: automatedMeta, transcriptResponses: [{ messages: [userMsg("turn one")] }] });
   await new Promise((r) => setTimeout(r, 50));
@@ -2348,11 +2483,18 @@ test("refreshAutomatedTranscript ignores responses after the user switches sessi
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "switched to the second session");
 
+  // Buffer an event from the OLD session while the stale fetch is in flight;
+  // replaying it into the new session's view after the switch would render a
+  // foreign entry (review round 2: the replay buffer must be dropped when the
+  // session changed under an in-flight refresh).
+  vm.runInContext(`handleEvent({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "foreign buffered turn" }] } })`, env.context);
+
   env.releaseTranscripts();
   await new Promise((r) => setTimeout(r, 50));
 
   const rootText = textOfTree(env.element("#transcript"));
   assert.ok(!rootText.includes("stale turn"), `stale response must not render into the current session, got: ${rootText}`);
+  assert.ok(!rootText.includes("foreign buffered turn"), `buffered events must not replay into the switched session, got: ${rootText}`);
   assert.ok(rootText.includes("No messages recorded"), `current session transcript should be intact, got: ${rootText}`);
   assert.equal(vm.runInContext("H.currentId", env.context), "sess_2", "still viewing the second session");
 });

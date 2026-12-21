@@ -110,8 +110,13 @@ let transcriptRefresh = null;
 // Issue #770: transcript rebuilds (the per-flush automated session_updated
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
-// keyed by stable ids (tool-call id; msgKey + content index for thinking).
+// keyed by stable ids (tool-call id; msgKey + content index for finalized
+// thinking; a provisional "stream:<contentIndex>" key while a thinking cell
+// is still streaming — finalizeAssistant translates it to the final key).
 const openCellKeys = new Set();
+function dropStaleStreamKeys() {
+  for (const k of openCellKeys) if (k.startsWith("stream:")) openCellKeys.delete(k);
+}
 function syncOpenCell(node, key) {
   node.classList.toggle("open");
   if (!key) return;
@@ -424,8 +429,10 @@ function thinkingBlock(parent) {
   copy.hidden = true;
   head.append(label, copy);
   b.el.append(head, body);
-  // Issue #770: b.key (msgKey + content index) is assigned at finalize time;
-  // the remembered open state is re-applied on transcript rebuilds.
+  // Issue #770: b.key is assigned by the caller — a provisional
+  // "stream:<index>" key for live cells (liveThinkingBlock) or the finalized
+  // msgKey + content index in finalizeAssistant — so the remembered open
+  // state survives transcript rebuilds.
   head.addEventListener("click", () => syncOpenCell(b.el, b.key));
   b.paint = () => {
     const n = b.text.length;
@@ -435,6 +442,21 @@ function thinkingBlock(parent) {
   };
   parent.append(b.el);
   b.paint();
+  return b;
+}
+
+// Issue #770 (review): a live thinking cell has no message key until
+// finalizeAssistant runs, yet the open/closed intent toggled mid-stream must
+// survive an in-flight transcript rebuild — the rebuild destroys and recreates
+// the block. Give the live cell a provisional key that is stable across
+// rebuilds: "stream:<contentIndex>" is unique within a run (messages stream
+// one at a time); finalizeAssistant translates the remembered intent to the
+// finalized message key, and a new run (agent_start) drops stale ones.
+function liveThinkingBlock(parent, i) {
+  const b = thinkingBlock(parent);
+  b.live = true;
+  b.key = "stream:" + i;
+  if (openCellKeys.has(b.key)) b.el.classList.add("open");
   return b;
 }
 
@@ -587,8 +609,16 @@ function finalizeAssistant(v, m) {
       v.el.append(b.el);
       b.text = c.thinking || ""; b.live = false; b.paint();
       // Issue #770: stable key (message key + content index) so the
-      // remembered open state survives transcript rebuilds.
+      // remembered open state survives transcript rebuilds. A live cell
+      // carries a provisional "stream:" key; carry its remembered intent
+      // over to the final key so an expand toggled mid-stream survives the
+      // next rebuild instead of collapsing (review round 2).
+      const prevKey = b.key;
       b.key = msgKey(m) + "#" + i;
+      if (prevKey && prevKey !== b.key && openCellKeys.has(prevKey)) {
+        openCellKeys.add(b.key);
+        openCellKeys.delete(prevKey);
+      }
       if (openCellKeys.has(b.key)) b.el.classList.add("open");
       if (!b.text.trim()) b.el.remove();
     } else if (c.type === "toolCall") {
@@ -717,6 +747,9 @@ function apply(ev, known) {
   switch (ev.type) {
     case "agent_start":
       setStreaming(true);
+      // A new run starts fresh streaming state; drop any stale provisional
+      // "stream:" open intents left by an unfinalized previous message.
+      dropStaleStreamKeys();
       // A new run supersedes any previous Pre-release Audit verdict (issue #288).
       auditLastAssistantText = "";
       if (auditVerdict) {
@@ -727,6 +760,7 @@ function apply(ev, known) {
     case "agent_end":
     case "agent_settled":
       setStreaming(false);
+      dropStaleStreamKeys();
       refreshStats();
       maybeRecordAuditVerdict();
       break;
@@ -747,10 +781,10 @@ function apply(ev, known) {
         b.text += ame.delta || "";
         markDirty(b);
       } else if (ame.type === "thinking_start") {
-        const b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b);
+        const b = liveThinkingBlock(T.cur.el, i); T.cur.blocks.set(i, b);
       } else if (ame.type === "thinking_delta") {
         let b = T.cur.blocks.get(i);
-        if (!b) { b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b); }
+        if (!b) { b = liveThinkingBlock(T.cur.el, i); T.cur.blocks.set(i, b); }
         b.text += ame.delta || "";
         markDirty(b);
       } else if (ame.type === "toolcall_start" && ame.block) {
@@ -1664,9 +1698,41 @@ async function refreshAutomatedTranscript() {
   const wasStick = stick;
   const refresh = { buffer: [] };
   transcriptRefresh = refresh;
-  const replay = (known) => {
+  const replay = (known, snapshotMsgs) => {
     const evs = refresh.buffer.splice(0);
-    for (const ev of evs) apply(ev, known);
+    // Issue #770 (review): replay the buffered events only onto the view
+    // THIS fetch rendered. If the session switched while the fetch was in
+    // flight, the buffer mixes old- and new-session events — replaying it
+    // would render foreign entries into the new transcript (and a buffered
+    // session_paused/closed would tear down the new session's freshly
+    // connected EventSource): drop it. If a newer refresh superseded this
+    // one, hand the buffer to that refresh so it replays with the newer
+    // (fresher) snapshot's `known` set instead of duplicating entries on
+    // top of an already-rebuilt transcript.
+    if (H.currentId !== id) return;
+    if (!isLatestTranscriptSeq(id, seq)) {
+      if (transcriptRefresh && transcriptRefresh !== refresh) transcriptRefresh.buffer.unshift(...evs);
+      return;
+    }
+    // Issue #770 (review): `known` gates message_start/message_end, but a
+    // buffered message_update delta for a message the rebuilt snapshot
+    // already contains would recreate a ghost entry from the partial delta
+    // (the rebuild nulled T.cur). Skip deltas whose parent message is in the
+    // snapshot; only events for messages it lacks are applied.
+    const stamp = new Set((snapshotMsgs || []).map((m) => m.role + ":" + (m.timestamp || "") + ":"));
+    // Role+timestamp matching is prefix-tolerant: a live partial message
+    // shares role and timestamp with its archived twin even as its text
+    // prefix grows past the exact msgKey slice.
+    const inSnapshot = (m) => !!known && !!m && (known.has(msgKey(m)) || stamp.has(m.role + ":" + (m.timestamp || "") + ":"));
+    let knownParent = false;
+    for (const ev of evs) {
+      if (known) {
+        if (ev.type === "message_start") knownParent = inSnapshot(ev.message);
+        else if (ev.type === "message_end") knownParent = false;
+        else if (ev.type === "message_update" && (knownParent || inSnapshot(ev.message))) continue;
+      }
+      apply(ev, known);
+    }
   };
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
@@ -1678,7 +1744,7 @@ async function refreshAutomatedTranscript() {
     if (!isLatestTranscriptSeq(id, seq)) { replay(); return; }
     const messages = data.messages || [];
     renderTranscriptMessages(messages);
-    replay(new Set(messages.map(msgKey)));
+    replay(new Set(messages.map(msgKey)), messages);
     stick = wasStick;
     afterContent();
   } catch { replay(); } finally {
