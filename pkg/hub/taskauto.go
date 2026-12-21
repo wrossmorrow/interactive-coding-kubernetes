@@ -172,14 +172,20 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 // non-closed -> closed transition, merges are watermark/CAS-guarded to
 // their one-shot delivery), so a non-terminal mint would wedge forever
 // (mirrors importIssueKeyed/importPRKeyed's done mapping).
-func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int) (string, bool) {
+//
+// Two-phase for pgx safety (issue #768 review): the board-cache facts
+// (archivedTaskCache) are resolved by the caller BEFORE it enters its
+// state.Update transaction — on --role=web that lookup loads the shared
+// BoardCacheStore from the Postgres pool, which must never run while an
+// Update transaction holds a pool connection — and only the TaskStore-side
+// mint (ensureTaskForPair) runs inside the caller's closure.
+func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int, cache archivedTaskCache) (string, bool) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return "", false
 	}
 	if issueNumber > 0 {
-		cached := s.autoTaskCached(ctx, false, repo, issueNumber)
-		title, url := cached.title, cached.url
+		title, url := cache.issue.title, cache.issue.url
 		if title == "" {
 			title = fmt.Sprintf("issue #%d", issueNumber)
 		}
@@ -187,7 +193,7 @@ func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, 
 			url = fmt.Sprintf("https://github.com/%s/issues/%d", repo, issueNumber)
 		}
 		status := state.TaskStatusSolving
-		if cached.terminal || (prNumber > 0 && s.autoTaskCached(ctx, true, repo, prNumber).terminal) {
+		if cache.issue.terminal || (prNumber > 0 && cache.pr.terminal) {
 			status = state.TaskStatusDone
 		}
 		return s.ensureTaskForPair(ctx, repo, issueNumber, autoTaskSpec{
@@ -195,8 +201,7 @@ func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, 
 		})
 	}
 	if prNumber > 0 {
-		cached := s.autoTaskCached(ctx, true, repo, prNumber)
-		title, url := cached.title, cached.url
+		title, url := cache.pr.title, cache.pr.url
 		if title == "" {
 			title = fmt.Sprintf("PR #%d", prNumber)
 		}
@@ -204,7 +209,7 @@ func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, 
 			url = fmt.Sprintf("https://github.com/%s/pull/%d", repo, prNumber)
 		}
 		status := state.TaskStatusInReview
-		if cached.terminal {
+		if cache.pr.terminal {
 			status = state.TaskStatusDone
 		}
 		return s.ensureTaskForPair(ctx, repo, prNumber, autoTaskSpec{
@@ -223,40 +228,77 @@ type autoTaskCacheInfo struct {
 	terminal bool
 }
 
-// autoTaskCached resolves the lazily-created task's title, ExternalRef.URL,
-// and terminal state from the shared board cache (issue #768): the cached
-// issue/PR record for (repo, number) when the store-backed board read path
-// is wired and knows the pair. Fail-open: no reader, a store error, or an
-// unknown pair yields the zero value and the caller falls back to the
-// counted placeholder / non-terminal status.
-func (s *Server) autoTaskCached(ctx context.Context, isPR bool, repo string, number int) autoTaskCacheInfo {
-	if s.boardReader == nil || s.boardReader.store == nil {
-		return autoTaskCacheInfo{}
+// archivedTaskCache carries the board-cache facts the archive mint
+// (ensureTaskForArchivedSession) needs for one session's (repo, issue, pr)
+// triple. The caller resolves it BEFORE entering its state.Update
+// transaction (resolveArchivedTaskCache) so no board-cache read ever runs
+// inside the transaction; the zero value means "the cache knows nothing",
+// and the mint falls back to the counted placeholder / non-terminal status.
+type archivedTaskCache struct {
+	issue autoTaskCacheInfo
+	pr    autoTaskCacheInfo
+}
+
+// resolveArchivedTaskCache pre-resolves the board-cache facts for one
+// archived session's (repo, issueNumber, prNumber) triple (issue #768
+// review). It must be called OUTSIDE any state.Update transaction: on
+// --role=web the fallback loads the shared BoardCacheStore snapshot from
+// the Postgres pool, and a load inside an Update transaction risks pgx pool
+// starvation (the transaction can hold while waiting for a connection that
+// every other Update already holds). Fail-open: an unknown pair or a store
+// error yields zero autoTaskCacheInfo entries.
+func (s *Server) resolveArchivedTaskCache(ctx context.Context, repo string, issueNumber, prNumber int) archivedTaskCache {
+	var c archivedTaskCache
+	if issueNumber > 0 {
+		c.issue = s.autoTaskCached(ctx, false, repo, issueNumber)
+		if prNumber > 0 {
+			c.pr = s.autoTaskCached(ctx, true, repo, prNumber)
+		}
+	} else if prNumber > 0 {
+		c.pr = s.autoTaskCached(ctx, true, repo, prNumber)
 	}
-	snap, err := s.boardReader.store.LoadBoardCache(ctx)
-	if err != nil {
-		log.Printf("task auto: load board cache for %s#%d: %v", repo, number, err)
+	return c
+}
+
+// autoTaskCached resolves the lazily-created task's title, ExternalRef.URL,
+// and terminal state from an in-memory board-cache view (issue #768):
+// the live TaskWatcher when one is wired (--role=all — pure in-memory
+// getIssue/getPull, no store I/O), else the TTL-cached store-snapshot view
+// the boardReader keeps (--role=web — a short-TTL, coalesced snapshot, not
+// an uncached LoadBoardCache per call). Callers must keep this OUT of any
+// state.Update transaction (see resolveArchivedTaskCache). Fail-open: no
+// cache wired, a load error, or an unknown pair yields the zero value and
+// the caller falls back to the counted placeholder / non-terminal status.
+func (s *Server) autoTaskCached(ctx context.Context, isPR bool, repo string, number int) autoTaskCacheInfo {
+	var w *TaskWatcher
+	switch {
+	case s.taskWatcher != nil:
+		w = s.taskWatcher
+	case s.boardReader != nil && s.boardReader.store != nil:
+		view, err := s.boardReader.View(ctx)
+		if err != nil {
+			log.Printf("task auto: load board cache view for %s#%d: %v", repo, number, err)
+			return autoTaskCacheInfo{}
+		}
+		w = view
+	default:
 		return autoTaskCacheInfo{}
 	}
 	if !isPR {
-		for _, rec := range snap.Issues {
-			if rec.Repo == repo && rec.Number == number {
-				return autoTaskCacheInfo{
-					title:    strings.TrimSpace(rec.Title),
-					terminal: strings.EqualFold(strings.TrimSpace(rec.State), "closed"),
-				}
+		if info := w.getIssue(repo, number); info != nil {
+			return autoTaskCacheInfo{
+				title:    strings.TrimSpace(info.Title),
+				url:      strings.TrimSpace(info.HTMLURL),
+				terminal: strings.EqualFold(strings.TrimSpace(info.State), "closed"),
 			}
 		}
 		return autoTaskCacheInfo{}
 	}
-	for _, rec := range snap.PRs {
-		if rec.Repo == repo && rec.Number == number {
-			info := decodeBackfillPR(rec)
-			return autoTaskCacheInfo{
-				title:    strings.TrimSpace(info.title),
-				url:      info.htmlURL,
-				terminal: rec.Merged,
-			}
+	if info := w.getPull(repo, number); info != nil {
+		return autoTaskCacheInfo{
+			title:    strings.TrimSpace(info.Title),
+			url:      strings.TrimSpace(info.HTMLURL),
+			terminal: info.Merged,
 		}
 	}
 	return autoTaskCacheInfo{}

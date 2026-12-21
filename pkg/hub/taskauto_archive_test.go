@@ -70,7 +70,7 @@ func TestBoardCreateIssueSessionStampingFollows738(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	gh := &fakeGitHub{}
-	srv, _, store := newBoardSolveGateServer(t, gh)
+	srv, tasks, store := newBoardSolveGateServer(t, gh)
 	h := srv.Routes()
 	headers := map[string]string{"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp" + "_test_token"}
 
@@ -110,6 +110,22 @@ func TestBoardCreateIssueSessionStampingFollows738(t *testing.T) {
 	got := post("sess-board-solve")
 	if got.TaskID == "" {
 		t.Fatalf("non-planner session TaskID = %q, want the lazily-created task", got.TaskID)
+	}
+	// The mint stays UNLINKED (issue #768 review): a session-linked row
+	// would make ListTasks(sessionID) non-empty, flipping the session onto
+	// the task-backed SubmitPlannerDrafts / UI loadIssueDrafts path and
+	// hiding any remaining unsubmitted transcript drafts.
+	task, err := tasks.LookupByIssueRef(ctx, "owner/name", "github", 42)
+	if err != nil {
+		t.Fatalf("no task row for the board-created issue: %v", err)
+	}
+	if task.PlannerSessionID != "" {
+		t.Fatalf("task PlannerSessionID = %q, want \"\" (the board-path mint must stay unlinked)", task.PlannerSessionID)
+	}
+	if linked, err := tasks.ListTasks(ctx, "sess-board-solve"); err != nil {
+		t.Fatal(err)
+	} else if len(linked) != 0 {
+		t.Fatalf("session lists %d tasks, want 0 (the mint must not flip the session onto the task-backed submit path): %+v", len(linked), linked)
 	}
 	got = post("sess-board-plan")
 	if got.TaskID != "" {
@@ -192,11 +208,13 @@ func TestInternalArchiveLazilyCreatesTasks(t *testing.T) {
 
 // TestBoardCreateIssueRecordsSubmissionLedger: a board-created issue with a
 // session_id records the submission in the session's ledger with the actual
-// dispatch outcome (issue #768 review): the minted Task row links the
-// session, so a later task-backed SubmitPlannerDrafts would otherwise
-// re-post /solve (or re-apply the queued-solve label) on an issue whose
-// follow-up already landed. A failed queued-solve label stays recorded as
-// undelivered so the retry re-attempts it.
+// dispatch outcome (issue #768 review): the ledger shows the issue was
+// created and — once upgraded with the follow-up outcomes — that its /solve
+// comment or queued-solve label already landed, so a later submission path
+// never re-posts /solve (or re-applies the label) on an issue whose
+// follow-up already landed, and a !submit retry never re-creates the issue
+// as a duplicate. A failed queued-solve label stays recorded as undelivered
+// so the retry re-attempts it.
 func TestBoardCreateIssueRecordsSubmissionLedger(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -272,15 +290,29 @@ func TestBoardCreateIssueRecordsSubmissionLedger(t *testing.T) {
 func TestInternalArchiveMintsDoneForTerminalPairs(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	// The store-backed read path (--role=web) resolves the mint facts from
+	// the store snapshot through the same in-memory cache decode the watcher
+	// uses, so the seed rows carry the payload Data column the write-through
+	// paths persist (upsertIssueCache/upsertPRCache), not just the flat
+	// projections.
 	seedIssue := func(ctx context.Context, mem *state.MemoryBoardCacheStore, number int, issueState string) {
 		t.Helper()
-		if err := mem.UpsertIssue(ctx, state.IssueCacheRecord{Repo: "wrossmorrow/k8s-agents", Number: number, State: issueState, Title: "Cached issue"}); err != nil {
+		data, err := json.Marshal(hub.IssueInfo{Number: number, Title: "Cached issue", State: issueState})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.UpsertIssue(ctx, state.IssueCacheRecord{Repo: "wrossmorrow/k8s-agents", Number: number, State: issueState, Title: "Cached issue", Data: data}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	seedMergedPR := func(ctx context.Context, mem *state.MemoryBoardCacheStore) {
 		t.Helper()
-		if err := mem.UpsertPR(ctx, state.PRCacheRecord{Repo: "wrossmorrow/k8s-agents", Number: 42, State: "closed", Merged: true}); err != nil {
+		env := map[string]any{"pull": hub.PullInfo{Number: 42, State: "closed", Merged: true, Title: "Cached PR", HTMLURL: "https://github.com/wrossmorrow/k8s-agents/pull/42"}}
+		data, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.UpsertPR(ctx, state.PRCacheRecord{Repo: "wrossmorrow/k8s-agents", Number: 42, State: "closed", Merged: true, Data: data}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -295,7 +327,7 @@ func TestInternalArchiveMintsDoneForTerminalPairs(t *testing.T) {
 		{name: "closed issue mints done", id: "ar-terminal-closed-issue-mints-done", seed: func(ctx context.Context, mem *state.MemoryBoardCacheStore) { seedIssue(ctx, mem, 7, "closed") }, extra: map[string]any{"issue_number": 7}, wantStatus: state.TaskStatusDone, wantTitle: "Cached issue"},
 		{name: "open issue still solving", id: "ar-terminal-open-issue-still-solving", seed: func(ctx context.Context, mem *state.MemoryBoardCacheStore) { seedIssue(ctx, mem, 8, "open") }, extra: map[string]any{"issue_number": 8}, wantStatus: state.TaskStatusSolving, wantTitle: "Cached issue"},
 		{name: "merged linked PR mints issue-keyed done", id: "ar-terminal-merged-linked-PR-mints-issue-keyed-done", seed: seedMergedPR, extra: map[string]any{"issue_number": 7}, wantStatus: state.TaskStatusDone, wantTitle: "issue #7"},
-		{name: "merged PR mints PR-keyed done", id: "ar-terminal-merged-PR-mints-PR-keyed-done", seed: seedMergedPR, wantStatus: state.TaskStatusDone, wantTitle: "PR #42"},
+		{name: "merged PR mints PR-keyed done", id: "ar-terminal-merged-PR-mints-PR-keyed-done", seed: seedMergedPR, wantStatus: state.TaskStatusDone, wantTitle: "Cached PR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

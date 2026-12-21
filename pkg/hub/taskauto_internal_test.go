@@ -6,10 +6,13 @@ package hub
 // transition on both detection seams.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"strings"
 	"sync"
 	"testing"
@@ -458,6 +461,123 @@ func TestMayLazyStampTaskGate(t *testing.T) {
 			tc.mut(m)
 			if got := mayLazyStampTask(m, tc.kind); got != tc.want {
 				t.Fatalf("mayLazyStampTask = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// postArchiveMintRequest builds a minimal /internal/archive request (metadata
+// part only) for the TaskWatcher-backed lazy-mint test.
+func postArchiveMintRequest(t *testing.T, token, sessionID string, extra map[string]any) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	metaHeader := make(textproto.MIMEHeader)
+	metaHeader.Set("Content-Disposition", `form-data; name="metadata"; filename="metadata.json"`)
+	metaHeader.Set("Content-Type", "application/json")
+	mp, err := mw.CreatePart(metaHeader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaJSON := map[string]any{
+		"session_id":   sessionID,
+		"session_kind": "review",
+		"repo":         "o/r",
+	}
+	for k, v := range extra {
+		metaJSON[k] = v
+	}
+	b, err := json.Marshal(metaJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mp.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/internal/archive", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Session-Id", sessionID)
+	req.Header.Set("Authorization", "Bearer "+token)
+	return req
+}
+
+// TestArchiveMintsDoneForTerminalPairsViaTaskWatcher: the TaskWatcher-backed
+// (--role=all) terminal archive mint (issue #768 review): with the live
+// watcher wired and NO BoardCacheStore configured at all, the fresh-archive
+// mint resolves the cache from the watcher's in-memory getIssue/getPull and
+// stamps done for already-terminal pairs (closed issue, merged linked PR,
+// merged PR-only), while an open pair still mints the non-terminal status.
+// Previously autoTaskCached read only s.boardReader (wired exclusively for
+// --role=web), leaving default --role=all hubs minting non-terminal statuses
+// for closed/merged work.
+func TestArchiveMintsDoneForTerminalPairsViaTaskWatcher(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mergedPR := func(w *TaskWatcher) {
+		w.prData["o/r#42"] = &PullInfo{Number: 42, State: "closed", Merged: true, Title: "Cached PR", HTMLURL: "https://github.com/o/r/pull/42"}
+	}
+	for _, tc := range []struct {
+		name       string
+		seed       func(*TaskWatcher)
+		extra      map[string]any
+		wantStatus state.TaskStatus
+		wantTitle  string
+	}{
+		{"closed issue mints done",
+			func(w *TaskWatcher) {
+				w.issueData["o/r#7"] = &IssueInfo{Number: 7, State: "closed", Title: "Cached issue"}
+			},
+			map[string]any{"issue_number": 7}, state.TaskStatusDone, "Cached issue"},
+		{"open issue still solving",
+			func(w *TaskWatcher) { w.issueData["o/r#8"] = &IssueInfo{Number: 8, State: "open", Title: "Open issue"} },
+			map[string]any{"issue_number": 8}, state.TaskStatusSolving, "Open issue"},
+		{"merged linked PR mints issue-keyed done",
+			mergedPR,
+			map[string]any{"issue_number": 7, "pr_number": 42}, state.TaskStatusDone, "issue #7"},
+		{"merged PR mints PR-keyed done",
+			mergedPR,
+			map[string]any{"pr_number": 42}, state.TaskStatusDone, "Cached PR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sessionID := "ar-watcher-" + strings.ReplaceAll(tc.name, " ", "-")
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks := state.NewMemoryTaskStore()
+			t.Cleanup(func() { _ = tasks.Close() })
+			srv := NewServer(Config{Store: store, Tasks: tasks, ArchiveSinkToken: "sink-token"})
+			w := NewTaskWatcher(nil, nil, 0)
+			tc.seed(w)
+			srv.SetTaskWatcher(w)
+
+			w2 := httptest.NewRecorder()
+			srv.Routes().ServeHTTP(w2, postArchiveMintRequest(t, "sink-token", sessionID, tc.extra))
+			if w2.Code != http.StatusOK {
+				t.Fatalf("archive status = %d, want 200 (%s)", w2.Code, w2.Body.String())
+			}
+			b, err := store.Get(ctx, sessions.MetadataKey(sessionID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m sessions.Metadata
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.TaskID == "" {
+				t.Fatal("watcher-backed terminal-pair archive did not stamp a task")
+			}
+			task, err := tasks.GetTask(ctx, m.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.Status != tc.wantStatus {
+				t.Fatalf("task status = %q, want %q", task.Status, tc.wantStatus)
+			}
+			if task.Title != tc.wantTitle {
+				t.Fatalf("task title = %q, want %q", task.Title, tc.wantTitle)
 			}
 		})
 	}

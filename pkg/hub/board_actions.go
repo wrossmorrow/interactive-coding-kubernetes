@@ -238,6 +238,14 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	// already created by this point, so the 201 never fails on this), and
 	// the stamp follows the #738 rule: never on planner sessions, only on
 	// single-issue non-planner sessions with a session_id.
+	//
+	// The mint stays UNLINKED (no PlannerSessionID, issue #768 review),
+	// matching the plannerdrafts.go and archive.go mints: a session-linked
+	// row would make ListTasks(sessionID) non-empty, flipping the session
+	// onto the task-backed SubmitPlannerDrafts / UI loadIssueDrafts path
+	// and hiding any remaining unsubmitted transcript drafts. ExternalRef
+	// drives the lifecycle; the session's own TaskID stamp (non-planner
+	// single-issue sessions only) carries the linkage instead.
 	if s.tasks != nil {
 		mode := ""
 		switch {
@@ -247,22 +255,23 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 			mode = PlannerDraftModeQueue
 		}
 		if id, ok := s.ensureTaskForPair(r.Context(), req.Repo, created.Number, autoTaskSpec{
-			Title:            req.Title,
-			Body:             req.Body,
-			URL:              created.HTMLURL,
-			PlannerSessionID: req.SessionID,
-			Status:           autoTaskStatusForMode(mode),
+			Title:  req.Title,
+			Body:   req.Body,
+			URL:    created.HTMLURL,
+			Status: autoTaskStatusForMode(mode),
 		}); ok && req.SessionID != "" {
 			s.stampTaskIDForSession(r.Context(), req.SessionID, id)
 		}
 	}
 	// Record the created issue in the session's submission ledger BEFORE the
 	// mode follow-up (mirrors the transcript path's ordering, issue #768
-	// review): the minted Task row links this session, so a later solve-mode
-	// SubmitPlannerDrafts takes the task-backed path and — unless the ledger
-	// shows the follow-up landed — would re-post /solve (or re-apply the
-	// queued-solve label) on this already-dispatched issue. Upgraded below
-	// with the actual dispatch outcomes; best-effort and fail-open.
+	// review): the ledger shows the issue was created and — once the entry
+	// is upgraded below with the dispatch outcomes — that its /solve comment
+	// or queued-solve label already landed, so a later submission path
+	// never re-posts /solve (or re-applies the label) on this
+	// already-dispatched issue, and a !submit retry never re-creates the
+	// issue as a duplicate. Upgraded below with the actual dispatch
+	// outcomes; best-effort and fail-open.
 	if req.SessionID != "" {
 		s.recordSubmittedDraft(r.Context(), req.SessionID, req.Title, created.Number, created.HTMLURL, false, false)
 	}
@@ -305,7 +314,7 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	// Upgrade the ledger entry with the follow-ups that actually landed, so a
-	// later task-backed submit of this session sees them as dispatched and
+	// later submission path of this session sees them as dispatched and
 	// never re-posts /solve or re-applies the queued-solve label (issue #768
 	// review). A failed /solve comment returned above without reaching here,
 	// leaving the entry's flags undelivered so the re-dispatch stays
