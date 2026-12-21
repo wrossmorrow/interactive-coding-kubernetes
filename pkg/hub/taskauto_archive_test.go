@@ -189,3 +189,158 @@ func TestInternalArchiveLazilyCreatesTasks(t *testing.T) {
 		t.Fatalf("re-archive stamp = %q, drifted from %q", again.TaskID, issueStamp)
 	}
 }
+
+// TestBoardCreateIssueRecordsSubmissionLedger: a board-created issue with a
+// session_id records the submission in the session's ledger with the actual
+// dispatch outcome (issue #768 review): the minted Task row links the
+// session, so a later task-backed SubmitPlannerDrafts would otherwise
+// re-post /solve (or re-apply the queued-solve label) on an issue whose
+// follow-up already landed. A failed queued-solve label stays recorded as
+// undelivered so the retry re-attempts it.
+func TestBoardCreateIssueRecordsSubmissionLedger(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		title      string
+		extra      map[string]any
+		labelFail  bool
+		wantSolve  bool
+		wantQueued bool
+	}{
+		{name: "plain create", title: "ledger plain"},
+		{name: "solve", title: "ledger solve", extra: map[string]any{"solve": true}, wantSolve: true},
+		{name: "queue_solve", title: "ledger queue", extra: map[string]any{"queue_solve": true}, wantQueued: true},
+		{name: "queue_solve label failure", title: "ledger qfail", extra: map[string]any{"queue_solve": true}, labelFail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gh := &fakeGitHub{}
+			if tc.labelFail {
+				gh = &fakeGitHub{
+					Body: map[string]any{"number": 42, "html_url": "https://github.com/owner/name/issues/42"},
+					PathStatus: map[string]int{
+						"POST /repos/owner/name/issues/42/labels": http.StatusUnprocessableEntity,
+					},
+				}
+			}
+			srv, _, store := newBoardSolveGateServer(t, gh)
+			h := srv.Routes()
+			seedSessionMetadata(t, store, &sessions.Metadata{
+				SessionID:   "sess-board-ledger",
+				SessionKind: sessions.KindPlanner,
+				Status:      sessions.StatusActive,
+				Repo:        "owner/name",
+			})
+			body := map[string]any{"repo": "owner/name", "title": tc.title, "session_id": "sess-board-ledger"}
+			for k, v := range tc.extra {
+				body[k] = v
+			}
+			rec := boardPost(t, h, "/api/board/issues", body, map[string]string{
+				"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp" + "_test_token",
+			})
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("create issue status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+			}
+			b, err := store.Get(ctx, sessions.MetadataKey("sess-board-ledger"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m sessions.Metadata
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.SubmittedDrafts) != 1 {
+				t.Fatalf("SubmittedDrafts = %+v, want exactly 1 ledger entry", m.SubmittedDrafts)
+			}
+			d := m.SubmittedDrafts[0]
+			if d.Title != tc.title || d.IssueNumber != 42 ||
+				d.SolveDispatched != tc.wantSolve || d.QueuedDispatched != tc.wantQueued {
+				t.Fatalf("ledger entry = %+v, want %q #42 solve=%v queued=%v", d, tc.title, tc.wantSolve, tc.wantQueued)
+			}
+		})
+	}
+}
+
+// TestInternalArchiveMintsDoneForTerminalPairs: when the board cache already
+// knows a pair is terminal — the cached issue is closed, or a cached PR (the
+// session's own PR, or the linked PR of an issue-keyed row) is merged — the
+// archive mint stamps done instead of a non-terminal status (issue #768
+// review): after archive time no lifecycle transition can ever fire again,
+// so the row would wedge in solving/in_review forever while suppressing
+// later mints. An open pair still mints the non-terminal status.
+func TestInternalArchiveMintsDoneForTerminalPairs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	seedIssue := func(ctx context.Context, mem *state.MemoryBoardCacheStore, number int, issueState string) {
+		t.Helper()
+		if err := mem.UpsertIssue(ctx, state.IssueCacheRecord{Repo: "wrossmorrow/k8s-agents", Number: number, State: issueState, Title: "Cached issue"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedMergedPR := func(ctx context.Context, mem *state.MemoryBoardCacheStore) {
+		t.Helper()
+		if err := mem.UpsertPR(ctx, state.PRCacheRecord{Repo: "wrossmorrow/k8s-agents", Number: 42, State: "closed", Merged: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		seed       func(context.Context, *state.MemoryBoardCacheStore)
+		extra      map[string]any
+		id         string
+		wantStatus state.TaskStatus
+		wantTitle  string
+	}{
+		{name: "closed issue mints done", id: "ar-terminal-closed-issue-mints-done", seed: func(ctx context.Context, mem *state.MemoryBoardCacheStore) { seedIssue(ctx, mem, 7, "closed") }, extra: map[string]any{"issue_number": 7}, wantStatus: state.TaskStatusDone, wantTitle: "Cached issue"},
+		{name: "open issue still solving", id: "ar-terminal-open-issue-still-solving", seed: func(ctx context.Context, mem *state.MemoryBoardCacheStore) { seedIssue(ctx, mem, 8, "open") }, extra: map[string]any{"issue_number": 8}, wantStatus: state.TaskStatusSolving, wantTitle: "Cached issue"},
+		{name: "merged linked PR mints issue-keyed done", id: "ar-terminal-merged-linked-PR-mints-issue-keyed-done", seed: seedMergedPR, extra: map[string]any{"issue_number": 7}, wantStatus: state.TaskStatusDone, wantTitle: "issue #7"},
+		{name: "merged PR mints PR-keyed done", id: "ar-terminal-merged-PR-mints-PR-keyed-done", seed: seedMergedPR, wantStatus: state.TaskStatusDone, wantTitle: "PR #42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sessionID := tc.id
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks := state.NewMemoryTaskStore()
+			t.Cleanup(func() { _ = tasks.Close() })
+			mem := state.NewMemoryBoardCacheStore()
+			tc.seed(ctx, mem)
+			srv := hub.NewServer(hub.Config{
+				Store:            store,
+				Tasks:            tasks,
+				ArchiveSinkToken: "sink-secret-token",
+				BoardCache:       mem,
+			})
+			h := srv.Routes()
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, buildArchiveRequestWithSessionID(t, "sink-secret-token", sessionID, tc.extra))
+			if w.Code != http.StatusOK {
+				t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+			}
+			b, err := store.Get(ctx, sessions.MetadataKey(sessionID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m sessions.Metadata
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.TaskID == "" {
+				t.Fatal("terminal-pair archive did not stamp a task")
+			}
+			task, err := tasks.GetTask(ctx, m.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.Status != tc.wantStatus {
+				t.Fatalf("task status = %q, want %q", task.Status, tc.wantStatus)
+			}
+			if task.Title != tc.wantTitle {
+				t.Fatalf("task title = %q, want %q", task.Title, tc.wantTitle)
+			}
+		})
+	}
+}

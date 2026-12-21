@@ -164,67 +164,102 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 // numbers share one sequence per repo. Titles come from the board cache
 // when it is wired and knows the pair, else the counted placeholder style
 // (refined later when the board cache/webhook supplies a real title).
+//
+// When the board cache already knows the pair is terminal — the cached
+// issue is closed, or a cached PR (the session's own or, issue-keyed, its
+// linked PR) is merged — the row is minted done instead: by archive time no
+// lifecycle transition can ever fire again (issue-close needs an observed
+// non-closed -> closed transition, merges are watermark/CAS-guarded to
+// their one-shot delivery), so a non-terminal mint would wedge forever
+// (mirrors importIssueKeyed/importPRKeyed's done mapping).
 func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int) (string, bool) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return "", false
 	}
 	if issueNumber > 0 {
-		title, url := s.autoTaskTitle(ctx, false, repo, issueNumber)
+		cached := s.autoTaskCached(ctx, false, repo, issueNumber)
+		title, url := cached.title, cached.url
 		if title == "" {
 			title = fmt.Sprintf("issue #%d", issueNumber)
 		}
 		if url == "" {
 			url = fmt.Sprintf("https://github.com/%s/issues/%d", repo, issueNumber)
 		}
+		status := state.TaskStatusSolving
+		if cached.terminal || (prNumber > 0 && s.autoTaskCached(ctx, true, repo, prNumber).terminal) {
+			status = state.TaskStatusDone
+		}
 		return s.ensureTaskForPair(ctx, repo, issueNumber, autoTaskSpec{
-			Title: title, URL: url, Status: state.TaskStatusSolving,
+			Title: title, URL: url, Status: status,
 		})
 	}
 	if prNumber > 0 {
-		title, url := s.autoTaskTitle(ctx, true, repo, prNumber)
+		cached := s.autoTaskCached(ctx, true, repo, prNumber)
+		title, url := cached.title, cached.url
 		if title == "" {
 			title = fmt.Sprintf("PR #%d", prNumber)
 		}
 		if url == "" {
 			url = fmt.Sprintf("https://github.com/%s/pull/%d", repo, prNumber)
 		}
+		status := state.TaskStatusInReview
+		if cached.terminal {
+			status = state.TaskStatusDone
+		}
 		return s.ensureTaskForPair(ctx, repo, prNumber, autoTaskSpec{
-			Title: title, URL: url, Status: state.TaskStatusInReview, PRNumber: prNumber,
+			Title: title, URL: url, Status: status, PRNumber: prNumber,
 		})
 	}
 	return "", false
 }
 
-// autoTaskTitle resolves the lazily-created task's title and ExternalRef.URL
-// from the shared board cache (issue #768): the cached issue/PR record for
-// (repo, number) when the store-backed board read path is wired and knows
-// the pair. Fail-open: no reader, a store error, or an unknown pair yields
-// ("", "") and the caller falls back to the counted placeholder.
-func (s *Server) autoTaskTitle(ctx context.Context, isPR bool, repo string, number int) (string, string) {
+// autoTaskCacheInfo is the board-cache projection the archive mint needs for
+// one (repo, number) pair: the cached title/ExternalRef.URL and whether the
+// cached record is already terminal (issue closed / PR merged).
+type autoTaskCacheInfo struct {
+	title    string
+	url      string
+	terminal bool
+}
+
+// autoTaskCached resolves the lazily-created task's title, ExternalRef.URL,
+// and terminal state from the shared board cache (issue #768): the cached
+// issue/PR record for (repo, number) when the store-backed board read path
+// is wired and knows the pair. Fail-open: no reader, a store error, or an
+// unknown pair yields the zero value and the caller falls back to the
+// counted placeholder / non-terminal status.
+func (s *Server) autoTaskCached(ctx context.Context, isPR bool, repo string, number int) autoTaskCacheInfo {
 	if s.boardReader == nil || s.boardReader.store == nil {
-		return "", ""
+		return autoTaskCacheInfo{}
 	}
 	snap, err := s.boardReader.store.LoadBoardCache(ctx)
 	if err != nil {
 		log.Printf("task auto: load board cache for %s#%d: %v", repo, number, err)
-		return "", ""
+		return autoTaskCacheInfo{}
 	}
 	if !isPR {
 		for _, rec := range snap.Issues {
 			if rec.Repo == repo && rec.Number == number {
-				return strings.TrimSpace(rec.Title), ""
+				return autoTaskCacheInfo{
+					title:    strings.TrimSpace(rec.Title),
+					terminal: strings.EqualFold(strings.TrimSpace(rec.State), "closed"),
+				}
 			}
 		}
-		return "", ""
+		return autoTaskCacheInfo{}
 	}
 	for _, rec := range snap.PRs {
 		if rec.Repo == repo && rec.Number == number {
 			info := decodeBackfillPR(rec)
-			return strings.TrimSpace(info.title), info.htmlURL
+			return autoTaskCacheInfo{
+				title:    strings.TrimSpace(info.title),
+				url:      info.htmlURL,
+				terminal: rec.Merged,
+			}
 		}
 	}
-	return "", ""
+	return autoTaskCacheInfo{}
 }
 
 // issueLinkageNumbers returns the distinct positive issue numbers across

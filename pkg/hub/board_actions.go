@@ -256,6 +256,16 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 			s.stampTaskIDForSession(r.Context(), req.SessionID, id)
 		}
 	}
+	// Record the created issue in the session's submission ledger BEFORE the
+	// mode follow-up (mirrors the transcript path's ordering, issue #768
+	// review): the minted Task row links this session, so a later solve-mode
+	// SubmitPlannerDrafts takes the task-backed path and — unless the ledger
+	// shows the follow-up landed — would re-post /solve (or re-apply the
+	// queued-solve label) on this already-dispatched issue. Upgraded below
+	// with the actual dispatch outcomes; best-effort and fail-open.
+	if req.SessionID != "" {
+		s.recordSubmittedDraft(r.Context(), req.SessionID, req.Title, created.Number, created.HTMLURL, false, false)
+	}
 
 	respBody := map[string]any{
 		"issue_number": created.Number,
@@ -293,6 +303,15 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		} else {
 			queueSolveOK = true
 		}
+	}
+	// Upgrade the ledger entry with the follow-ups that actually landed, so a
+	// later task-backed submit of this session sees them as dispatched and
+	// never re-posts /solve or re-applies the queued-solve label (issue #768
+	// review). A failed /solve comment returned above without reaching here,
+	// leaving the entry's flags undelivered so the re-dispatch stays
+	// recoverable.
+	if req.SessionID != "" {
+		s.recordSubmittedDraft(r.Context(), req.SessionID, req.Title, created.Number, created.HTMLURL, solveCommentOK, queueSolveOK)
 	}
 	// Report the submission to the outbound notifier (issue #550): the
 	// notifier renders it into the planner's /plan Slack thread when the

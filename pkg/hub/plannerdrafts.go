@@ -678,16 +678,20 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 		s.linkIssueToSession(ctx, sessionID, created.Number, repo)
 		// Lazy Task row (issue #768): the zero-task transcript fallback
 		// creates issues outside the task pipeline, so mint the lifecycle row
-		// (status matches the submit mode) — best-effort and fail-open, and
-		// never stamped on the session: this is a planner session, which the
-		// #738 rule excludes from task_id stamping.
+		// (status matches the submit mode) — best-effort and fail-open. The
+		// row is deliberately left UNLINKED (no PlannerSessionID), matching
+		// the archive seam's unlinked mint: stamping the session here would
+		// make ListTasks(sessionID) non-empty and flip every later submit of
+		// this session onto the task-backed path, stranding any drafts whose
+		// GitHub create failed in this batch — the transcript path is the
+		// only place a retry can still see them — and hiding drafts authored
+		// after this fallback submission from !submit entirely.
 		if s.tasks != nil {
 			s.ensureTaskForPair(ctx, repo, created.Number, autoTaskSpec{
-				Title:            title,
-				Body:             body,
-				URL:              created.HTMLURL,
-				PlannerSessionID: sessionID,
-				Status:           autoTaskStatusForMode(mode),
+				Title:  title,
+				Body:   body,
+				URL:    created.HTMLURL,
+				Status: autoTaskStatusForMode(mode),
 			})
 		}
 		// Record the created issue in the submission ledger BEFORE the mode

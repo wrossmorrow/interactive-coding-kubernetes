@@ -196,8 +196,17 @@ func TestSubmitPlannerDraftsLegacyPathCreatesTaskRows(t *testing.T) {
 			if task.Status != tc.want {
 				t.Fatalf("task status = %q, want %q", task.Status, tc.want)
 			}
-			if task.PlannerSessionID != "sess-legacy" || task.Title != "Bare draft" {
-				t.Fatalf("task = %+v, want planner sess-legacy titled \"Bare draft\"", task)
+			// The mint stays UNLINKED (no PlannerSessionID): a session-linked
+			// row would flip this session onto the task-backed submit path and
+			// strand the transcript path's un-submitted drafts (issue #768
+			// review).
+			if task.PlannerSessionID != "" || task.Title != "Bare draft" {
+				t.Fatalf("task = %+v, want unlinked task titled \"Bare draft\"", task)
+			}
+			if linked, err := tasks.ListTasks(ctx, "sess-legacy"); err != nil {
+				t.Fatal(err)
+			} else if len(linked) != 0 {
+				t.Fatalf("session lists %d tasks, want 0 (the mint must not flip the session onto the task-backed submit path): %+v", len(linked), linked)
 			}
 			// #738 rule: the planner session is never stamped.
 			meta, err := store.Get(ctx, sessions.MetadataKey("sess-legacy"))
