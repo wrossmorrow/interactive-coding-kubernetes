@@ -587,6 +587,83 @@ func TestAutoUnblockNotPlannedCloseDoesNotDispatch(t *testing.T) {
 	}
 }
 
+// TestAutoUnblockAfterPRMergeCompletedCloseDispatchesOnce pins the #769
+// review regression: for a "Closes #N" PR, the merge (markTaskDoneForPR)
+// frequently lands before GitHub's issue close (markTaskDoneForIssue) is
+// observed. The merge path deliberately skips the #733 auto-unblock, so the
+// completed close arriving on the ALREADY-done task must still run the
+// unblock — otherwise the queued dependent is stranded forever. Repeat
+// close signals must not double-dispatch (the claim-first CAS guard).
+func TestAutoUnblockAfterPRMergeCompletedCloseDispatchesOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, w, _, gh, tasks := unblockFixture(t, true)
+
+	// The PR merge lands first: the blocker task flips done via the PR path
+	// (no /solve — the merge path never auto-unblocks).
+	w.hub.markTaskDoneForPR(ctx, "o/r", 77, &PullInfo{
+		Number: 77, State: "closed", Merged: true, MergeCommitSHA: "sha",
+		Head: "bot/issue-9", UpdatedAt: "2026-01-01T00:00:00Z",
+	})
+	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+		t.Fatalf("blocker status after PR merge = %q, want done", got)
+	}
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
+		t.Fatalf("dependent status after PR merge = %q, want queued (merge never unblocks)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 0 {
+		t.Fatalf("comments on issue #2 after PR merge = %v, want none", got)
+	}
+
+	// The completed issue close lands afterwards: the task is already done,
+	// but the #733 auto-unblock must still fire here — exactly once.
+	closed := closedIssueWebhook(9) // StateReason: "completed"
+	w.webhookIssue(ctx, closed)
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status after late completed close = %q, want solving", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 1 || got[0] != "/solve" {
+		t.Fatalf("comments on issue #2 = %v, want exactly one /solve", got)
+	}
+
+	// A repeat close signal: the claim CAS guards — no second dispatch.
+	w.webhookIssue(ctx, closed)
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusSolving {
+		t.Fatalf("dependent status after repeat close = %q, want solving", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 1 {
+		t.Fatalf("comments on issue #2 after repeat close = %v, want still exactly one", got)
+	}
+}
+
+// TestAutoUnblockAfterPRMergeNotPlannedCloseDoesNotDispatch is the gate
+// side of the same #769 review fix: the merge-beats-close compensation only
+// applies to a completed close — a blocker already done via the PR path and
+// then closed as not_planned keeps its dependents queued.
+func TestAutoUnblockAfterPRMergeNotPlannedCloseDoesNotDispatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, w, _, gh, tasks := unblockFixture(t, true)
+
+	w.hub.markTaskDoneForPR(ctx, "o/r", 77, &PullInfo{
+		Number: 77, State: "closed", Merged: true, MergeCommitSHA: "sha",
+		Head: "bot/issue-9", UpdatedAt: "2026-01-01T00:00:00Z",
+	})
+
+	closed := closedIssueWebhook(9)
+	closed.StateReason = "not_planned"
+	w.webhookIssue(ctx, closed)
+	if got := lifecycleStatus(t, tasks, "task-blocker"); got != state.TaskStatusDone {
+		t.Fatalf("blocker status = %q, want done", got)
+	}
+	if got := lifecycleStatus(t, tasks, "task-dep"); got != state.TaskStatusQueued {
+		t.Fatalf("dependent status on not_planned close = %q, want queued (gate holds)", got)
+	}
+	if got := unblockComments(t, gh, 2); len(got) != 0 {
+		t.Fatalf("comments on issue #2 on not_planned close = %v, want none", got)
+	}
+}
+
 // TestAutoUnblockPollSeamHonorsStateReason: the poll fetch carries
 // state_reason through IssueInfo (board_fetcher parses it), so the poll
 // detection seam applies the same gate: a poll-observed completed close

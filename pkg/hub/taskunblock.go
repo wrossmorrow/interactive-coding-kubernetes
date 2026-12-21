@@ -74,9 +74,13 @@ var defaultTaskUnblockPostBackoffs = []time.Duration{250 * time.Millisecond, tim
 // unblockDependentsOnDone runs after a task transitioned to done (issue
 // #733): every queued dependent whose non-abandoned dependencies are all
 // done now is dispatched (see the file header). Called from
-// markTaskDoneForIssue only on an actual queued/solving/in_review → done
-// transition, so repeat close signals never re-enter. No-op with the flag
-// off (cfg.TasksAutoUnblock).
+// markTaskDoneForIssue on the queued/solving/in_review → done transition,
+// and (as merge-beats-close compensation, #769 review) when the completed
+// issue-close finds the task already done via markTaskDoneForPR — re-entry
+// is safe because dispatchUnblockedTask claims each dependent with a CAS
+// queued → solving before posting and re-verifies all dependencies, so
+// repeat close signals never double-dispatch. No-op with the flag off
+// (cfg.TasksAutoUnblock).
 func (s *Server) unblockDependentsOnDone(ctx context.Context, doneTask *state.Task) {
 	if s == nil || s.tasks == nil || !s.tasksAutoUnblock {
 		return

@@ -358,10 +358,13 @@ func TestSubmitTasksZeroTasksFallsBackToLegacyTranscript(t *testing.T) {
 	// Explicit task_ids on a taskless session fail closed instead of
 	// falling through to the transcript fallback (which would create every
 	// transcript draft the caller never addressed): the request is rejected
-	// before any GitHub call.
+	// before any GitHub call. A fresh session: the fallback submission above
+	// now lazily mints Task rows for the transcript's issues (issue #768),
+	// so sess-legacy-tasks is no longer taskless.
+	seedPlannerDraftSession(t, store, "sess-legacy-taskless", draftChainText())
 	issuesBefore := len(gh.issues)
 	for _, ids := range [][]string{{"task-nope"}, {}} {
-		if _, err := srv.SubmitTasks(context.Background(), "sess-legacy-tasks", PlannerDraftModeSolve, ids); err == nil || !strings.Contains(err.Error(), "no tasks") {
+		if _, err := srv.SubmitTasks(context.Background(), "sess-legacy-taskless", PlannerDraftModeSolve, ids); err == nil || !strings.Contains(err.Error(), "no tasks") {
 			t.Fatalf("explicit-ids taskless err = %v, want a no-tasks error", err)
 		}
 	}

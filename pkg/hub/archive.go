@@ -316,6 +316,22 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		meta.ExitCode = 0
 	}
 
+	// Board-cache resolution for the lazy Task mint below (issue #768),
+	// hoisted OUT of the state.Update closure: on --role=web the lookup
+	// loads the shared BoardCacheStore from the Postgres pool, and a board
+	// load inside the Update transaction risks pgx pool starvation (the
+	// transaction may hold while waiting for a connection every other
+	// Update already holds). For a FRESH archive the mint inputs — repo,
+	// issue number, PR number, and the #738 gate — are exactly the
+	// pre-closure meta: every preservation branch inside the closure is
+	// gated on existing != nil, so none of them can run on the fresh path.
+	// Resolved only when the gate could fire; a non-fresh record simply
+	// ignores it (the mint itself stays fresh-gated inside the closure).
+	var lazyTaskCache archivedTaskCache
+	if mayLazyStampTask(meta, kind) && (meta.IssueNumber > 0 || meta.PRNumber > 0) {
+		lazyTaskCache = s.resolveArchivedTaskCache(r.Context(), meta.Repo, meta.IssueNumber, meta.PRNumber)
+	}
+
 	// Serialize the late-active check, the preservation reads, and the
 	// transcript/patch writes against the rest of the finalize path (closed
 	// archive updates and handleCloseSession) through the state layer's
@@ -443,6 +459,19 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 				// ok=false (transient task-store failure) leaves the stamp empty;
 				// there is no stored record to preserve on record creation.
 				if id, ok := s.resolveTaskIDForIssue(r.Context(), archiveRepo, meta.IssueNumber); ok {
+					meta.TaskID = id
+				}
+			}
+			// Lazy Task creation (issue #768): the CI runner's archive is the
+			// only production path that creates externally-filed issue/PR-linked
+			// records, and no Task row owns such a pair yet — mint one (issue-
+			// keyed solving, or PR-keyed in_review for PR-only work) so the work
+			// gets lifecycle tracking, then stamp per the #738 rule (mayLazyStampTask:
+			// planner and multi-issue sessions excluded — stamping either would
+			// pick an arbitrary child). ensureTaskForPair is fail-closed: a
+			// task-store hiccup never fakes a miss and double-creates.
+			if mayLazyStampTask(meta, kind) {
+				if id, ok := s.ensureTaskForArchivedSession(r.Context(), archiveRepo, meta.IssueNumber, meta.PRNumber, lazyTaskCache); ok {
 					meta.TaskID = id
 				}
 			}

@@ -108,7 +108,10 @@ func forgeIsGitHub(forge string) bool { return forge == "" || forge == boardCach
 // imported (see applyBoardSnapshotLocked's token-scoped ETag note), so the
 // first sweep after hydration cold-fetches rather than burning 200s on dead
 // ETags. Returns whether any applied payload record differed from the
-// in-memory state.
+// in-memory state. After applying the snapshot, every restored Merged PR is
+// re-enqueued into pendingTaskMerges (requeueHydratedTaskMerges): the retry
+// set is process-local, while both halves of the merge evidence it compensates
+// for are persisted.
 func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	w.mu.Lock()
 	if w.hydrated {
@@ -129,8 +132,43 @@ func (w *TaskWatcher) hydrateBoardCache(ctx context.Context) bool {
 	w.mu.Lock()
 	changed := w.applyBoardSnapshotLocked(snap)
 	w.mu.Unlock()
+	w.requeueHydratedTaskMerges()
 	w.flushReleaseInvalidation(ctx)
 	return changed
+}
+
+// requeueHydratedTaskMerges enqueues the pending task-merge retry key for
+// every hydrated cached PR recorded Merged (#769 review follow-up). The
+// pendingTaskMerges retry set is process-local, but both halves of the
+// evidence that suppress merge re-detection are persisted to the shared
+// board cache and restored by hydrateBoardCache: the Merged PR record and
+// the merged notification watermark. A hub restart between a transient
+// markTaskDoneForPR failure and the next PollOnce therefore empties the set
+// while every re-detection path stays silent (the webhook path sees the
+// restored watermark already fired, the poll path sees prev != nil with no
+// flip), and a PR-keyed row — which has no issue-close compensation path —
+// would strand in solving/in_review forever. Re-enqueueing the hydrated
+// Merged pairs at hydrate time also covers anything else that persisted
+// Merged without a settled done transition; the retry's CAS / "already
+// terminal -> settle" arms make the redundant re-fire harmless, and keys
+// with no task owner settle and prune on the first sweep (resolveTaskForPR
+// resolves the bot/issue-<N> stitch from the cached PR without a session
+// scan). No-op when no task store is wired (retryPendingTaskMerges would
+// not drain the set anyway).
+func (w *TaskWatcher) requeueHydratedTaskMerges() {
+	if w == nil || w.hub == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key, info := range w.prData {
+		if info != nil && info.Merged {
+			if w.pendingTaskMerges == nil {
+				w.pendingTaskMerges = map[string]bool{}
+			}
+			w.pendingTaskMerges[key] = true
+		}
+	}
 }
 
 // applyBoardSnapshotLocked applies a loaded snapshot to the in-memory board

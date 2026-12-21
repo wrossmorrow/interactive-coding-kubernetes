@@ -231,6 +231,51 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
 	}
 
+	// Lazy Task row (issue #768): a board-created issue never passes the
+	// planner-MCP draft pipeline, so mint its lifecycle row here. Status
+	// matches the submit mode: plain create → submitted, solve → solving,
+	// queue_solve → queued. Best-effort and fail-open (the GitHub issue is
+	// already created by this point, so the 201 never fails on this), and
+	// the stamp follows the #738 rule: never on planner sessions, only on
+	// single-issue non-planner sessions with a session_id.
+	//
+	// The mint stays UNLINKED (no PlannerSessionID, issue #768 review),
+	// matching the plannerdrafts.go and archive.go mints: a session-linked
+	// row would make ListTasks(sessionID) non-empty, flipping the session
+	// onto the task-backed SubmitPlannerDrafts / UI loadIssueDrafts path
+	// and hiding any remaining unsubmitted transcript drafts. ExternalRef
+	// drives the lifecycle; the session's own TaskID stamp (non-planner
+	// single-issue sessions only) carries the linkage instead.
+	if s.tasks != nil {
+		mode := ""
+		switch {
+		case req.Solve:
+			mode = PlannerDraftModeSolve
+		case req.QueueSolve:
+			mode = PlannerDraftModeQueue
+		}
+		if id, ok := s.ensureTaskForPair(r.Context(), req.Repo, created.Number, autoTaskSpec{
+			Title:  req.Title,
+			Body:   req.Body,
+			URL:    created.HTMLURL,
+			Status: autoTaskStatusForMode(mode),
+		}); ok && req.SessionID != "" {
+			s.stampTaskIDForSession(r.Context(), req.SessionID, id)
+		}
+	}
+	// Record the created issue in the session's submission ledger BEFORE the
+	// mode follow-up (mirrors the transcript path's ordering, issue #768
+	// review): the ledger shows the issue was created and — once the entry
+	// is upgraded below with the dispatch outcomes — that its /solve comment
+	// or queued-solve label already landed, so a later submission path
+	// never re-posts /solve (or re-applies the label) on this
+	// already-dispatched issue, and a !submit retry never re-creates the
+	// issue as a duplicate. Upgraded below with the actual dispatch
+	// outcomes; best-effort and fail-open.
+	if req.SessionID != "" {
+		s.recordSubmittedDraft(r.Context(), req.SessionID, req.Title, created.Number, created.HTMLURL, false, false)
+	}
+
 	respBody := map[string]any{
 		"issue_number": created.Number,
 		"html_url":     created.HTMLURL,
@@ -267,6 +312,15 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		} else {
 			queueSolveOK = true
 		}
+	}
+	// Upgrade the ledger entry with the follow-ups that actually landed, so a
+	// later submission path of this session sees them as dispatched and
+	// never re-posts /solve or re-applies the queued-solve label (issue #768
+	// review). A failed /solve comment returned above without reaching here,
+	// leaving the entry's flags undelivered so the re-dispatch stays
+	// recoverable.
+	if req.SessionID != "" {
+		s.recordSubmittedDraft(r.Context(), req.SessionID, req.Title, created.Number, created.HTMLURL, solveCommentOK, queueSolveOK)
 	}
 	// Report the submission to the outbound notifier (issue #550): the
 	// notifier renders it into the planner's /plan Slack thread when the

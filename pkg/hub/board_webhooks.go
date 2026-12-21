@@ -302,6 +302,17 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 				w.upsertPRCache(ctx, repo, pr.Number)
 				w.broadcastWebhookUpdate()
 				if prMerged {
+					// Task lifecycle (issue #768): this stale-cache branch is
+					// the only path left that can observe this merge — the Merged
+					// mark is set here, so the poll's prMergedTransition can never
+					// fire and later redeliveries are suppressed by it — so the
+					// CAS-guarded done transition fires from the cached record
+					// (a no-op if the transition already happened elsewhere).
+					// A transient TaskStore failure leaves the key pending for the
+					// next PollOnce sweep to re-attempt (#769 review).
+					if w.hub != nil {
+						w.setPendingTaskMerge(repo, pr.Number, !w.hub.markTaskDoneForPR(ctx, repo, pr.Number, cached))
+					}
 					// Use cached, not info: the payload is stale by
 					// construction in this path, so cached carries the
 					// fresher Title/HTMLURL/diff stats for the event.
@@ -357,6 +368,17 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		}
 	}
 	prMergedFired := prMergedTransition(prev, info) && !mark.Merged
+	// taskMerged is the task-lifecycle merge signal (issue #768): like
+	// taskReview it is deliberately NOT gated on the notification
+	// watermark. A first-seen merged delivery (cold cache after a restart,
+	// a lost "opened" webhook, or a poll that has not swept yet) has
+	// prev == nil, so prMergedTransition never fires — yet caching the
+	// record with Merged=true would permanently block the poll's first-seen
+	// self-heal too. markTaskDoneForPR is CAS-guarded and idempotent, so
+	// firing on first-seen merged deliveries is safe; only the pr_merged
+	// notification stays watermark-gated (mirrors the poll path's taskMerged
+	// backstop in fetchPR).
+	taskMerged := prMergedFired || (prev == nil && info.Merged)
 	if prOpened {
 		mark.Opened = true
 		w.prNotified[key] = mark
@@ -390,6 +412,15 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// false), yet the open itself was never announced and must still notify.
 	if taskReview && w.hub != nil {
 		w.hub.markTaskInReviewForPR(ctx, repo, pr.Number, info)
+	}
+	// Task lifecycle (issue #768): a merged PR advances its task to done
+	// (PR-keyed rows and merged-with-open-issue cases; the CAS guard in
+	// markTaskDoneForPR keeps webhook+poll double-detection idempotent).
+	// A transient TaskStore failure leaves the key pending for the next
+	// PollOnce sweep to re-attempt — the cached Merged record above
+	// suppresses every later re-detection (#769 review).
+	if taskMerged && w.hub != nil {
+		w.setPendingTaskMerge(repo, pr.Number, !w.hub.markTaskDoneForPR(ctx, repo, pr.Number, info))
 	}
 	switch {
 	case prOpened:

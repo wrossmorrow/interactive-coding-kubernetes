@@ -50,7 +50,11 @@ import (
 // stateReason is the closed issue's GitHub state_reason ("" when unknown):
 // the done transition fires for ANY close (the issue did close), but the
 // #733 auto-unblock consequence is gated on state_reason == completed
-// (issueCloseSatisfiedDependencies) — see there for the decision.
+// (issueCloseSatisfiedDependencies) — see there for the decision. A task
+// the merged-PR path already transitioned to done (a "Closes #N" PR merged
+// before GitHub's issue close is observed — the common ordering) still runs
+// the #733 auto-unblock on the completed close: the merge path skips it,
+// and re-entry is CAS-guarded in dispatchUnblockedTask (#769 review).
 func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNumber int, stateReason string) {
 	if s == nil || s.tasks == nil {
 		return
@@ -66,6 +70,12 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		}
 		return
 	}
+	// alreadyDone records the task was ALREADY done when this close signal
+	// arrived (the CAS closure saw TaskStatusDone) — the merged-PR path
+	// (markTaskDoneForPR) beating GitHub's issue close for a "Closes #N"
+	// PR. The #733 auto-unblock must still run on the completed close in
+	// that case; the merge path deliberately skips it.
+	alreadyDone := false
 	updated, err := s.tasks.UpdateTask(ctx, task.ID, func(t *state.Task) (*state.Task, error) {
 		if t == nil {
 			return nil, nil
@@ -74,9 +84,12 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		case state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusInReview:
 			t.Status = state.TaskStatusDone
 			return t, nil
+		case state.TaskStatusDone:
+			alreadyDone = true
+			return nil, nil
 		default:
-			// Terminal (done) or abandoned (never resurrect) — and a
-			// pre-dispatch task has no issue-close work to account for.
+			// Abandoned (never resurrect) — and a pre-dispatch task has no
+			// issue-close work to account for.
 			return nil, nil
 		}
 	})
@@ -99,7 +112,97 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		} else {
 			log.Printf("task lifecycle: task %s closed as %q (not \"completed\"); dependents not auto-unblocked (chain-workflow state_reason gate)", task.ID, strings.TrimSpace(stateReason))
 		}
+		return
 	}
+	if alreadyDone && issueCloseSatisfiedDependencies(stateReason) {
+		// Merge-beats-close compensation (#769 review): a "Closes #N" PR
+		// merge frequently lands markTaskDoneForPR first, and the merge path
+		// deliberately does NOT auto-unblock. Without this, the subsequent
+		// completed issue-close found the task already done and silently
+		// skipped unblockDependentsOnDone, permanently stranding queued
+		// dependents. Re-entry is safe: dispatchUnblockedTask claims the
+		// dependent with a CAS queued → solving before posting /solve and
+		// re-verifies all dependencies, so repeat close signals cannot
+		// double-dispatch. Abandoned tasks are excluded (alreadyDone is only
+		// set for TaskStatusDone).
+		log.Printf("task lifecycle: task %s already done (PR merge landed first); running #733 auto-unblock on the completed close of %s#%d", task.ID, repo, issueNumber)
+		s.unblockDependentsOnDone(ctx, task)
+	}
+}
+
+// markTaskDoneForPR is the merged-PR half of the lifecycle (issue #768): a
+// merged PR advances its task to done, covering the two cases the issue-close
+// driver (markTaskDoneForIssue) misses — a PR-keyed task (PR-only work) and
+// a merged PR whose issue stays open. Resolution: the PR number itself is
+// looked up first (PR-keyed rows from lazy creation/backfill key
+// ExternalRef.Number on the PR number), then resolveTaskForPR falls back to
+// the stitch/session sources that resolve issue-keyed rows. The transition
+// carries the same CAS-guarded, fail-open UpdateTask discipline as
+// markTaskDoneForIssue: queued/solving/in_review advance to done; abandoned
+// and done tasks are never resurrected and repeat merge signals are cheap
+// no-ops. The #733 auto-unblock deliberately does NOT fire on merge (it is
+// gated on an issue close with state_reason == completed, review of #743).
+//
+// The return value distinguishes a definitive outcome (true) from a
+// transient TaskStore failure (false): the lookup hiccuped, or the CAS
+// UpdateTask write failed, so the transition never reached done and may
+// still be owed. Not-found, input no-ops, and CAS no-ops (done/abandoned)
+// are definitive. Callers queue the (repo, prNumber) key for retry when
+// they get false — a PR-keyed task has no issue-close compensation path,
+// and the cached Merged=true record suppresses every later webhook/poll
+// re-detection (fetchPR only self-heals on prev == nil), so without a
+// retry a single store blip would strand the task forever (#769 review).
+func (s *Server) markTaskDoneForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) bool {
+	if s == nil || s.tasks == nil {
+		return true
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" || prNumber <= 0 {
+		return true
+	}
+	transient := false
+	task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, prNumber)
+	if err != nil {
+		if !errors.Is(err, state.ErrTaskNotFound) {
+			log.Printf("task lifecycle: lookup task for PR #%d: %v", prNumber, err)
+			transient = true
+		}
+		task = nil
+	}
+	if task == nil {
+		var ok bool
+		task, ok = s.resolveTaskForPR(ctx, repo, prNumber, info)
+		if !ok {
+			transient = true
+		}
+	}
+	if task == nil {
+		// No task owns the PR: settled when resolution succeeded, pending
+		// when it was inconclusive on a transient store error.
+		return !transient
+	}
+	updated, err := s.tasks.UpdateTask(ctx, task.ID, func(t *state.Task) (*state.Task, error) {
+		if t == nil {
+			return nil, nil
+		}
+		switch t.Status {
+		case state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusInReview:
+			t.Status = state.TaskStatusDone
+			return t, nil
+		default:
+			// Terminal (done) or abandoned (never resurrect) — and a
+			// pre-dispatch task has no merged-PR work to account for.
+			return nil, nil
+		}
+	})
+	if err != nil {
+		log.Printf("task lifecycle: mark task %s done (PR #%d merged): %v", task.ID, prNumber, err)
+		return false
+	}
+	if updated != nil {
+		log.Printf("task lifecycle: task %s done (PR #%d merged)", updated.ID, prNumber)
+	}
+	return true
 }
 
 // issueCloseSatisfiedDependencies reports whether a closed issue's
@@ -190,7 +293,7 @@ func (s *Server) markTaskInReviewForPR(ctx context.Context, repo string, prNumbe
 	if s == nil || s.tasks == nil {
 		return
 	}
-	task := s.resolveTaskForPR(ctx, strings.TrimSpace(repo), prNumber, info)
+	task, _ := s.resolveTaskForPR(ctx, strings.TrimSpace(repo), prNumber, info)
 	if task == nil {
 		return
 	}
@@ -259,27 +362,45 @@ func applyPRReviewTransition(t *state.Task, prNumber int) bool {
 // List only runs for PRs the stitch cannot resolve (renamed branch and a
 // body without a closing keyword). The sources agree on the task's issue
 // number, so the order only matters for resolution cost.
-func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) *state.Task {
+//
+// The ok flag reports whether resolution was definitive: false means a
+// transient store failure (a LookupByIssueRef hiccup on any probe, or the
+// session-scan List) prevented the lookup — the caller should treat the
+// miss as inconclusive rather than settled. A LookupByIssueRef blip is
+// indistinguishable from a clean miss inside the closure alone, so the
+// transient flag is threaded out and poisons the miss: queueing the key
+// for retry is always safe (the transition is CAS-guarded and idempotent),
+// while discarding it would strand a PR-keyed task with no compensation
+// path (#769 review).
+func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) (*state.Task, bool) {
 	if repo == "" || prNumber <= 0 {
-		return nil
+		return nil, true
 	}
-	lookup := func(n int) *state.Task {
+	// lookup reports the task for issue n plus whether the probe hit a
+	// transient (non-NotFound) store error — a blip must never be settled
+	// as a definitive miss, since the caller's retry is the only
+	// compensation path for PR-keyed tasks.
+	lookup := func(n int) (*state.Task, bool) {
 		if n <= 0 {
-			return nil
+			return nil, false
 		}
 		task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, n)
 		if err != nil {
 			if !errors.Is(err, state.ErrTaskNotFound) {
 				log.Printf("task lifecycle: lookup task for PR #%d (issue #%d): %v", prNumber, n, err)
+				return nil, true
 			}
-			return nil
+			return nil, false
 		}
-		return task
+		return task, false
 	}
+	sawTransient := false
 	// 1. The head-branch stitch bot/issue-<N> (issue #553), falling back to
 	// a Closes/Fixes/Resolves #N line in the PR body.
-	if task := lookup(stitchIssueNumber(info)); task != nil {
-		return task
+	if task, transient := lookup(stitchIssueNumber(info)); task != nil {
+		return task, true
+	} else if transient {
+		sawTransient = true
 	}
 	// 2. Session metadata fallback: the hub auto-links a PR to the session
 	// whose branch matches it (PRAutoLinked, pkg/hub/ingest.go), and that
@@ -288,6 +409,7 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 		metas, err := s.state.List(ctx)
 		if err != nil {
 			log.Printf("task lifecycle: list sessions resolving PR #%d: %v", prNumber, err)
+			return nil, false
 		} else {
 			for _, m := range metas {
 				if m.PRNumber != prNumber || m.IssueNumber <= 0 {
@@ -299,11 +421,18 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 				if r := strings.TrimSpace(m.Repo); r != "" && r != repo {
 					continue
 				}
-				if task := lookup(m.IssueNumber); task != nil {
-					return task
+				task, transient := lookup(m.IssueNumber)
+				if transient {
+					sawTransient = true
+				}
+				if task != nil {
+					return task, true
 				}
 			}
 		}
 	}
-	return nil
+	// Any probe that saw a transient store error makes the miss
+	// inconclusive: mirror the List-error arm and let the caller queue the
+	// retry instead of discarding it.
+	return nil, !sawTransient
 }
