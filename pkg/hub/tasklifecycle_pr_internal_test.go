@@ -362,7 +362,8 @@ func TestPRTransitionPollFlip(t *testing.T) {
 // first-seen poll observation (prev == nil, so no draft → ready flip is
 // possible) of an open non-draft PR fires the task signal even without any
 // webhook delivery, so a missed "opened" webhook cannot leave the task in
-// solving forever. First-seen drafts and merged PRs do not fire.
+// solving forever. A first-seen merged PR fires the (CAS-guarded) done
+// transition the same way; a first-seen draft fires neither.
 func TestPRTransitionPollFirstSeenSelfHeal(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -385,9 +386,9 @@ func TestPRTransitionPollFirstSeenSelfHeal(t *testing.T) {
 			wantPR:     0,
 		},
 		{
-			name:       "first-seen merged does not fire",
+			name:       "first-seen merged fires the done transition",
 			info:       &PullInfo{Number: 77, State: "closed", Merged: true, MergeCommitSHA: "sha", Head: "bot/issue-9", UpdatedAt: "2026-01-01T00:00:00Z"},
-			wantStatus: state.TaskStatusSolving,
+			wantStatus: state.TaskStatusDone,
 			wantPR:     0,
 		},
 	} {

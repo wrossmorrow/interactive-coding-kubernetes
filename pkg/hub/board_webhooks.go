@@ -302,6 +302,15 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 				w.upsertPRCache(ctx, repo, pr.Number)
 				w.broadcastWebhookUpdate()
 				if prMerged {
+					// Task lifecycle (issue #768): this stale-cache branch is
+					// the only path left that can observe this merge — the Merged
+					// mark is set here, so the poll's prMergedTransition can never
+					// fire and later redeliveries are suppressed by it — so the
+					// CAS-guarded done transition fires from the cached record
+					// (a no-op if the transition already happened elsewhere).
+					if w.hub != nil {
+						w.hub.markTaskDoneForPR(ctx, repo, pr.Number, cached)
+					}
 					// Use cached, not info: the payload is stale by
 					// construction in this path, so cached carries the
 					// fresher Title/HTMLURL/diff stats for the event.

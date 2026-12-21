@@ -965,6 +965,17 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	if !taskReview && prev == nil && prReadyForReviewObservation(info) {
 		taskReview = true
 	}
+	// The same self-heal for the merged signal (issue #768): a first-seen
+	// merged PR (a lost merged webhook, or a merge that landed between
+	// sweeps before first observation) never hits prMergedTransition, which
+	// requires an observed false → true flip. Notifications stay silent on
+	// first-seen records by design, but markTaskDoneForPR is CAS-guarded and
+	// side-effect free, so it can self-heal here. Cost note: PRs with no
+	// stitch branch and no PR-keyed row run resolveTaskForPR's session-scan
+	// fallback once per restart-observed merge — accepted for that backstop.
+	if !taskMerged && prev == nil && info.Merged {
+		taskMerged = true
+	}
 	w.mu.Unlock()
 	if taskReview && w.hub != nil {
 		w.hub.markTaskInReviewForPR(ctx, repo, pr, info)

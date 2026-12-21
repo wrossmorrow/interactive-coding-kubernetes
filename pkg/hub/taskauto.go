@@ -12,14 +12,18 @@
 //   - Idempotent: a LookupByIssueRef hit (live or terminal — an abandoned
 //     row is never double-created) returns the existing id; inserts go
 //     through TaskStore.CreateTaskIfAbsent and are serialized per
-//     (repo, number) with a re-check under the lock, so two concurrent
-//     ingests of the same pair converge on one row.
+//     (repo, number) with a re-check under the lock, so concurrent
+//     ingests of the same pair converge on one row — in-process via the
+//     pair lock, and cross-replica via the deterministic id below.
 //   - Fail-closed on lookup errors: a store hiccup is never treated as a
 //     miss (which would double-create); it is logged and reported as a
 //     miss-free failure (ok=false), matching the archive linkage stamp's
 //     existing discipline.
-//   - Deterministic ids via backfillTaskID (timestamp bits + hash of
-//     repo|provider|number), the same derivation the backfill uses.
+//   - Deterministic ids: backfillTaskID over an epoch-pinned timestamp and
+//     the hash of repo|provider|number, so every creator of the same pair
+//     computes the same id and CreateTaskIfAbsent's ON CONFLICT (id) guard
+//     converges even multi-replica hubs the in-memory pair lock cannot
+//     serialize. The same derivation the backfill uses.
 package hub
 
 import (
@@ -118,8 +122,15 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 	if spec.PRNumber > 0 {
 		ref.PRNumber = spec.PRNumber
 	}
+	// The id's timestamp bits are epoch-pinned so the id depends only on
+	// (repo, provider, number): two hub replicas that both miss the lookup
+	// compute the same id, and CreateTaskIfAbsent's ON CONFLICT (id) guard
+	// converges them on one row even though the in-memory pair lock cannot
+	// serialize across processes. Row CreatedAt/UpdatedAt still carry the
+	// real creation time and task reads sort by created_at, so the pinned
+	// timestamp bits are inert (nothing parses a task id's timestamp).
 	t := &state.Task{
-		ID:               backfillTaskID(now, repo, taskSubmitExternalProvider, number),
+		ID:               backfillTaskID(time.Unix(0, 0), repo, taskSubmitExternalProvider, number),
 		Repo:             repo,
 		Title:            spec.Title,
 		Body:             spec.Body,

@@ -42,6 +42,52 @@ func newTaskAutoServer(t *testing.T, gh http.Handler) (*Server, sessions.Store, 
 	return srv, store, tasks
 }
 
+// TestEnsureTaskForPairCrossReplicaConverges: the multi-replica case — two
+// hub instances sharing one task store (each with its own in-process pair
+// lock) concurrently lazy-create the same pair. The deterministic id (pinned
+// timestamp + hash of repo|provider|number) makes CreateTaskIfAbsent's id
+// guard converge them on one row, which a time.Now()-seeded id could not.
+func TestEnsureTaskForPairCrossReplicaConverges(t *testing.T) {
+	t.Parallel()
+	srvA, _, tasks := newTaskSubmitServer(t, nil)
+	// A second "replica": a fresh Server sharing the same task store (only
+	// the TaskStore matters for ensureTaskForPair).
+	srvB := NewServer(Config{Tasks: tasks})
+	ctx := context.Background()
+	makeSpec := func(title string) autoTaskSpec {
+		return autoTaskSpec{Title: title, Status: state.TaskStatusSolving}
+	}
+	const racers = 8
+	ids := make([]string, 2*racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		for n, srv := range []*Server{srvA, srvB} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				got, _ := srv.ensureTaskForPair(ctx, "o/r", 12, makeSpec("cross-replica"))
+				ids[n*racers+i] = got
+			}()
+		}
+	}
+	wg.Wait()
+	for i, id := range ids {
+		if id != ids[0] || id == "" {
+			t.Fatalf("racer %d id = %q, want the shared id %q", i, id, ids[0])
+		}
+	}
+	rows, err := tasks.ListTasks(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1 (cross-replica dedupe): %+v", len(rows), rows)
+	}
+	if rows[0].ID != ids[0] {
+		t.Fatalf("row id = %q, want the converged id %q", rows[0].ID, ids[0])
+	}
+}
+
 // TestEnsureTaskForPairIdempotentAndConcurrent: repeated and concurrent
 // ensures of the same (repo, number) converge on exactly one row and one id
 // (issue #768): the per-pair serialization plus the CreateTaskIfAbsent id
@@ -268,6 +314,22 @@ func TestPRMergeMarksTaskDone(t *testing.T) {
 		w.fetchPR(ctx, "o/r", 77)
 		if got := lifecycleStatus(t, tasks, "pm-poll"); got != state.TaskStatusDone {
 			t.Fatalf("after repeat poll sweep = %q, want done", got)
+		}
+	})
+
+	t.Run("webhook seam: stale-cache merge carry-over", func(t *testing.T) {
+		t.Parallel()
+		w, _, tasks := lifecycleWatcher(t)
+		seedPRKeyedTask(t, tasks, "pm-stale", state.TaskStatusInReview)
+		// Cache a record strictly newer than the merged payload, so the
+		// stale guard drops the delivery and the merge evidence is carried
+		// into the cache instead (the poll's prMergedTransition can then
+		// never fire for it): the done transition must fire from this path.
+		w.prData["o/r#77"] = &PullInfo{Number: 77, State: "open", Head: "bot/issue-9", Base: "main",
+			Body: "Closes #9", HTMLURL: "https://github.com/o/r/pull/77", UpdatedAt: "2026-01-01T00:20:00Z"}
+		w.webhookPullRequest(ctx, mergedPRWebhook()) // UpdatedAt 00:10 — older than the cache
+		if got := lifecycleStatus(t, tasks, "pm-stale"); got != state.TaskStatusDone {
+			t.Fatalf("after stale-cache merge carry-over = %q, want done", got)
 		}
 	})
 }
