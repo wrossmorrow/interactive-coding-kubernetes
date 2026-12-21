@@ -432,6 +432,15 @@ function argSummary(name, a) {
   }
 }
 
+// Issue #772: the FULL call text shown when a tool cell is expanded — the raw
+// multi-line command for bash/`!` cells, pretty JSON for everything else.
+// The collapsed .tool-sum summary keeps its one-line argSummary() truncation.
+function fullArgsText(t) {
+  if ((t.name === "bash" || t.name === "!") && typeof t.args?.command === "string" && t.args.command)
+    return t.args.command;
+  return JSON.stringify(t.args || {}, null, 2);
+}
+
 // egressDenialIn mirrors pkg/hub/egressdetect (issue #362): best-effort
 // client-side scan of tool output for the envoy DENY contract
 // ("REASON: <EGRESS_* code>: <host>. <guidance>" bodies and the
@@ -486,7 +495,18 @@ function toolView(id, name, args, opts = {}) {
   head.append(glyph, tname, sum, meta, egNote, copy);
   const tail = el("div", "tool-tail");
   const body = el("div", "tool-body");
-  t.el.append(head, tail, body);
+  // Issue #772: on expand, the full args/command render above the output in
+  // their own block with a dedicated copy button (args are always available,
+  // unlike output). It sits outside .tool-head, and copyButton already stops
+  // propagation (#476), so clicking it never toggles the cell open/closed.
+  const argsPre = el("pre");
+  const argsCopy = copyButton(() => fullArgsText(t));
+  const argsHead = el("div", "tool-args-head");
+  argsHead.append(el("span", "tool-args-label", "args"), argsCopy);
+  const argsBlock = el("div", "tool-args");
+  argsBlock.append(argsHead, argsPre);
+  t.el.append(head, tail, argsBlock, body);
+  t.paintArgs = () => { argsPre.textContent = fullArgsText(t); };
   head.addEventListener("click", () => t.el.classList.toggle("open"));
   // Issue #402: refresh only the meta span. The 500ms running tick uses this
   // instead of full paint(): rebuilding the body DOM twice a second would
@@ -507,6 +527,7 @@ function toolView(id, name, args, opts = {}) {
     t.el.classList.toggle("run", t.status === "running");
     glyph.textContent = t.status === "done" ? "✓" : t.status === "error" ? "✕" : t.status === "running" ? "●" : "·";
     sum.textContent = argSummary(t.name, t.args);
+    t.paintArgs();
     t.paintMeta();
     copy.hidden = !t.output;
     const lines = t.output ? t.output.replace(/\n$/, "").split("\n") : [];
