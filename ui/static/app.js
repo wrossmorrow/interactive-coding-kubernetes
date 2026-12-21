@@ -1654,7 +1654,9 @@ function hasTranscriptSelection() {
 // refreshAutomatedTranscript re-fetches and re-renders the transcript for a
 // live ARC session, preserving scroll position (jump-to-bottom only when the
 // user was already near the bottom). Issue #770: it defers while a text
-// selection is active, and skips a rebuild whose archive snapshot is strictly
+// selection is active — checked both before the fetch and again after it
+// resolves, since a selection may start mid-flight and the rebuild would
+// destroy it — and skips a rebuild whose archive snapshot is strictly
 // shorter than the rendered view — the archived JSONL can lag the live render
 // by a flush, and a staler shorter snapshot must not regress the transcript.
 async function refreshAutomatedTranscript() {
@@ -1671,6 +1673,9 @@ async function refreshAutomatedTranscript() {
     // a stale response must not render into the current session.
     if (H.currentId !== id) return;
     if (!isLatestTranscriptSeq(id, seq)) return;
+    // Issue #770: re-check AFTER the fetch — a selection started while the
+    // archive response was in flight would be destroyed by the rebuild below.
+    if (hasTranscriptSelection()) return;
     const messages = data.messages || [];
     // Issue #770: archive-lag guard — a snapshot strictly shorter than the
     // last rendered one is staler, not newer; keep the current view.

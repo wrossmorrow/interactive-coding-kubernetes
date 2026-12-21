@@ -2113,6 +2113,36 @@ test("automated transcript refresh defers while a text selection is active", asy
   assert.ok(calls() > before, "refresh resumes once the selection is cleared");
 });
 
+test("automated transcript refresh re-checks the selection after the fetch resolves (TOCTOU)", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [
+      { messages: [userMsg("turn one")] },
+      // Fresher, longer snapshot the refresh would render if it completed.
+      { messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "turn two" }] }] },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(textTree(env.element("#transcript")).includes("turn one"), "boot rendered");
+
+  // Hold the refresh's transcript fetch in flight.
+  env.holdTranscripts();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // The user starts a selection WHILE the archive fetch is in flight; the
+  // post-fetch re-check must skip the rebuild so the selection survives.
+  vm.runInContext(`document.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: document.querySelector("#transcript").children[0] });`, env.context);
+  env.releaseTranscripts();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(!tree.includes("turn two"), `in-flight selection must skip the rebuild, got: ${tree}`);
+  assert.ok(tree.includes("turn one"), "existing render untouched");
+  assert.equal(vm.runInContext("renderedTranscriptCounts.get('sess_1')", env.context), 1,
+    "renderTranscriptMessages must not run (render count still the boot snapshot)");
+});
+
 test("session_updated paints the metrics chip for an automated session carrying resource_summary", async () => {
   const env = await bootApp({ metaOverride: automatedMeta });
   // Issue #228: the uptime chip is visible from boot even without a
