@@ -112,6 +112,12 @@ let transcriptRefresh = null;
 // if a resync render landed since, skips its archive-snapshot rebuild so
 // the staler render can never wipe the fresher resync-rendered view.
 let transcriptRenderEpoch = 0;
+// Issue #770 (review): the last resyncActive() completion render's derived
+// state — exact msgKeys plus role+timestamp stamps of the replayed messages.
+// refreshAutomatedTranscript uses it in its epoch-mismatch branch to apply
+// events that arrived strictly AFTER the resync completed (while its fetch
+// was still in flight) instead of silently dropping them.
+let transcriptResync = null;
 // Issue #770: transcript rebuilds (the per-flush automated session_updated
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
@@ -1716,7 +1722,34 @@ async function refreshAutomatedTranscript() {
     else transcriptRefresh.buffer.length = 0;
   }
   transcriptRefresh = refresh;
-  const replay = (known, snapshotMsgs) => {
+  // Issue #770 (review): gated replay of buffered events onto the current
+  // view. `snap` describes the view the events replay onto: its exact known
+  // msgKeys plus role+timestamp stamps. Events whose message the view
+  // already holds are skipped — including message_end, whose full-text
+  // msgKey never matches a PARTIAL snapshot entry's key (any text growth
+  // inside the first 40 chars breaks equality), so a buffered end for a
+  // partially archived message must not finalize a duplicate assistant
+  // entry. Role+timestamp matching is prefix-tolerant: a live partial
+  // message shares role and timestamp with its archived twin even as its
+  // text prefix grows past the exact msgKey slice.
+  const replayEvs = (evs, snap) => {
+    const known = snap && snap.known;
+    const inSnapshot = (m) => !!known && !!m &&
+      (known.has(msgKey(m)) || snap.stamp.has(m.role + ":" + (m.timestamp || "") + ":"));
+    let knownParent = false;
+    for (const ev of evs) {
+      if (known) {
+        if (ev.type === "message_start") knownParent = inSnapshot(ev.message);
+        else if (ev.type === "message_end") { knownParent = false; if (inSnapshot(ev.message)) continue; }
+        else if (ev.type === "message_update" && (knownParent || inSnapshot(ev.message))) continue;
+      }
+      apply(ev, known);
+    }
+  };
+  // Filled on the success path before renderTranscriptMessages, so the
+  // replay that follows describes the snapshot the rebuild just rendered.
+  let snap = null;
+  const replay = () => {
     const evs = refresh.buffer.splice(0);
     // Issue #770 (review): replay the buffered events only onto the view
     // THIS fetch rendered. If the session switched while the fetch was in
@@ -1732,31 +1765,19 @@ async function refreshAutomatedTranscript() {
       if (transcriptRefresh && transcriptRefresh !== refresh) transcriptRefresh.buffer.unshift(...evs);
       return;
     }
-    // Issue #770 (review): a resyncActive() rebuild rendered from the
-    // daemon's live state after this fetch started, and its replay covered
-    // the buffered events (they all predate the resync's get_messages
-    // fetch, so they are inside its snapshot). Drop them instead of
-    // replaying onto the fresher resync render.
-    if (transcriptRenderEpoch !== renderEpoch) return;
-    // Issue #770 (review): `known` gates message_start/message_end, but a
-    // buffered message_update delta for a message the rebuilt snapshot
-    // already contains would recreate a ghost entry from the partial delta
-    // (the rebuild nulled T.cur). Skip deltas whose parent message is in the
-    // snapshot; only events for messages it lacks are applied.
-    const stamp = new Set((snapshotMsgs || []).map((m) => m.role + ":" + (m.timestamp || "") + ":"));
-    // Role+timestamp matching is prefix-tolerant: a live partial message
-    // shares role and timestamp with its archived twin even as its text
-    // prefix grows past the exact msgKey slice.
-    const inSnapshot = (m) => !!known && !!m && (known.has(msgKey(m)) || stamp.has(m.role + ":" + (m.timestamp || "") + ":"));
-    let knownParent = false;
-    for (const ev of evs) {
-      if (known) {
-        if (ev.type === "message_start") knownParent = inSnapshot(ev.message);
-        else if (ev.type === "message_end") knownParent = false;
-        else if (ev.type === "message_update" && (knownParent || inSnapshot(ev.message))) continue;
-      }
-      apply(ev, known);
+    // Issue #770 (review): a resyncActive() rebuild rendered after this
+    // fetch started is the current view, and it is strictly fresher than
+    // the archive snapshot this fetch holds. Events that predate the resync
+    // are inside its snapshot (the guards skip them), but events that
+    // arrived strictly AFTER it completed — while this fetch was still in
+    // flight — were never applied (handleEvent routed them into this buffer
+    // once resyncing cleared), so replay them against the resync's known
+    // set instead of dropping them.
+    if (transcriptRenderEpoch !== renderEpoch) {
+      if (transcriptResync && transcriptResync.epoch === transcriptRenderEpoch) replayEvs(evs, transcriptResync);
+      return;
     }
+    replayEvs(evs, snap);
   };
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
@@ -1771,8 +1792,12 @@ async function refreshAutomatedTranscript() {
     // so the staler render cannot wipe the resync-rendered DOM.
     if (transcriptRenderEpoch !== renderEpoch) { replay(); return; }
     const messages = data.messages || [];
+    snap = {
+      known: new Set(messages.map(msgKey)),
+      stamp: new Set(messages.map((m) => m.role + ":" + (m.timestamp || "") + ":")),
+    };
     renderTranscriptMessages(messages);
-    replay(new Set(messages.map(msgKey)), messages);
+    replay();
     stick = wasStick;
     afterContent();
   } catch { replay(); } finally {
@@ -1827,6 +1852,15 @@ async function resyncActive() {
   }
   const known = new Set(messages.map(msgKey));
   const buffered = resyncing.buffer;
+  // Issue #770 (review): record this render's known msgKeys + role+timestamp
+  // stamps so an in-flight refreshAutomatedTranscript whose epoch guard trips
+  // can still apply events that arrived strictly after this resync completed
+  // (they were buffered against its pending fetch) instead of dropping them.
+  transcriptResync = {
+    epoch: transcriptRenderEpoch,
+    known,
+    stamp: new Set(messages.map((m) => m.role + ":" + (m.timestamp || "") + ":")),
+  };
   resyncing = null;
   for (const ev of buffered) apply(ev, known);
   setStreaming(!!S.state?.isStreaming);

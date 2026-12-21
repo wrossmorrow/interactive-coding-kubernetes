@@ -2241,6 +2241,81 @@ test("automated refresh resolving after a resync render does not clobber the res
   assert.ok(!tree.includes("archived snapshot turn"), `staler archive snapshot must not clobber the resync view, got: ${tree}`);
 });
 
+test("events arriving after a resync render still apply when the stale refresh resolves", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    thinkingLevels: ["off"],
+    // Body order: [0] boot /transcript, [1] the held refresh's archive
+    // snapshot, [2] the resync's get_messages (live daemon state).
+    transcriptResponses: [
+      { messages: [userMsg("boot turn")] },
+      { messages: [userMsg("archived snapshot turn")] },
+      { messages: [userMsg("live resync turn")] },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Hold the refresh fetch in flight, then resync while it is pending.
+  env.holdTranscriptFetches();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await vm.runInContext(`(async () => {
+    const orig = isLiveSession;
+    isLiveSession = () => true;
+    try { await resyncActive(); } finally { isLiveSession = orig; }
+  })()`, env.context);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(textTree(env.element("#transcript")).includes("live resync turn"), "resync rendered the live state");
+
+  // A live event arrives strictly AFTER the resync render completed, while
+  // the stale archive fetch is still in flight. It must survive the
+  // refresh's epoch-mismatch branch instead of being dropped with the stale
+  // buffer (it was never applied — handleEvent routed it into the refresh
+  // buffer once resyncing cleared).
+  vm.runInContext(`handleEvent({ type: "message_end", message: { role: "assistant", timestamp: 1735689999999, content: [{ type: "text", text: "post-resync live message" }] } })`, env.context);
+
+  // Resolve the stale refresh: its archive rebuild is skipped (epoch guard),
+  // but the post-resync event replays against the resync render's known set.
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("post-resync live message"), `post-resync live event must render, got: ${tree}`);
+  assert.ok(tree.includes("live resync turn"), `resync render must survive the stale refresh, got: ${tree}`);
+  assert.ok(!tree.includes("archived snapshot turn"), `staler archive snapshot must not clobber the resync view, got: ${tree}`);
+});
+
+test("refresh replay skips message_end stamped to a partially archived snapshot message", async () => {
+  const partial = { role: "assistant", timestamp: 1735689600000, content: [{ type: "text", text: "hello wor" }] };
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    // Boot renders the partial assistant message; the held refresh re-fetches
+    // the same snapshot (single response repeats).
+    transcriptResponses: [{ messages: [userMsg("turn one"), partial] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  env.holdTranscriptFetches();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  // Buffer the completion of the message the archive already holds
+  // PARTIALLY: same role+timestamp, but the text grew past the exact msgKey's
+  // 40-char slice, so its msgKey never matches the partial snapshot entry.
+  vm.runInContext(`handleEvent({ type: "message_end", message: { role: "assistant", timestamp: 1735689600000, content: [{ type: "text", text: "hello world" }] } })`, env.context);
+  // A completion for a message the snapshot does NOT hold must still render.
+  vm.runInContext(`handleEvent({ type: "message_end", message: { role: "assistant", timestamp: 1735690000000, content: [{ type: "text", text: "brand new message" }] } })`, env.context);
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("hello wor"), `snapshot partial entry rendered: ${tree}`);
+  assert.ok(!tree.includes("hello world"), `stamp-matched message_end must not finalize a duplicate entry, got: ${tree}`);
+  assert.ok(tree.includes("brand new message"), `unsnapshotted message_end must still render, got: ${tree}`);
+});
+
 test("expand toggled on a live thinking cell survives finalize and the next rebuild", async () => {
   const streamed = { role: "assistant", timestamp: 1735689600000, content: [{ type: "thinking", thinking: "pondering the plan" }] };
   const env = await bootApp({
