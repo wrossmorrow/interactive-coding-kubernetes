@@ -12553,6 +12553,94 @@ test("copy reports failed only when both the clipboard API and execCommand fail"
   await waitFor(() => btn.title === "copy failed", { what: "both paths failed" });
 });
 
+// ── issue #772: full tool-call command/args visible + copyable when expanded ──
+
+function bootArgsFixture(command) {
+  return bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: [
+      { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command } }] },
+      { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok\n" }] },
+    ] }],
+  });
+}
+
+async function bootArgsCell(command) {
+  const env = await bootArgsFixture(command);
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  const head = findChildrenByClass(tool, "tool-head")[0];
+  head.click(); // expand
+  await waitFor(() => tool.classList.contains("open"), { what: "tool cell open" });
+  const argsBlock = findChildrenByClass(tool, "tool-args")[0];
+  assert.ok(argsBlock, "expanded tool cell carries a .tool-args block");
+  const argsPre = argsBlock.children.find((c) => c instanceof FakeElement && c.tagName === "PRE");
+  assert.ok(argsPre, "args block carries a pre for the full call");
+  return { env, tool, argsBlock, argsPre };
+}
+
+test("expanded tool cell shows the full multi-line bash command; collapsed summary stays one-line", async () => {
+  const command = "go test -race ./...\n# verbose follow-up line\nfor i in 1 2 3; do echo $i; done";
+  const { tool, argsPre } = await bootArgsCell(command);
+  assert.ok(argsPre.textContent.includes("\nfor i in 1 2 3; do echo $i; done"), "full multi-line command in the args pre");
+  assert.ok(argsPre.textContent.includes("# verbose follow-up line"), "second line not truncated to the first line only");
+  assert.equal(argsPre.textContent, command, "args pre holds the exact command, line breaks preserved");
+  // Collapsed summary remains the one-line argSummary truncation (# first line).
+  const sum = findChildrenByClass(tool, "tool-sum")[0];
+  assert.equal(sum.textContent, "$ go test -race ./...", "collapsed summary is still the first-line summary");
+});
+
+test("expanded tool cell renders long non-bash args in full, not 60-char-truncated", async () => {
+  const longValue = "oldText-" + "x".repeat(120);
+  const env = await bootApp({
+    metaOverride: { ...baseMeta, running: false, status: "closed" },
+    transcriptResponses: [{ messages: [
+      { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "custom_grep", arguments: { pattern: longValue, path: "pkg/" } }] },
+      { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "edited" }] },
+    ] }],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
+  const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
+  findChildrenByClass(tool, "tool-head")[0].click();
+  await waitFor(() => tool.classList.contains("open"), { what: "tool cell open" });
+  const argsPre = findChildrenByClass(tool, "tool-args")[0].children.find((c) => c instanceof FakeElement && c.tagName === "PRE");
+  assert.ok(argsPre.textContent.includes(longValue), "expanded args render the full value, past the 60-char summary cap");
+  const sum = findChildrenByClass(tool, "tool-sum")[0];
+  assert.ok(sum.textContent.includes("…"), "collapsed summary still truncates long values");
+});
+
+test("expanded tool cell: args copy button copies the full command and does not collapse the cell", async () => {
+  const command = "echo one\necho two";
+  const { env, tool, argsBlock } = await bootArgsCell(command);
+  const copyBtn = findChildrenByClass(argsBlock, "mini-btn")[0];
+  assert.ok(copyBtn, "args block carries its own copy button");
+  copyBtn.click();
+  await waitFor(() => copyBtn.title === "copied", { what: "args copy confirms" });
+  assert.deepEqual(env.clipboardWrites, [command], "args copy wrote the full command, not the output");
+  // The copy button must not toggle the cell closed (real DOM: stopPropagation;
+  // the fake DOM does not bubble, so the button simply is not inside .tool-head).
+  assert.ok(tool.classList.contains("open"), "cell still open after clicking the args copy button");
+  // The output copy button remains on the head and still copies the output.
+  const outCopy = findChildrenByClass(findChildrenByClass(tool, "tool-head")[0], "mini-btn")[0];
+  assert.ok(outCopy, "head copy button still rendered");
+  outCopy.click();
+  await waitFor(() => outCopy.title === "copied", { what: "output copy confirms" });
+  assert.deepEqual(env.clipboardWrites, [command, "ok\n"], "head copy still copies the exact output");
+});
+
+test("live tool cell: expanded args show the full command from tool_execution_start", async () => {
+  const command = "make check\nGOFLAGS=-race go test ./...";
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "tool_execution_start", toolCallId: "live772", toolName: "bash", args: { command } });
+  await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length >= 1, { what: "live tool view rendered" });
+  const tools = findChildrenByClass(env.element("#transcript"), "tool");
+  const tool = tools[tools.length - 1];
+  findChildrenByClass(tool, "tool-head")[0].click();
+  await waitFor(() => tool.classList.contains("open"), { what: "tool cell open" });
+  const argsPre = findChildrenByClass(tool, "tool-args")[0].children.find((c) => c instanceof FakeElement && c.tagName === "PRE");
+  assert.equal(argsPre.textContent, command, "live cell args pre holds the full command");
+});
+
 // ── issue #363: EgressGrant escalation panel + session cross-link ──
 
 const pendingEgressGrant = {
