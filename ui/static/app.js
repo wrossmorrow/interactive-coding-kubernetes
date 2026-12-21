@@ -102,32 +102,12 @@ const T = {
 };
 let bashSeq = 0;
 let resyncing = null;
-// Issue #770: while an automated-transcript refresh fetch is in flight,
-// session events arriving via handleEvent are buffered here and replayed on
-// top of the rebuilt snapshot (resyncActive's buffer pattern), so a rebuild
-// never regresses content that was already streamed.
-let transcriptRefresh = null;
-// Issue #770 (review): monotonic counter bumped by every resyncActive()
-// rebuild. refreshAutomatedTranscript stamps it when its fetch starts and,
-// if a resync render landed since, skips its archive-snapshot rebuild so
-// the staler render can never wipe the fresher resync-rendered view.
-let transcriptRenderEpoch = 0;
-// Issue #770 (review): the last resyncActive() completion render's derived
-// state — exact msgKeys plus role+timestamp stamps of the replayed messages.
-// refreshAutomatedTranscript uses it in its epoch-mismatch branch to apply
-// events that arrived strictly AFTER the resync completed (while its fetch
-// was still in flight) instead of silently dropping them.
-let transcriptResync = null;
 // Issue #770: transcript rebuilds (the per-flush automated session_updated
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
 // keyed by stable ids (tool-call id; msgKey + content index for finalized
-// thinking; a provisional "stream:<contentIndex>" key while a thinking cell
-// is still streaming — finalizeAssistant translates it to the final key).
+// thinking).
 const openCellKeys = new Set();
-function dropStaleStreamKeys() {
-  for (const k of openCellKeys) if (k.startsWith("stream:")) openCellKeys.delete(k);
-}
 function syncOpenCell(node, key) {
   node.classList.toggle("open");
   if (!key) return;
@@ -440,10 +420,9 @@ function thinkingBlock(parent) {
   copy.hidden = true;
   head.append(label, copy);
   b.el.append(head, body);
-  // Issue #770: b.key is assigned by the caller — a provisional
-  // "stream:<index>" key for live cells (liveThinkingBlock) or the finalized
-  // msgKey + content index in finalizeAssistant — so the remembered open
-  // state survives transcript rebuilds.
+  // Issue #770: finalizeAssistant assigns b.key (msgKey + content index) on
+  // finalized cells, so the remembered open state survives transcript
+  // rebuilds.
   head.addEventListener("click", () => syncOpenCell(b.el, b.key));
   b.paint = () => {
     const n = b.text.length;
@@ -453,21 +432,6 @@ function thinkingBlock(parent) {
   };
   parent.append(b.el);
   b.paint();
-  return b;
-}
-
-// Issue #770 (review): a live thinking cell has no message key until
-// finalizeAssistant runs, yet the open/closed intent toggled mid-stream must
-// survive an in-flight transcript rebuild — the rebuild destroys and recreates
-// the block. Give the live cell a provisional key that is stable across
-// rebuilds: "stream:<contentIndex>" is unique within a run (messages stream
-// one at a time); finalizeAssistant translates the remembered intent to the
-// finalized message key, and a new run (agent_start) drops stale ones.
-function liveThinkingBlock(parent, i) {
-  const b = thinkingBlock(parent);
-  b.live = true;
-  b.key = "stream:" + i;
-  if (openCellKeys.has(b.key)) b.el.classList.add("open");
   return b;
 }
 
@@ -620,16 +584,8 @@ function finalizeAssistant(v, m) {
       v.el.append(b.el);
       b.text = c.thinking || ""; b.live = false; b.paint();
       // Issue #770: stable key (message key + content index) so the
-      // remembered open state survives transcript rebuilds. A live cell
-      // carries a provisional "stream:" key; carry its remembered intent
-      // over to the final key so an expand toggled mid-stream survives the
-      // next rebuild instead of collapsing (review round 2).
-      const prevKey = b.key;
+      // remembered open state survives transcript rebuilds.
       b.key = msgKey(m) + "#" + i;
-      if (prevKey && prevKey !== b.key && openCellKeys.has(prevKey)) {
-        openCellKeys.add(b.key);
-        openCellKeys.delete(prevKey);
-      }
       if (openCellKeys.has(b.key)) b.el.classList.add("open");
       if (!b.text.trim()) b.el.remove();
     } else if (c.type === "toolCall") {
@@ -747,10 +703,6 @@ function msgKey(m) {
 
 function handleEvent(ev) {
   if (resyncing) { resyncing.buffer.push(ev); return; }
-  // Issue #770: buffer session events while an automated-transcript refresh
-  // fetch is in flight; they are replayed on top of the rebuilt snapshot so
-  // the rebuild cannot render a state older than what was already applied.
-  if (transcriptRefresh) { transcriptRefresh.buffer.push(ev); return; }
   apply(ev);
 }
 
@@ -758,9 +710,6 @@ function apply(ev, known) {
   switch (ev.type) {
     case "agent_start":
       setStreaming(true);
-      // A new run starts fresh streaming state; drop any stale provisional
-      // "stream:" open intents left by an unfinalized previous message.
-      dropStaleStreamKeys();
       // A new run supersedes any previous Pre-release Audit verdict (issue #288).
       auditLastAssistantText = "";
       if (auditVerdict) {
@@ -771,7 +720,6 @@ function apply(ev, known) {
     case "agent_end":
     case "agent_settled":
       setStreaming(false);
-      dropStaleStreamKeys();
       refreshStats();
       maybeRecordAuditVerdict();
       break;
@@ -792,10 +740,10 @@ function apply(ev, known) {
         b.text += ame.delta || "";
         markDirty(b);
       } else if (ame.type === "thinking_start") {
-        const b = liveThinkingBlock(T.cur.el, i); T.cur.blocks.set(i, b);
+        const b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b);
       } else if (ame.type === "thinking_delta") {
         let b = T.cur.blocks.get(i);
-        if (!b) { b = liveThinkingBlock(T.cur.el, i); T.cur.blocks.set(i, b); }
+        if (!b) { b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b); }
         b.text += ame.delta || "";
         markDirty(b);
       } else if (ame.type === "toolcall_start" && ame.block) {
@@ -1600,6 +1548,13 @@ function showArchiveBanner(meta) {
   }
 }
 
+// Issue #770: message count of the last full-snapshot render per session,
+// recorded by renderTranscriptMessages. refreshAutomatedTranscript uses it
+// to skip a rebuild whose archive snapshot is strictly SHORTER than the
+// rendered view: the archived JSONL can lag the live render by a flush, and
+// a staler shorter snapshot must not regress the transcript.
+const renderedTranscriptCounts = new Map();
+
 // firstPre returns the first <pre> child of a container (tool-body output).
 function firstPre(container) {
   if (!container) return null;
@@ -1611,6 +1566,7 @@ function firstPre(container) {
 // side effects (S.history) are rolled back so repeated refreshes of a live
 // session do not accumulate duplicate entries.
 function renderTranscriptMessages(msgs) {
+  renderedTranscriptCounts.set(H.currentId, msgs.length);
   // Issue #770: preserve per-tool-body scroll offsets across the rebuild so
   // an open output pane does not jump back to the top on each refresh.
   const savedScroll = new Map();
@@ -1698,111 +1654,31 @@ function hasTranscriptSelection() {
 // refreshAutomatedTranscript re-fetches and re-renders the transcript for a
 // live ARC session, preserving scroll position (jump-to-bottom only when the
 // user was already near the bottom). Issue #770: it defers while a text
-// selection is active, and session events applied while the fetch is in
-// flight are buffered and replayed on top of the rebuild, so the archived
-// JSONL lagging the live stream by one flush cannot regress rendered content.
+// selection is active, and skips a rebuild whose archive snapshot is strictly
+// shorter than the rendered view — the archived JSONL can lag the live render
+// by a flush, and a staler shorter snapshot must not regress the transcript.
 async function refreshAutomatedTranscript() {
   const id = H.currentId;
   if (!id) return;
   if (hasTranscriptSelection()) return;
   const seq = nextTranscriptSeq(id);
   const wasStick = stick;
-  const renderEpoch = transcriptRenderEpoch;
-  const refresh = { id, buffer: [] };
-  // Issue #770 (review): drain any buffer from an older refresh still in
-  // flight into THIS refresh. This fetch always issues a strictly newer
-  // seq, so replaying the older buffer on top of this (fresher) snapshot
-  // preserves order. Without the drain, events that arrived before this
-  // refresh started would be dropped when it resolves first: the stale
-  // fetch's completion hand-off would then find transcriptRefresh already
-  // cleared. Only fold in buffers of the SAME session — a foreign-session
-  // buffer would be dropped when the older refresh resolves anyway.
-  if (transcriptRefresh) {
-    if (transcriptRefresh.id === id) refresh.buffer = transcriptRefresh.buffer.splice(0);
-    else transcriptRefresh.buffer.length = 0;
-  }
-  transcriptRefresh = refresh;
-  // Issue #770 (review): gated replay of buffered events onto the current
-  // view. `snap` describes the view the events replay onto: its exact known
-  // msgKeys plus role+timestamp stamps. Events whose message the view
-  // already holds are skipped — including message_end, whose full-text
-  // msgKey never matches a PARTIAL snapshot entry's key (any text growth
-  // inside the first 40 chars breaks equality), so a buffered end for a
-  // partially archived message must not finalize a duplicate assistant
-  // entry. Role+timestamp matching is prefix-tolerant: a live partial
-  // message shares role and timestamp with its archived twin even as its
-  // text prefix grows past the exact msgKey slice.
-  const replayEvs = (evs, snap) => {
-    const known = snap && snap.known;
-    const inSnapshot = (m) => !!known && !!m &&
-      (known.has(msgKey(m)) || snap.stamp.has(m.role + ":" + (m.timestamp || "") + ":"));
-    let knownParent = false;
-    for (const ev of evs) {
-      if (known) {
-        if (ev.type === "message_start") knownParent = inSnapshot(ev.message);
-        else if (ev.type === "message_end") { knownParent = false; if (inSnapshot(ev.message)) continue; }
-        else if (ev.type === "message_update" && (knownParent || inSnapshot(ev.message))) continue;
-      }
-      apply(ev, known);
-    }
-  };
-  // Filled on the success path before renderTranscriptMessages, so the
-  // replay that follows describes the snapshot the rebuild just rendered.
-  let snap = null;
-  const replay = () => {
-    const evs = refresh.buffer.splice(0);
-    // Issue #770 (review): replay the buffered events only onto the view
-    // THIS fetch rendered. If the session switched while the fetch was in
-    // flight, the buffer mixes old- and new-session events — replaying it
-    // would render foreign entries into the new transcript (and a buffered
-    // session_paused/closed would tear down the new session's freshly
-    // connected EventSource): drop it. If a newer refresh superseded this
-    // one, hand the buffer to that refresh so it replays with the newer
-    // (fresher) snapshot's `known` set instead of duplicating entries on
-    // top of an already-rebuilt transcript.
-    if (H.currentId !== id) return;
-    if (!isLatestTranscriptSeq(id, seq)) {
-      if (transcriptRefresh && transcriptRefresh !== refresh) transcriptRefresh.buffer.unshift(...evs);
-      return;
-    }
-    // Issue #770 (review): a resyncActive() rebuild rendered after this
-    // fetch started is the current view, and it is strictly fresher than
-    // the archive snapshot this fetch holds. Events that predate the resync
-    // are inside its snapshot (the guards skip them), but events that
-    // arrived strictly AFTER it completed — while this fetch was still in
-    // flight — were never applied (handleEvent routed them into this buffer
-    // once resyncing cleared), so replay them against the resync's known
-    // set instead of dropping them.
-    if (transcriptRenderEpoch !== renderEpoch) {
-      if (transcriptResync && transcriptResync.epoch === transcriptRenderEpoch) replayEvs(evs, transcriptResync);
-      return;
-    }
-    replayEvs(evs, snap);
-  };
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
-    if (!r.ok) { replay(); return; }
+    if (!r.ok) return;
     const data = await r.json();
     // The user may have switched sessions while the fetch was in flight;
     // a stale response must not render into the current session.
-    if (H.currentId !== id) { replay(); return; }
-    if (!isLatestTranscriptSeq(id, seq)) { replay(); return; }
-    // Issue #770 (review): a resync rendered after this fetch started — its
-    // view is strictly fresher than this archive snapshot; skip the rebuild
-    // so the staler render cannot wipe the resync-rendered DOM.
-    if (transcriptRenderEpoch !== renderEpoch) { replay(); return; }
+    if (H.currentId !== id) return;
+    if (!isLatestTranscriptSeq(id, seq)) return;
     const messages = data.messages || [];
-    snap = {
-      known: new Set(messages.map(msgKey)),
-      stamp: new Set(messages.map((m) => m.role + ":" + (m.timestamp || "") + ":")),
-    };
+    // Issue #770: archive-lag guard — a snapshot strictly shorter than the
+    // last rendered one is staler, not newer; keep the current view.
+    if (messages.length < (renderedTranscriptCounts.get(id) || 0)) return;
     renderTranscriptMessages(messages);
-    replay();
     stick = wasStick;
     afterContent();
-  } catch { replay(); } finally {
-    if (transcriptRefresh === refresh) transcriptRefresh = null;
-  }
+  } catch {}
 }
 
 function connectActiveSession(id) {
@@ -1826,10 +1702,6 @@ async function resyncActive() {
   ]);
   S.info = info || {};
   if (st.success) S.state = st.data;
-  // Issue #770 (review): bump the shared render epoch so any in-flight
-  // refreshAutomatedTranscript fetch knows this rebuild is fresher than the
-  // archive snapshot it holds and skips its staler rebuild.
-  transcriptRenderEpoch++;
   clearTranscript();
   S.history = [];
   // Resync replays history through historyMessage (not apply): reset the
@@ -1852,15 +1724,6 @@ async function resyncActive() {
   }
   const known = new Set(messages.map(msgKey));
   const buffered = resyncing.buffer;
-  // Issue #770 (review): record this render's known msgKeys + role+timestamp
-  // stamps so an in-flight refreshAutomatedTranscript whose epoch guard trips
-  // can still apply events that arrived strictly after this resync completed
-  // (they were buffered against its pending fetch) instead of dropping them.
-  transcriptResync = {
-    epoch: transcriptRenderEpoch,
-    known,
-    stamp: new Set(messages.map((m) => m.role + ":" + (m.timestamp || "") + ":")),
-  };
   resyncing = null;
   for (const ev of buffered) apply(ev, known);
   setStreaming(!!S.state?.isStreaming);
