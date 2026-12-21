@@ -33,10 +33,19 @@ jobs:
     uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0
     with:
       runner: interactive-coding-kubernetes-review
+      testproof-backend: http
+      testproof-server: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
+      testproof-cmd: just check
+      testproof-kind: test-pass
+      testproof-wait: "30s"
       instructions: |
         Review the PR diff against ${{ github.base_ref }}.
         Deterministic checks (gofmt, go vet, go test -race, helm lint, actionlint)
-        already run in CI—do NOT spend turns repeating style or formatting nits.
+        already run and are attested in CI—do NOT run full test suites (`just check`,
+        `go test ./...`, etc.) and do NOT spend turns repeating style or formatting nits.
+        Check the test-proof banner in the prompt (and, when mounted, the read-only
+        `test-proof` MCP tools `list_verified_claims` / `check_claim`) for attested
+        and pending test runs on the PR's exact SHA.
 
         Focus strictly on HIGH-SIGNAL issues:
         1. Security & isolation boundaries:

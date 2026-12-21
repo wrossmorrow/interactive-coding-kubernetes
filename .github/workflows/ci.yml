@@ -17,6 +17,10 @@ jobs:
   go:
     name: Go & E2E checks
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'ick-ci' || 'ubuntu-latest' }}
+    outputs:
+      tree_sha: ${{ steps.meta.outputs.tree_sha }}
+      toolchain: ${{ steps.meta.outputs.toolchain }}
+      proof_hit: ${{ steps.proof.outputs.hit }}
     steps:
       - uses: actions/checkout@v7
 
@@ -34,8 +38,71 @@ jobs:
       - uses: extractions/setup-just@v4
         if: runner.environment == 'github-hosted'
 
+      - name: Compute tree SHA and toolchain fingerprint
+        id: meta
+        run: |
+          set -euo pipefail
+          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          go_ver="$(go version | awk '{print $3}')"
+          node_ver="$(node -v)"
+          toolchain="${go_ver}-${node_ver}/$(go env GOOS)-$(go env GOARCH)"
+          {
+            printf 'tree_sha=%s\n' "$tree_sha"
+            printf 'toolchain=%s\n' "$toolchain"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check verified test proof
+        id: proof
+        if: github.repository == 'wrossmorrow/interactive-coding-kubernetes' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: wrossmorrow/github-agent-runner/actions/testproof@v0
+        with:
+          mode: verify
+          backend: http
+          # In-cluster notary service (reachable only from ick-ci on the trusted
+          # cluster pod network; override via vars.TESTPROOF_SERVER if using HTTPS).
+          server: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
+          tree: ${{ steps.meta.outputs.tree_sha }}
+          kind: test-pass
+          cmd: just check
+          toolchain: ${{ steps.meta.outputs.toolchain }}
+          wait: 2m
+          fail-open: "true"
+
       - name: Run validation suite
+        if: steps.proof.outputs.hit != 'true'
         run: just check
+
+  attest-go:
+    name: Attest Go & E2E checks
+    needs: [go]
+    if: >-
+      ${{
+        success() &&
+        needs.go.outputs.proof_hit != 'true' &&
+        needs.go.outputs.tree_sha != '' &&
+        github.repository == 'wrossmorrow/interactive-coding-kubernetes' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      }}
+    runs-on: ick-ci
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # Checkout-free: executes zero PR code while holding id-token: write.
+      # ick-ci is egress-restricted by cluster NetworkPolicy and runs
+      # deterministic unit/vet/UI checks (just check).
+      - name: Attest just check pass
+        uses: wrossmorrow/github-agent-runner/actions/testproof@v0
+        with:
+          mode: attest
+          backend: http
+          server: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
+          tree: ${{ needs.go.outputs.tree_sha }}
+          kind: test-pass
+          cmd: just check
+          toolchain: ${{ needs.go.outputs.toolchain }}
+          egress: blocked
+          fail-open: "true"
 
   lint:
     name: Lint workflows & K8s manifests

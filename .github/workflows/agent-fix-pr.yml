@@ -96,7 +96,7 @@ jobs:
       comment-body: ${{ github.event.comment.body }}
       extra-instructions: ${{ inputs.extra_instructions || '' }}
       max-iterations: ${{ inputs.max_iterations || '3' }}
-      verify-command: just check
+      verify-command: "just fmt-check && just vet"
       resume-run-id: ${{ inputs.resume_run_id }}
       fix-mode: ${{ inputs.fix_mode || 'review' }}
       max-conflict-rounds: ${{ inputs.max_conflict_rounds || '2' }}

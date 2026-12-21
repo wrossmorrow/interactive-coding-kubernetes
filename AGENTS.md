@@ -25,7 +25,16 @@ Helm OCI chart. See README.md for full architecture.
 ## Verification
 
 - `just check` — fmt-check, vet, build, `go test -race -shuffle=on`, UI tests.
-  This is what CI and every agent workflow verify with.
+  This is what CI runs and attests (via `test-proof`) for exact SHAs.
+- **Solve / fix agents:** run **targeted checks** for the packages/surfaces you
+  touched (`just fmt-check && just vet`, `go test -race ./pkg/<pkg> -run ...`,
+  `just test-ui`, `just test-site`). You do **not** need to run full `just check`
+  unless your changes are cross-cutting — CI independently verifies and attests
+  exact SHAs.
+- **Review agents:** do **not** run full test suites. Check the test-proof
+  prompt banner (and, when mounted, the read-only `test-proof` MCP tools
+  `list_verified_claims` / `check_claim`) for attested and pending test runs on
+  the PR's exact SHA.
 - `just test-ui` — `node --test ui/app.test.mjs`
 - **Do not run `npm install`, `npm ci`, `npx`, or `cd site && npm run build`**
   inside agent runners (`registry.npmjs.org` is intentionally blocked on agent
