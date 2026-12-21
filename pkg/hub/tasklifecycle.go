@@ -50,7 +50,11 @@ import (
 // stateReason is the closed issue's GitHub state_reason ("" when unknown):
 // the done transition fires for ANY close (the issue did close), but the
 // #733 auto-unblock consequence is gated on state_reason == completed
-// (issueCloseSatisfiedDependencies) — see there for the decision.
+// (issueCloseSatisfiedDependencies) — see there for the decision. A task
+// the merged-PR path already transitioned to done (a "Closes #N" PR merged
+// before GitHub's issue close is observed — the common ordering) still runs
+// the #733 auto-unblock on the completed close: the merge path skips it,
+// and re-entry is CAS-guarded in dispatchUnblockedTask (#769 review).
 func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNumber int, stateReason string) {
 	if s == nil || s.tasks == nil {
 		return
@@ -66,6 +70,12 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		}
 		return
 	}
+	// alreadyDone records the task was ALREADY done when this close signal
+	// arrived (the CAS closure saw TaskStatusDone) — the merged-PR path
+	// (markTaskDoneForPR) beating GitHub's issue close for a "Closes #N"
+	// PR. The #733 auto-unblock must still run on the completed close in
+	// that case; the merge path deliberately skips it.
+	alreadyDone := false
 	updated, err := s.tasks.UpdateTask(ctx, task.ID, func(t *state.Task) (*state.Task, error) {
 		if t == nil {
 			return nil, nil
@@ -74,9 +84,12 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		case state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusInReview:
 			t.Status = state.TaskStatusDone
 			return t, nil
+		case state.TaskStatusDone:
+			alreadyDone = true
+			return nil, nil
 		default:
-			// Terminal (done) or abandoned (never resurrect) — and a
-			// pre-dispatch task has no issue-close work to account for.
+			// Abandoned (never resurrect) — and a pre-dispatch task has no
+			// issue-close work to account for.
 			return nil, nil
 		}
 	})
@@ -99,6 +112,21 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		} else {
 			log.Printf("task lifecycle: task %s closed as %q (not \"completed\"); dependents not auto-unblocked (chain-workflow state_reason gate)", task.ID, strings.TrimSpace(stateReason))
 		}
+		return
+	}
+	if alreadyDone && issueCloseSatisfiedDependencies(stateReason) {
+		// Merge-beats-close compensation (#769 review): a "Closes #N" PR
+		// merge frequently lands markTaskDoneForPR first, and the merge path
+		// deliberately does NOT auto-unblock. Without this, the subsequent
+		// completed issue-close found the task already done and silently
+		// skipped unblockDependentsOnDone, permanently stranding queued
+		// dependents. Re-entry is safe: dispatchUnblockedTask claims the
+		// dependent with a CAS queued → solving before posting /solve and
+		// re-verifies all dependencies, so repeat close signals cannot
+		// double-dispatch. Abandoned tasks are excluded (alreadyDone is only
+		// set for TaskStatusDone).
+		log.Printf("task lifecycle: task %s already done (PR merge landed first); running #733 auto-unblock on the completed close of %s#%d", task.ID, repo, issueNumber)
+		s.unblockDependentsOnDone(ctx, task)
 	}
 }
 
