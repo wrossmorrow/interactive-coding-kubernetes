@@ -111,6 +111,20 @@ let resyncing = null;
 // a session switch — otherwise a cell expanded in one session would auto-expand
 // its same-id twin in another, and the set would grow without bound.
 const openCellKeys = new Set();
+// Issue #771: session-scoped cache of the latest known tool-call output.
+// The archived JSONL carries no partial tool output (and no
+// tool_execution_start), so every archive-driven replay/rebuild
+// (refreshAutomatedTranscript, resyncActive) recreates the latest tool cell
+// as an empty pending cell, wiping partial output streamed live via
+// tool_execution_update. This map remembers the newest output/status per
+// tool-call id and re-seeds toolView() after such rebuilds. Like
+// openCellKeys, the ids are only stable within a session, so it is cleared
+// on a session switch.
+const liveToolCache = new Map();
+function rememberLiveTool(t) {
+  if (!t || !t.id) return;
+  liveToolCache.set(t.id, { output: t.output, status: t.status, started: t.started, ended: t.ended });
+}
 function syncOpenCell(node, key) {
   node.classList.toggle("open");
   if (!key) return;
@@ -499,6 +513,20 @@ function toolView(id, name, args, opts = {}) {
     kind: "tool", id, name, args: args || {}, status: "pending", output: "", details: null,
     started: 0, ended: 0, el: el("div", "tool" + (opts.bash ? " bashx" : "")),
   };
+  // Issue #771: seed from the live partial-output cache so a cell rebuilt by
+  // an archive replay keeps whatever output was streamed live during the
+  // session's lifetime (still marked running when the tool has not finished).
+  const remembered = liveToolCache.get(id);
+  if (remembered) {
+    t.output = remembered.output || "";
+    if (remembered.status === "running") {
+      t.status = "running";
+      if (!t.started && remembered.started) t.started = remembered.started;
+    } else if (remembered.status === "done" || remembered.status === "error") {
+      t.status = remembered.status;
+      if (remembered.ended) t.ended = remembered.ended;
+    }
+  }
   const head = el("div", "tool-head");
   const glyph = el("span", "tool-glyph", "·");
   const tname = el("span", "tool-name", name);
@@ -566,8 +594,14 @@ function toolView(id, name, args, opts = {}) {
     }
     body.textContent = "";
     if (t.output) body.append(el("pre", "", t.output));
+    else if (t.status === "running" || t.status === "pending")
+      // Issue #771: an in-flight (or archive-lagging) tool with no known
+      // output yet still renders an explicit body on expand, so toggling the
+      // head never looks like a no-op. Placeholder text is never copied.
+      body.append(el("pre", "tool-run-note", "running…"));
   };
   t.paint();
+  if (t.status === "running" && t.started) ensureRunningTick();
   T.tools.set(id, t);
   return t;
 }
@@ -639,6 +673,7 @@ function finishTool(t, content, isError, details, endedAt) {
   // Never render a negative duration (e.g. clock skew between anchors).
   if (t.started && t.ended < t.started) t.ended = 0;
   t.paint();
+  rememberLiveTool(t); // issue #771: keep the newest output across replays
   stopRunningTickIfIdle();
   afterContent();
 }
@@ -778,12 +813,13 @@ function apply(ev, known) {
       const t = T.tools.get(ev.toolCallId) || toolView(ev.toolCallId, ev.toolName, ev.args);
       if (!t.el.parentElement) append(el("div", "entry")).append(t.el);
       t.status = "running"; t.started = Date.now(); t.paint();
+      rememberLiveTool(t); // issue #771: keep running state across replays
       ensureRunningTick();
       break;
     }
     case "tool_execution_update": {
       const t = T.tools.get(ev.toolCallId);
-      if (t) { t.output = resultText(ev.partialResult); t.paint(); afterContent(); }
+      if (t) { t.output = resultText(ev.partialResult); t.paint(); rememberLiveTool(t); afterContent(); }
       break;
     }
     case "tool_execution_end": {
@@ -1242,7 +1278,7 @@ async function selectSession(id, force = false, claim = null) {
   // A genuine session switch drops the open-cell memory (bare ids are only
   // unique per session); re-selecting the same session keeps it, so
   // same-session transcript rebuilds still preserve open state.
-  if (H.currentId !== id) openCellKeys.clear();
+  if (H.currentId !== id) { openCellKeys.clear(); liveToolCache.clear(); } // issue #771: same per-session scoping as openCellKeys
   H.currentId = id;
   location.hash = "s/" + id;
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
