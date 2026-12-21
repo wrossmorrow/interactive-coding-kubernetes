@@ -271,14 +271,17 @@ func TestAgentrunnerArchiveStampsTaskIDOnIssueLink(t *testing.T) {
 		t.Fatalf("re-archive TaskID = %q, want task-arch-1 (existing stamp must survive)", got.TaskID)
 	}
 
-	// Unmatched issue on a fresh record: fail-open, TaskID stays empty.
+	// Unmatched issue on a fresh record: the archive lazily mints a Task row
+	// for the externally-filed issue (issue #768) and stamps it.
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, buildArchiveRequestWithSessionID(t, "sink-secret-token", "ar-unmatched-1", map[string]any{"issue_number": 998}))
 	if w.Code != http.StatusOK {
 		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
 	}
-	if got := getMeta("ar-unmatched-1"); got.TaskID != "" || got.IssueNumber != 998 {
-		t.Fatalf("unmatched archive = {issue_number: %d, task_id: %q}, want {998, \"\"}", got.IssueNumber, got.TaskID)
+	if got := getMeta("ar-unmatched-1"); got.TaskID == "" || got.IssueNumber != 998 {
+		t.Fatalf("unmatched archive = {issue_number: %d, task_id: %q}, want {998, <lazily-created task>}", got.IssueNumber, got.TaskID)
+	} else if auto, err := tasks.GetTask(context.Background(), got.TaskID); err != nil || auto.Status != state.TaskStatusSolving {
+		t.Fatalf("lazily-created task = %+v, %v, want a solving row", auto, err)
 	}
 
 	// A re-archive carrying a different issue_number re-derives the stamp

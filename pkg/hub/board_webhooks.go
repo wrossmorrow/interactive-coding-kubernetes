@@ -398,6 +398,12 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "ready_for_review", ""))
 	case prMergedFired:
 		w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
+		// Task lifecycle (issue #768): a merged PR advances its task to done
+		// (PR-keyed rows and merged-with-open-issue cases; the CAS guard in
+		// markTaskDoneForPR keeps webhook+poll double-detection idempotent).
+		if w.hub != nil {
+			w.hub.markTaskDoneForPR(ctx, repo, pr.Number, info)
+		}
 	}
 }
 

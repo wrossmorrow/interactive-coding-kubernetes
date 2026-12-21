@@ -446,6 +446,18 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 					meta.TaskID = id
 				}
 			}
+			// Lazy Task creation (issue #768): the CI runner's archive is the
+			// only production path that creates externally-filed issue/PR-linked
+			// records, and no Task row owns such a pair yet — mint one (issue-
+			// keyed solving, or PR-keyed in_review for PR-only work) so the work
+			// gets lifecycle tracking, then stamp per the #738 rule (planner
+			// sessions excluded). ensureTaskForPair is fail-closed: a task-store
+			// hiccup never fakes a miss and double-creates.
+			if meta.TaskID == "" && kind != sessions.KindPlanner {
+				if id, ok := s.ensureTaskForArchivedSession(r.Context(), archiveRepo, meta.IssueNumber, meta.PRNumber); ok {
+					meta.TaskID = id
+				}
+			}
 		} else if existing != nil {
 			if meta.IssueNumber != existing.IssueNumber ||
 				(archiveRepo != "" && !strings.EqualFold(archiveRepo, strings.TrimSpace(existing.Repo))) {

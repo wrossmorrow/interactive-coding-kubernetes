@@ -102,6 +102,62 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 	}
 }
 
+// markTaskDoneForPR is the merged-PR half of the lifecycle (issue #768): a
+// merged PR advances its task to done, covering the two cases the issue-close
+// driver (markTaskDoneForIssue) misses — a PR-keyed task (PR-only work) and
+// a merged PR whose issue stays open. Resolution: the PR number itself is
+// looked up first (PR-keyed rows from lazy creation/backfill key
+// ExternalRef.Number on the PR number), then resolveTaskForPR falls back to
+// the stitch/session sources that resolve issue-keyed rows. The transition
+// carries the same CAS-guarded, fail-open UpdateTask discipline as
+// markTaskDoneForIssue: queued/solving/in_review advance to done; abandoned
+// and done tasks are never resurrected and repeat merge signals are cheap
+// no-ops. The #733 auto-unblock deliberately does NOT fire on merge (it is
+// gated on an issue close with state_reason == completed, review of #743).
+func (s *Server) markTaskDoneForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) {
+	if s == nil || s.tasks == nil {
+		return
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" || prNumber <= 0 {
+		return
+	}
+	task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, prNumber)
+	if err != nil {
+		if !errors.Is(err, state.ErrTaskNotFound) {
+			log.Printf("task lifecycle: lookup task for PR #%d: %v", prNumber, err)
+		}
+		task = nil
+	}
+	if task == nil {
+		task = s.resolveTaskForPR(ctx, repo, prNumber, info)
+	}
+	if task == nil {
+		return
+	}
+	updated, err := s.tasks.UpdateTask(ctx, task.ID, func(t *state.Task) (*state.Task, error) {
+		if t == nil {
+			return nil, nil
+		}
+		switch t.Status {
+		case state.TaskStatusQueued, state.TaskStatusSolving, state.TaskStatusInReview:
+			t.Status = state.TaskStatusDone
+			return t, nil
+		default:
+			// Terminal (done) or abandoned (never resurrect) — and a
+			// pre-dispatch task has no merged-PR work to account for.
+			return nil, nil
+		}
+	})
+	if err != nil {
+		log.Printf("task lifecycle: mark task %s done (PR #%d merged): %v", task.ID, prNumber, err)
+		return
+	}
+	if updated != nil {
+		log.Printf("task lifecycle: task %s done (PR #%d merged)", updated.ID, prNumber)
+	}
+}
+
 // issueCloseSatisfiedDependencies reports whether a closed issue's
 // state_reason satisfies its dependents' dependencies for the #733
 // auto-unblock. Gated on "completed" — the same gate the external chain

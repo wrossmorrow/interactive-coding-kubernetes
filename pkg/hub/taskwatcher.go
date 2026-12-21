@@ -915,6 +915,7 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	mark := w.prNotified[dataKey]
 	var mergedEvent, openedEvent *PRLifecycleEvent
 	taskReview := false
+	taskMerged := false
 	switch {
 	case prMergedTransition(prev, info):
 		if !mark.Merged {
@@ -923,6 +924,12 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 			ev := prLifecycleEvent(repo, pr, info, "merged", "")
 			mergedEvent = &ev
 		}
+		// Task lifecycle (issue #768): the merged flip advances the task to
+		// done. Not gated on the notification watermark (that gates the
+		// notifier only): the CAS guard inside markTaskDoneForPR keeps the
+		// webhook+poll double-detection a no-op, and a lost "closed" webhook
+		// still leaves this backstop to complete the transition.
+		taskMerged = true
 	case prOpenTransition(prev, info):
 		// prOpenTransition only fires on the draft → ready flip, so the
 		// action matches the webhook path's "ready_for_review": identical
@@ -961,6 +968,9 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 	w.mu.Unlock()
 	if taskReview && w.hub != nil {
 		w.hub.markTaskInReviewForPR(ctx, repo, pr, info)
+	}
+	if taskMerged && w.hub != nil {
+		w.hub.markTaskDoneForPR(ctx, repo, pr, info)
 	}
 	if changed || newETag != "" {
 		w.upsertPRCache(ctx, repo, pr)

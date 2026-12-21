@@ -676,6 +676,20 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 		// Best-effort, fail-open: an unknown session or store hiccup must
 		// not fail the submission (linkIssueToSession logs internally).
 		s.linkIssueToSession(ctx, sessionID, created.Number, repo)
+		// Lazy Task row (issue #768): the zero-task transcript fallback
+		// creates issues outside the task pipeline, so mint the lifecycle row
+		// (status matches the submit mode) — best-effort and fail-open, and
+		// never stamped on the session: this is a planner session, which the
+		// #738 rule excludes from task_id stamping.
+		if s.tasks != nil {
+			s.ensureTaskForPair(ctx, repo, created.Number, autoTaskSpec{
+				Title:            title,
+				Body:             body,
+				URL:              created.HTMLURL,
+				PlannerSessionID: sessionID,
+				Status:           autoTaskStatusForMode(mode),
+			})
+		}
 		// Record the created issue in the submission ledger BEFORE the mode
 		// follow-up, so a failure here (or in the follow-up) still makes a
 		// retry idempotent for this draft.

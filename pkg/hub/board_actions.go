@@ -231,6 +231,32 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
 	}
 
+	// Lazy Task row (issue #768): a board-created issue never passes the
+	// planner-MCP draft pipeline, so mint its lifecycle row here. Status
+	// matches the submit mode: plain create → submitted, solve → solving,
+	// queue_solve → queued. Best-effort and fail-open (the GitHub issue is
+	// already created by this point, so the 201 never fails on this), and
+	// the stamp follows the #738 rule: never on planner sessions, only on
+	// single-issue non-planner sessions with a session_id.
+	if s.tasks != nil {
+		mode := ""
+		switch {
+		case req.Solve:
+			mode = PlannerDraftModeSolve
+		case req.QueueSolve:
+			mode = PlannerDraftModeQueue
+		}
+		if id, ok := s.ensureTaskForPair(r.Context(), req.Repo, created.Number, autoTaskSpec{
+			Title:            req.Title,
+			Body:             req.Body,
+			URL:              created.HTMLURL,
+			PlannerSessionID: req.SessionID,
+			Status:           autoTaskStatusForMode(mode),
+		}); ok && req.SessionID != "" {
+			s.stampTaskIDForSession(r.Context(), req.SessionID, id)
+		}
+	}
+
 	respBody := map[string]any{
 		"issue_number": created.Number,
 		"html_url":     created.HTMLURL,

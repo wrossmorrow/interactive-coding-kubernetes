@@ -1,0 +1,263 @@
+// taskauto.go lazily mints Task rows for issue/PR pairs that enter the
+// factory outside the planner-MCP draft pipeline (issue #768): hub-created
+// issues (POST /api/board/issues), the legacy transcript submission path,
+// and externally-filed issues / PR-only sessions archived via
+// /internal/archive. Without a row, such work never gets a lifecycle
+// transition or a status pill. The startup backfill (taskbackfill.go,
+// issue #742) only covers pre-existing linkage, so these seams create the
+// rows themselves.
+//
+// Discipline (all seams share ensureTaskForPair):
+//
+//   - Idempotent: a LookupByIssueRef hit (live or terminal — an abandoned
+//     row is never double-created) returns the existing id; inserts go
+//     through TaskStore.CreateTaskIfAbsent and are serialized per
+//     (repo, number) with a re-check under the lock, so two concurrent
+//     ingests of the same pair converge on one row.
+//   - Fail-closed on lookup errors: a store hiccup is never treated as a
+//     miss (which would double-create); it is logged and reported as a
+//     miss-free failure (ok=false), matching the archive linkage stamp's
+//     existing discipline.
+//   - Deterministic ids via backfillTaskID (timestamp bits + hash of
+//     repo|provider|number), the same derivation the backfill uses.
+package hub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// autoTaskLocks serializes lazy Task creation per (repo, number) in-process
+// (mirrors submitSessionMutex): the check-then-create in ensureTaskForPair
+// is only race-free when one creator runs to completion before the next.
+var (
+	autoTaskMu    sync.Mutex
+	autoTaskLocks = map[string]*sync.Mutex{}
+)
+
+func autoTaskPairLock(repo string, number int) *sync.Mutex {
+	key := fmt.Sprintf("%s|%d", repo, number)
+	autoTaskMu.Lock()
+	defer autoTaskMu.Unlock()
+	mu, ok := autoTaskLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		autoTaskLocks[key] = mu
+	}
+	return mu
+}
+
+// autoTaskSpec describes the Task row ensureTaskForPair lazily creates for
+// one (repo, number) pair.
+type autoTaskSpec struct {
+	Title            string
+	Body             string
+	URL              string // ExternalRef.URL (canonical GitHub URL when unknown)
+	PlannerSessionID string // the authoring planner session, "" for no planner origin
+	Status           state.TaskStatus
+	PRNumber         int // recorded on ExternalRef when the pair is PR-keyed or the PR is known
+}
+
+// autoTaskStatusForMode maps a submission mode ("" create-only, solve,
+// queue) onto the Task status the created issue's row carries (issue #768).
+func autoTaskStatusForMode(mode string) state.TaskStatus {
+	switch mode {
+	case PlannerDraftModeSolve:
+		return state.TaskStatusSolving
+	case PlannerDraftModeQueue:
+		return state.TaskStatusQueued
+	default:
+		return state.TaskStatusSubmitted
+	}
+}
+
+// ensureTaskForPair returns the id of the Task row owning (repo, number),
+// creating one lazily when the reverse lookup is a genuine miss (issue
+// #768). ok is false — with an empty id — when the task store is absent,
+// the inputs are unusable, or a lookup/create failed: a store hiccup is
+// never treated as a miss (fail-closed, so a transient error cannot
+// double-create), and callers treat that as "no stamp", never as a hard
+// failure.
+func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int, spec autoTaskSpec) (string, bool) {
+	if s == nil || s.tasks == nil {
+		return "", false
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" || number <= 0 || spec.Status == "" {
+		return "", false
+	}
+	lookup, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, number)
+	if err == nil {
+		return lookup.ID, true
+	}
+	if !errors.Is(err, state.ErrTaskNotFound) {
+		log.Printf("task auto: lookup %s#%d: %v", repo, number, err)
+		return "", false
+	}
+	// Serialize per pair and re-check: concurrent creation of the same pair
+	// (duplicate ingest, webhook + archive racing) converges on one row.
+	pairMu := autoTaskPairLock(repo, number)
+	pairMu.Lock()
+	defer pairMu.Unlock()
+	if lookup, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, number); err == nil {
+		return lookup.ID, true
+	} else if !errors.Is(err, state.ErrTaskNotFound) {
+		log.Printf("task auto: re-lookup %s#%d: %v", repo, number, err)
+		return "", false
+	}
+	now := time.Now().UTC()
+	ref := &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: number, URL: spec.URL}
+	if spec.PRNumber > 0 {
+		ref.PRNumber = spec.PRNumber
+	}
+	t := &state.Task{
+		ID:               backfillTaskID(now, repo, taskSubmitExternalProvider, number),
+		Repo:             repo,
+		Title:            spec.Title,
+		Body:             spec.Body,
+		Status:           spec.Status,
+		PlannerSessionID: spec.PlannerSessionID,
+		ExternalRef:      ref,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	created, err := s.tasks.CreateTaskIfAbsent(ctx, t)
+	if err != nil {
+		log.Printf("task auto: create %s#%d: %v", repo, number, err)
+		return "", false
+	}
+	if !created {
+		// A concurrent creator won this id: keep its row.
+		if got, gerr := s.tasks.GetTask(ctx, t.ID); gerr == nil {
+			return got.ID, true
+		}
+		return "", false
+	}
+	log.Printf("task auto: created task %s for %s#%d (%s, title %q)", t.ID, repo, number, spec.Status, spec.Title)
+	return t.ID, true
+}
+
+// ensureTaskForArchivedSession is the /internal/archive seam (issue #768):
+// lazily create the Task row for an externally-filed session's linkage —
+// issue-keyed (initial status solving) when the record carries an issue
+// number, else PR-keyed (initial status in_review, PR-numbered ExternalRef)
+// for PR-only work, following taskbackfill.go's convention that issue/PR
+// numbers share one sequence per repo. Titles come from the board cache
+// when it is wired and knows the pair, else the counted placeholder style
+// (refined later when the board cache/webhook supplies a real title).
+func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int) (string, bool) {
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return "", false
+	}
+	if issueNumber > 0 {
+		title, url := s.autoTaskTitle(ctx, false, repo, issueNumber)
+		if title == "" {
+			title = fmt.Sprintf("issue #%d", issueNumber)
+		}
+		if url == "" {
+			url = fmt.Sprintf("https://github.com/%s/issues/%d", repo, issueNumber)
+		}
+		return s.ensureTaskForPair(ctx, repo, issueNumber, autoTaskSpec{
+			Title: title, URL: url, Status: state.TaskStatusSolving,
+		})
+	}
+	if prNumber > 0 {
+		title, url := s.autoTaskTitle(ctx, true, repo, prNumber)
+		if title == "" {
+			title = fmt.Sprintf("PR #%d", prNumber)
+		}
+		if url == "" {
+			url = fmt.Sprintf("https://github.com/%s/pull/%d", repo, prNumber)
+		}
+		return s.ensureTaskForPair(ctx, repo, prNumber, autoTaskSpec{
+			Title: title, URL: url, Status: state.TaskStatusInReview, PRNumber: prNumber,
+		})
+	}
+	return "", false
+}
+
+// autoTaskTitle resolves the lazily-created task's title and ExternalRef.URL
+// from the shared board cache (issue #768): the cached issue/PR record for
+// (repo, number) when the store-backed board read path is wired and knows
+// the pair. Fail-open: no reader, a store error, or an unknown pair yields
+// ("", "") and the caller falls back to the counted placeholder.
+func (s *Server) autoTaskTitle(ctx context.Context, isPR bool, repo string, number int) (string, string) {
+	if s.boardReader == nil || s.boardReader.store == nil {
+		return "", ""
+	}
+	snap, err := s.boardReader.store.LoadBoardCache(ctx)
+	if err != nil {
+		log.Printf("task auto: load board cache for %s#%d: %v", repo, number, err)
+		return "", ""
+	}
+	if !isPR {
+		for _, rec := range snap.Issues {
+			if rec.Repo == repo && rec.Number == number {
+				return strings.TrimSpace(rec.Title), ""
+			}
+		}
+		return "", ""
+	}
+	for _, rec := range snap.PRs {
+		if rec.Repo == repo && rec.Number == number {
+			info := decodeBackfillPR(rec)
+			return strings.TrimSpace(info.title), info.htmlURL
+		}
+	}
+	return "", ""
+}
+
+// stampTaskIDForSession stamps taskID on a session's hub-owned TaskID field
+// (issue #768), gated on the #738 rule: planner sessions and multi-issue
+// sessions are never stamped (a planner's IssueNumbers list every issue it
+// spawned; one task_id would pick an arbitrary child). Best-effort and
+// fail-open: a missing session, a store hiccup, or an existing stamp is
+// logged/skipped, never propagated.
+func (s *Server) stampTaskIDForSession(ctx context.Context, sessionID, taskID string) {
+	if s == nil || s.state == nil || sessionID == "" || taskID == "" {
+		return
+	}
+	meta, err := s.state.Get(ctx, sessionID)
+	if err != nil || meta == nil || meta.TaskID != "" {
+		return
+	}
+	if meta.SessionKind == sessions.KindPlanner {
+		return
+	}
+	// Single-issue check across every linkage form the hub records.
+	nums := map[int]struct{}{}
+	if meta.IssueNumber > 0 {
+		nums[meta.IssueNumber] = struct{}{}
+	}
+	for _, n := range meta.IssueNumbers {
+		if n > 0 {
+			nums[n] = struct{}{}
+		}
+	}
+	for _, ref := range meta.IssueRefs {
+		if ref.Number > 0 {
+			nums[ref.Number] = struct{}{}
+		}
+	}
+	if len(nums) > 1 {
+		return
+	}
+	if _, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil || existing.TaskID != "" || existing.SessionKind == sessions.KindPlanner {
+			return nil, nil // vanished, already stamped, or planner: no write
+		}
+		existing.TaskID = taskID
+		return existing, nil
+	}); err != nil {
+		log.Printf("task auto: stamp session %s with task %s: %v", sessionID, taskID, err)
+	}
+}

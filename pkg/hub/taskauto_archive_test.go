@@ -1,0 +1,191 @@
+package hub_test
+
+// Lazy Task-creation seam tests (issue #768): POST /api/board/issues mints a
+// Task row with the mode-matching status (and stamps non-planner sessions
+// per the #738 rule), and /internal/archive lazily creates rows for
+// externally-filed issues and PR-only sessions.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// newArchiveTaskServer wires an archive-sink server with a task store (the
+// minimal config the lazy-creation archive tests need).
+func newArchiveTaskServer(t *testing.T, store sessions.Store, tasks *state.MemoryTaskStore) *hub.Server {
+	t.Helper()
+	return hub.NewServer(hub.Config{
+		Store:            store,
+		Tasks:            tasks,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+}
+
+func TestBoardCreateIssueAutoCreatesTask(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want state.TaskStatus
+	}{
+		{"plain create is submitted", map[string]any{"repo": "owner/name", "title": "plain"}, state.TaskStatusSubmitted},
+		{"solve is solving", map[string]any{"repo": "owner/name", "title": "solve it", "solve": true}, state.TaskStatusSolving},
+		{"queue_solve is queued", map[string]any{"repo": "owner/name", "title": "queued", "queue_solve": true}, state.TaskStatusQueued},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A fresh server per mode: the fake GitHub assigns issue number
+			// 42 to every creation, and the lazy creation is idempotent per
+			// (repo, number) — one server per case keeps the statuses distinct.
+			gh := &fakeGitHub{}
+			srv, tasks, _ := newBoardSolveGateServer(t, gh)
+			h := srv.Routes()
+			headers := map[string]string{"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp" + "_test_token"}
+			rec := boardPost(t, h, "/api/board/issues", tc.body, headers)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("create issue status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+			}
+			task, err := tasks.LookupByIssueRef(ctx, "owner/name", "github", 42)
+			if err != nil {
+				t.Fatalf("no task row for the board-created issue: %v", err)
+			}
+			if task.Status != tc.want {
+				t.Fatalf("task status = %q, want %q", task.Status, tc.want)
+			}
+			if task.Title != tc.body["title"] || task.ExternalRef.URL != "https://github.com/owner/name/issues/42" {
+				t.Fatalf("task = %+v, want the created issue's title and URL", task)
+			}
+		})
+	}
+}
+
+func TestBoardCreateIssueSessionStampingFollows738(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	gh := &fakeGitHub{}
+	srv, _, store := newBoardSolveGateServer(t, gh)
+	h := srv.Routes()
+	headers := map[string]string{"X-Forwarded-User": "alice", "X-Forwarded-Access-Token": "ghp" + "_test_token"}
+
+	// A non-planner, single-issue session gets the task stamp; a planner
+	// session never does (#738 rule).
+	seedSessionMetadata(t, store, &sessions.Metadata{
+		SessionID:   "sess-board-solve",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		Repo:        "owner/name",
+	})
+	seedSessionMetadata(t, store, &sessions.Metadata{
+		SessionID:   "sess-board-plan",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusActive,
+		Repo:        "owner/name",
+	})
+
+	post := func(sessionID string) sessions.Metadata {
+		t.Helper()
+		rec := boardPost(t, h, "/api/board/issues",
+			map[string]any{"repo": "owner/name", "title": "with session " + sessionID, "session_id": sessionID}, headers)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create issue status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+		}
+		b, err := store.Get(ctx, sessions.MetadataKey(sessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m sessions.Metadata
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	got := post("sess-board-solve")
+	if got.TaskID == "" {
+		t.Fatalf("non-planner session TaskID = %q, want the lazily-created task", got.TaskID)
+	}
+	got = post("sess-board-plan")
+	if got.TaskID != "" {
+		t.Fatalf("planner session TaskID = %q, want \"\" (#738 rule)", got.TaskID)
+	}
+}
+
+func TestInternalArchiveLazilyCreatesTasks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	srv := newArchiveTaskServer(t, store, tasks)
+	h := srv.Routes()
+
+	getMeta := func(id string) sessions.Metadata {
+		t.Helper()
+		b, err := store.Get(ctx, sessions.MetadataKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m sessions.Metadata
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	post := func(sessionID string, extra map[string]any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, buildArchiveRequestWithSessionID(t, "sink-secret-token", sessionID, extra))
+		if w.Code != http.StatusOK {
+			t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+		}
+	}
+
+	// Externally-filed issue: a fresh archive lazily mints an issue-keyed
+	// row (solving) and stamps the session.
+	post("ar-auto-issue", map[string]any{"issue_number": 7})
+	issueStamp := getMeta("ar-auto-issue").TaskID
+	if issueStamp == "" {
+		t.Fatal("externally-filed issue archive did not stamp a task")
+	}
+	task, err := tasks.GetTask(ctx, issueStamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != state.TaskStatusSolving || task.ExternalRef == nil || task.ExternalRef.Number != 7 ||
+		task.Repo != "wrossmorrow/k8s-agents" || task.Title != "issue #7" || task.PlannerSessionID != "" {
+		t.Fatalf("issue-keyed task = %+v, want solving issue #7 placeholder", task)
+	}
+
+	// PR-only session (no issue number): a PR-keyed row (in_review, PR
+	// number as the ExternalRef), stamped per the #738 rule.
+	post("ar-auto-pr", nil)
+	got := getMeta("ar-auto-pr")
+	if got.TaskID == "" {
+		t.Fatal("PR-only archive did not stamp a task")
+	}
+	task, err = tasks.GetTask(ctx, got.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != state.TaskStatusInReview || task.ExternalRef == nil || task.ExternalRef.Number != 42 ||
+		task.ExternalRef.PRNumber != 42 || task.Title != "PR #42" {
+		t.Fatalf("PR-keyed task = %+v, want in_review PR #42 placeholder", task)
+	}
+
+	// Idempotency: a repeated archive of the same session (not fresh) keeps
+	// the stamp and creates no second row.
+	post("ar-auto-issue", nil)
+	if again := getMeta("ar-auto-issue"); again.TaskID != issueStamp {
+		t.Fatalf("re-archive stamp = %q, drifted from %q", again.TaskID, issueStamp)
+	}
+}
