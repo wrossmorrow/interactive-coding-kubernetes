@@ -450,10 +450,11 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			// only production path that creates externally-filed issue/PR-linked
 			// records, and no Task row owns such a pair yet — mint one (issue-
 			// keyed solving, or PR-keyed in_review for PR-only work) so the work
-			// gets lifecycle tracking, then stamp per the #738 rule (planner
-			// sessions excluded). ensureTaskForPair is fail-closed: a task-store
-			// hiccup never fakes a miss and double-creates.
-			if meta.TaskID == "" && kind != sessions.KindPlanner {
+			// gets lifecycle tracking, then stamp per the #738 rule (mayLazyStampTask:
+			// planner and multi-issue sessions excluded — stamping either would
+			// pick an arbitrary child). ensureTaskForPair is fail-closed: a
+			// task-store hiccup never fakes a miss and double-creates.
+			if mayLazyStampTask(meta, kind) {
 				if id, ok := s.ensureTaskForArchivedSession(r.Context(), archiveRepo, meta.IssueNumber, meta.PRNumber); ok {
 					meta.TaskID = id
 				}

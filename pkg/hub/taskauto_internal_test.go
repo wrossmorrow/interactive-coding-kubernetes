@@ -271,3 +271,123 @@ func TestPRMergeMarksTaskDone(t *testing.T) {
 		}
 	})
 }
+
+// multiIssueInjectStore wraps a session state store and, on the first Get of
+// one session, simulates a concurrent linkIssueToSession landing after the
+// read returns and before the caller's guarded Update: a second issue link
+// is appended in between. This forces stampTaskIDForSession's #738
+// multi-issue check to run inside the Update closure, not just against the
+// pre-lock read.
+type multiIssueInjectStore struct {
+	state.SessionStateStore
+	injectOn string
+	injected bool
+}
+
+func (w *multiIssueInjectStore) Get(ctx context.Context, id string) (*sessions.Metadata, error) {
+	meta, err := w.SessionStateStore.Get(ctx, id)
+	if err != nil || w.injected || id != w.injectOn {
+		return meta, err
+	}
+	w.injected = true
+	_, _ = w.SessionStateStore.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, nil
+		}
+		existing.IssueNumbers = append(existing.IssueNumbers, 99)
+		return existing, nil
+	})
+	return meta, err
+}
+
+// TestStampTaskIDForSessionMultiIssueRace: a session that is single-issue at
+// stampTaskIDForSession's pre-lock read but gains a second issue link before
+// the guarded write must NOT be stamped (the #738 arbitrary-child case);
+// a concurrently-uncontended session is still stamped.
+func TestStampTaskIDForSessionMultiIssueRace(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, _, _ := newTaskAutoServer(t, nil)
+	srv.state = &multiIssueInjectStore{SessionStateStore: srv.state, injectOn: "stamp-race"}
+
+	seed := func(id string) {
+		t.Helper()
+		if err := srv.state.Save(ctx, &sessions.Metadata{
+			SessionID:   id,
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "owner/name",
+			IssueNumber: 7,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("stamp-race")
+	seed("stamp-clean")
+
+	srv.stampTaskIDForSession(ctx, "stamp-race", "task-race")
+	got, err := srv.state.Get(ctx, "stamp-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskID != "" {
+		t.Fatalf("multi-issue session stamped with %q, want \"\" (#738 rule)", got.TaskID)
+	}
+	if len(got.IssueNumbers) != 1 || got.IssueNumbers[0] != 99 {
+		t.Fatalf("injected link missing: %+v", got)
+	}
+
+	srv.stampTaskIDForSession(ctx, "stamp-clean", "task-clean")
+	got, err = srv.state.Get(ctx, "stamp-clean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskID != "task-clean" {
+		t.Fatalf("single-issue session TaskID = %q, want task-clean", got.TaskID)
+	}
+}
+
+// TestMayLazyStampTaskGate: the archive fresh-path lazy-stamp gate shares the
+// #738 single-issue rule with stampTaskIDForSession — already-stamped and
+// planner sessions are excluded, multi-issue linkage (across IssueNumber,
+// IssueNumbers, and IssueRefs) is excluded (stamping it would pick an
+// arbitrary child), and single-issue or PR-only (no issue linkage) records
+// pass.
+func TestMayLazyStampTaskGate(t *testing.T) {
+	t.Parallel()
+	base := func() *sessions.Metadata {
+		return &sessions.Metadata{
+			SessionKind: sessions.KindInteractive,
+			Repo:        "owner/name",
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*sessions.Metadata)
+		kind sessions.Kind
+		want bool
+	}{
+		{"single issue stamps", func(m *sessions.Metadata) { m.IssueNumber = 7 }, sessions.KindInteractive, true},
+		{"PR-only stamps", func(m *sessions.Metadata) {}, sessions.KindReview, true},
+		{"planner excluded", func(m *sessions.Metadata) { m.IssueNumber = 7 }, sessions.KindPlanner, false},
+		{"already stamped excluded", func(m *sessions.Metadata) { m.IssueNumber = 7; m.TaskID = "t-1" }, sessions.KindInteractive, false},
+		{"issue_numbers multi excluded", func(m *sessions.Metadata) { m.IssueNumber = 7; m.IssueNumbers = []int{8} }, sessions.KindInteractive, false},
+		{"issue_refs multi excluded", func(m *sessions.Metadata) {
+			m.IssueNumber = 7
+			m.IssueRefs = []sessions.IssueRef{{Repo: "owner/name", Number: 8}}
+		}, sessions.KindInteractive, false},
+		{"duplicate refs are single", func(m *sessions.Metadata) {
+			m.IssueNumber = 7
+			m.IssueRefs = []sessions.IssueRef{{Repo: "owner/name", Number: 7}}
+		}, sessions.KindInteractive, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := base()
+			tc.mut(m)
+			if got := mayLazyStampTask(m, tc.kind); got != tc.want {
+				t.Fatalf("mayLazyStampTask = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

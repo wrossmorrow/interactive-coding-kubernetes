@@ -216,24 +216,12 @@ func (s *Server) autoTaskTitle(ctx context.Context, isPR bool, repo string, numb
 	return "", ""
 }
 
-// stampTaskIDForSession stamps taskID on a session's hub-owned TaskID field
-// (issue #768), gated on the #738 rule: planner sessions and multi-issue
-// sessions are never stamped (a planner's IssueNumbers list every issue it
-// spawned; one task_id would pick an arbitrary child). Best-effort and
-// fail-open: a missing session, a store hiccup, or an existing stamp is
-// logged/skipped, never propagated.
-func (s *Server) stampTaskIDForSession(ctx context.Context, sessionID, taskID string) {
-	if s == nil || s.state == nil || sessionID == "" || taskID == "" {
-		return
-	}
-	meta, err := s.state.Get(ctx, sessionID)
-	if err != nil || meta == nil || meta.TaskID != "" {
-		return
-	}
-	if meta.SessionKind == sessions.KindPlanner {
-		return
-	}
-	// Single-issue check across every linkage form the hub records.
+// issueLinkageNumbers returns the distinct positive issue numbers across
+// every linkage form the hub records (IssueNumber, IssueNumbers, IssueRefs):
+// the linkage surface the #738 multi-issue guard evaluates. Shared by
+// stampTaskIDForSession and the archive lazy-stamp so both seams enforce the
+// same single-issue rule.
+func issueLinkageNumbers(meta *sessions.Metadata) map[int]struct{} {
 	nums := map[int]struct{}{}
 	if meta.IssueNumber > 0 {
 		nums[meta.IssueNumber] = struct{}{}
@@ -248,12 +236,46 @@ func (s *Server) stampTaskIDForSession(ctx context.Context, sessionID, taskID st
 			nums[ref.Number] = struct{}{}
 		}
 	}
-	if len(nums) > 1 {
+	return nums
+}
+
+// mayLazyStampTask reports whether the archive fresh-path lazy-creation seam
+// (issue #768) may stamp the record's TaskID: the gate mirrors the #738 rule
+// stampTaskIDForSession enforces — unstamped so far, not a planner session,
+// and not multi-issue (stamping a session that links several issues would
+// pick an arbitrary child). Evaluated against the pre-save metadata, whose
+// IssueNumber/IssueNumbers/IssueRefs the hub has already finalized.
+func mayLazyStampTask(meta *sessions.Metadata, kind sessions.Kind) bool {
+	return meta.TaskID == "" && kind != sessions.KindPlanner && len(issueLinkageNumbers(meta)) <= 1
+}
+
+// stampTaskIDForSession stamps taskID on a session's hub-owned TaskID field
+// (issue #768), gated on the #738 rule: planner sessions and multi-issue
+// sessions are never stamped (a planner's IssueNumbers list every issue it
+// spawned; one task_id would pick an arbitrary child). Best-effort and
+// fail-open: a missing session, a store hiccup, or an existing stamp is
+// logged/skipped, never propagated.
+func (s *Server) stampTaskIDForSession(ctx context.Context, sessionID, taskID string) {
+	if s == nil || s.state == nil || sessionID == "" || taskID == "" {
+		return
+	}
+	meta, err := s.state.Get(ctx, sessionID)
+	if err != nil || meta == nil || meta.TaskID != "" {
+		return
+	}
+	if meta.SessionKind == sessions.KindPlanner || len(issueLinkageNumbers(meta)) > 1 {
 		return
 	}
 	if _, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil || existing.TaskID != "" || existing.SessionKind == sessions.KindPlanner {
 			return nil, nil // vanished, already stamped, or planner: no write
+		}
+		// The #738 multi-issue guard must be atomic with the write: a
+		// concurrent linkIssueToSession can land between the pre-lock Get
+		// above and this closure, so re-check the linkage set from
+		// `existing` (mirroring the TaskID/SessionKind re-checks).
+		if len(issueLinkageNumbers(existing)) > 1 {
+			return nil, nil // went multi-issue after the read: no write
 		}
 		existing.TaskID = taskID
 		return existing, nil
