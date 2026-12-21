@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -344,6 +345,71 @@ func TestPRMergeMarksTaskDone(t *testing.T) {
 			t.Fatalf("after stale-cache merge carry-over = %q, want done", got)
 		}
 	})
+}
+
+// TestPRMergeColdCacheFirstSeen: a merged pull_request webhook that is the
+// first observation of the PR (prev == nil — cold cache after a restart, a
+// lost "opened" delivery, or a poll that has not swept yet) still advances
+// PR-keyed and issue-keyed tasks to done, but publishes no pr_merged event:
+// the task lifecycle signal is decoupled from the notification watermark,
+// while first-seen notifications stay silent. Closes the wedge where caching
+// Merged=true would permanently block the poll's first-seen self-heal.
+func TestPRMergeColdCacheFirstSeen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("PR-keyed row", func(t *testing.T) {
+		t.Parallel()
+		w, _, tasks := lifecycleWatcher(t)
+		seedPRKeyedTask(t, tasks, "pm-cold-prkeyed", state.TaskStatusInReview)
+		// No prior openedPRWebhook: prev == nil, so prMergedTransition
+		// never fires for this first-seen merged delivery.
+		w.webhookPullRequest(ctx, mergedPRWebhook())
+		if got := lifecycleStatus(t, tasks, "pm-cold-prkeyed"); got != state.TaskStatusDone {
+			t.Fatalf("after cold-cache merge = %q, want done", got)
+		}
+		if evs := prEventsForWatcher(t, w, "pr_merged"); len(evs) != 0 {
+			t.Fatalf("pr_merged events = %d, want 0 (cold-cache first-seen stays silent)", len(evs))
+		}
+	})
+
+	t.Run("issue-keyed row", func(t *testing.T) {
+		t.Parallel()
+		w, _, tasks := lifecycleWatcher(t)
+		seedTaskWithIssue(t, tasks, "pm-cold-issued", state.TaskStatusInReview)
+		w.webhookPullRequest(ctx, mergedPRWebhook())
+		if got := lifecycleStatus(t, tasks, "pm-cold-issued"); got != state.TaskStatusDone {
+			t.Fatalf("after cold-cache merge = %q, want done", got)
+		}
+		if evs := prEventsForWatcher(t, w, "pr_merged"); len(evs) != 0 {
+			t.Fatalf("pr_merged events = %d, want 0 (cold-cache first-seen stays silent)", len(evs))
+		}
+	})
+
+	t.Run("observed transition still notifies", func(t *testing.T) {
+		t.Parallel()
+		w, _, tasks := lifecycleWatcher(t)
+		seedPRKeyedTask(t, tasks, "pm-cold-notified", state.TaskStatusInReview)
+		w.webhookPullRequest(ctx, openedPRWebhook("bot/issue-9"))
+		w.webhookPullRequest(ctx, mergedPRWebhook())
+		if got := lifecycleStatus(t, tasks, "pm-cold-notified"); got != state.TaskStatusDone {
+			t.Fatalf("after merge = %q, want done", got)
+		}
+		if evs := prEventsForWatcher(t, w, "pr_merged"); len(evs) != 1 {
+			t.Fatalf("pr_merged events = %d, want 1 (observed transition notifies)", len(evs))
+		}
+	})
+}
+
+// prEventsForWatcher lists the hub event log's events of one type through
+// the watcher's server (test-side mirror of boardWebhookEnv.prEvents).
+func prEventsForWatcher(t *testing.T, w *TaskWatcher, evType string) []events.Event {
+	t.Helper()
+	evs, err := w.hub.EventLog().List(context.Background(), events.EventFilter{Type: evType, Limit: 100})
+	if err != nil {
+		t.Fatalf("list %s events: %v", evType, err)
+	}
+	return evs
 }
 
 // multiIssueInjectStore wraps a session state store and, on the first Get of

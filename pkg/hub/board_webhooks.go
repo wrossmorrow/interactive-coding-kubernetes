@@ -366,6 +366,17 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		}
 	}
 	prMergedFired := prMergedTransition(prev, info) && !mark.Merged
+	// taskMerged is the task-lifecycle merge signal (issue #768): like
+	// taskReview it is deliberately NOT gated on the notification
+	// watermark. A first-seen merged delivery (cold cache after a restart,
+	// a lost "opened" webhook, or a poll that has not swept yet) has
+	// prev == nil, so prMergedTransition never fires — yet caching the
+	// record with Merged=true would permanently block the poll's first-seen
+	// self-heal too. markTaskDoneForPR is CAS-guarded and idempotent, so
+	// firing on first-seen merged deliveries is safe; only the pr_merged
+	// notification stays watermark-gated (mirrors the poll path's taskMerged
+	// backstop in fetchPR).
+	taskMerged := prMergedFired || (prev == nil && info.Merged)
 	if prOpened {
 		mark.Opened = true
 		w.prNotified[key] = mark
@@ -400,6 +411,12 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	if taskReview && w.hub != nil {
 		w.hub.markTaskInReviewForPR(ctx, repo, pr.Number, info)
 	}
+	// Task lifecycle (issue #768): a merged PR advances its task to done
+	// (PR-keyed rows and merged-with-open-issue cases; the CAS guard in
+	// markTaskDoneForPR keeps webhook+poll double-detection idempotent).
+	if taskMerged && w.hub != nil {
+		w.hub.markTaskDoneForPR(ctx, repo, pr.Number, info)
+	}
 	switch {
 	case prOpened:
 		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "opened", ""))
@@ -407,12 +424,6 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		w.publishPREvent("pr_opened", prLifecycleEvent(repo, pr.Number, info, "ready_for_review", ""))
 	case prMergedFired:
 		w.publishPREvent("pr_merged", prLifecycleEvent(repo, pr.Number, info, "merged", ""))
-		// Task lifecycle (issue #768): a merged PR advances its task to done
-		// (PR-keyed rows and merged-with-open-issue cases; the CAS guard in
-		// markTaskDoneForPR keeps webhook+poll double-detection idempotent).
-		if w.hub != nil {
-			w.hub.markTaskDoneForPR(ctx, repo, pr.Number, info)
-		}
 	}
 }
 
