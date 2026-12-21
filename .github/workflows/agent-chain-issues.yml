@@ -33,4 +33,4 @@ jobs:
       author-runner: interactive-coding-kubernetes-author
       trigger-issue: ${{ github.event.issue.number }}
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-      verify-command: "just check"
+      verify-command: "just fmt-check && just vet"

@@ -68,7 +68,7 @@ Issue`).
      - `Title`
      - `## Problem`
      - `## Requested Changes`
-     - `## Verification` (exact commands and expected results, e.g. `just check`, `node --test ui/app.test.mjs`)
+     - `## Verification` (targeted commands for the touched packages/UI, e.g. `just fmt-check && just vet`, `go test -race ./pkg/<pkg>`, `node --test ui/app.test.mjs`; note that CI independently runs and attests full `just check`)
 4. **The user submits the issue.** Do not create the issue yourself — whether the draft lives in
    hub-side Task rows or in a marked chat block. The planner session has no GitHub write token;
    the user reviews your draft and submits it via the Hub UI (`Submit as Issue`) or pastes it into

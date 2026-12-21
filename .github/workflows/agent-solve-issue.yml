@@ -47,4 +47,4 @@ jobs:
       event-name: ${{ github.event_name }}
       comment-body: ${{ github.event.comment.body }}
       resume-run-id: ${{ inputs.resume_run_id }}
-      verify-command: just check
+      verify-command: "just fmt-check && just vet"
