@@ -189,6 +189,18 @@ type TaskWatcher struct {
 	// the second observer of the same transition (poll for a webhook-
 	// announced event or vice versa) stays silent. Guarded by mu.
 	prNotified map[string]prNotifyMark
+	// pendingTaskMerges accumulates repo#prNumber keys whose merged-PR task
+	// done transition (markTaskDoneForPR, issue #768) hit a transient
+	// TaskStore error on the observation that saw the merge: the cached
+	// Merged=true record suppresses every later webhook/poll re-detection
+	// (prMergedFired needs the flip; the first-seen self-heal needs
+	// prev == nil), and a PR-keyed task has no issue-close compensation
+	// path, so a one-off store blip would otherwise strand the task in
+	// solving/in_review forever. Populated by webhookPullRequest/fetchPR
+	// when markTaskDoneForPR reports a transient failure; re-attempted by
+	// retryPendingTaskMerges on each PollOnce and cleared when the retry
+	// settles. Guarded by mu.
+	pendingTaskMerges map[string]bool
 }
 
 // TaskWatcherOption configures a TaskWatcher.
@@ -264,6 +276,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		runsData:           map[string][]ActionsRunInfo{},
 		runsFetched:        map[string]bool{},
 		prNotified:         map[string]prNotifyMark{},
+		pendingTaskMerges:  map[string]bool{},
 		emptyRunsStreak:    map[string]int{},
 		policyData:         map[string]*AutomergePolicy{},
 		openIssuesData:     map[string][]IssueInfo{},
@@ -555,6 +568,11 @@ func (w *TaskWatcher) PollOnce(ctx context.Context) {
 	}
 	w.hydrateBoardCache(ctx)
 	w.maybeReleaseResyncOnStart(ctx)
+	// Re-attempt merged-PR task-done transitions left pending by a transient
+	// TaskStore error (#769 review). Task-store work, not a GitHub fetch, so
+	// it runs even on a rate-limit-skipped or metadata-unavailable tick —
+	// the very ticks a stranded task would least likely get another chance.
+	w.retryPendingTaskMerges(ctx)
 	if w.fetcher == nil {
 		return
 	}
@@ -981,7 +999,10 @@ func (w *TaskWatcher) fetchPR(ctx context.Context, repo string, pr int) bool {
 		w.hub.markTaskInReviewForPR(ctx, repo, pr, info)
 	}
 	if taskMerged && w.hub != nil {
-		w.hub.markTaskDoneForPR(ctx, repo, pr, info)
+		// A transient TaskStore failure leaves the key pending: the cached
+		// Merged record above suppresses every later re-detection, so only
+		// the pending retry (next PollOnce) can settle it (#769 review).
+		w.setPendingTaskMerge(repo, pr, !w.hub.markTaskDoneForPR(ctx, repo, pr, info))
 	}
 	if changed || newETag != "" {
 		w.upsertPRCache(ctx, repo, pr)
@@ -998,6 +1019,79 @@ func (w *TaskWatcher) getPull(repo string, pr int) *PullInfo {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.prData[fmt.Sprintf("%s#%d", repo, pr)]
+}
+
+// setPendingTaskMerge records (pending == true) or clears (pending == false)
+// the pending merged-PR retry key for repo#pr (see pendingTaskMerges).
+func (w *TaskWatcher) setPendingTaskMerge(repo string, pr int, pending bool) {
+	key := fmt.Sprintf("%s#%d", repo, pr)
+	w.mu.Lock()
+	if pending {
+		if w.pendingTaskMerges == nil {
+			w.pendingTaskMerges = map[string]bool{}
+		}
+		w.pendingTaskMerges[key] = true
+	} else {
+		delete(w.pendingTaskMerges, key)
+	}
+	w.mu.Unlock()
+}
+
+// dropPendingTaskMergeKey clears the pending retry key given as a raw key
+// string (the malformed-key prune inside retryPendingTaskMerges, where no
+// repo/pr pair can be reconstructed).
+func (w *TaskWatcher) dropPendingTaskMergeKey(key string) {
+	w.mu.Lock()
+	delete(w.pendingTaskMerges, key)
+	w.mu.Unlock()
+}
+
+// retryPendingTaskMerges re-attempts the task-done transition for every
+// merged PR whose markTaskDoneForPR observation hit a transient TaskStore
+// error (#769 review). A key stays pending until markTaskDoneForPR reaches
+// a definitive outcome — transition applied, task already terminal, or no
+// task owns the PR — and a task-less retry settles too, which doubles as
+// the prune for keys whose PR record has since aged out of the cache.
+// Each retry passes the still-merged cached PullInfo when one exists so
+// the stitch/session resolution has its usual inputs.
+func (w *TaskWatcher) retryPendingTaskMerges(ctx context.Context) {
+	if w == nil || w.hub == nil {
+		return
+	}
+	w.mu.Lock()
+	if len(w.pendingTaskMerges) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	keys := make([]string, 0, len(w.pendingTaskMerges))
+	for k := range w.pendingTaskMerges {
+		keys = append(keys, k)
+	}
+	w.mu.Unlock()
+	for _, key := range keys {
+		sep := strings.LastIndex(key, "#")
+		pr := 0
+		if sep > 0 && sep < len(key)-1 {
+			if n, err := strconv.Atoi(key[sep+1:]); err == nil && n > 0 {
+				pr = n
+			}
+		}
+		if pr <= 0 {
+			w.dropPendingTaskMergeKey(key)
+			continue
+		}
+		repo := key[:sep]
+		w.mu.Lock()
+		var info *PullInfo
+		if p := w.prData[key]; p != nil && p.Merged {
+			info = p
+		}
+		w.mu.Unlock()
+		if !w.hub.markTaskDoneForPR(ctx, repo, pr, info) {
+			continue // still transient: keep pending for the next sweep
+		}
+		w.setPendingTaskMerge(repo, pr, false)
+	}
 }
 
 func (w *TaskWatcher) fetchPullFiles(ctx context.Context, repo string, pr int) bool {

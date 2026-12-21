@@ -142,26 +142,44 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 // and done tasks are never resurrected and repeat merge signals are cheap
 // no-ops. The #733 auto-unblock deliberately does NOT fire on merge (it is
 // gated on an issue close with state_reason == completed, review of #743).
-func (s *Server) markTaskDoneForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) {
+//
+// The return value distinguishes a definitive outcome (true) from a
+// transient TaskStore failure (false): the lookup hiccuped, or the CAS
+// UpdateTask write failed, so the transition never reached done and may
+// still be owed. Not-found, input no-ops, and CAS no-ops (done/abandoned)
+// are definitive. Callers queue the (repo, prNumber) key for retry when
+// they get false — a PR-keyed task has no issue-close compensation path,
+// and the cached Merged=true record suppresses every later webhook/poll
+// re-detection (fetchPR only self-heals on prev == nil), so without a
+// retry a single store blip would strand the task forever (#769 review).
+func (s *Server) markTaskDoneForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) bool {
 	if s == nil || s.tasks == nil {
-		return
+		return true
 	}
 	repo = strings.TrimSpace(repo)
 	if repo == "" || prNumber <= 0 {
-		return
+		return true
 	}
+	transient := false
 	task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, prNumber)
 	if err != nil {
 		if !errors.Is(err, state.ErrTaskNotFound) {
 			log.Printf("task lifecycle: lookup task for PR #%d: %v", prNumber, err)
+			transient = true
 		}
 		task = nil
 	}
 	if task == nil {
-		task = s.resolveTaskForPR(ctx, repo, prNumber, info)
+		var ok bool
+		task, ok = s.resolveTaskForPR(ctx, repo, prNumber, info)
+		if !ok {
+			transient = true
+		}
 	}
 	if task == nil {
-		return
+		// No task owns the PR: settled when resolution succeeded, pending
+		// when it was inconclusive on a transient store error.
+		return !transient
 	}
 	updated, err := s.tasks.UpdateTask(ctx, task.ID, func(t *state.Task) (*state.Task, error) {
 		if t == nil {
@@ -179,11 +197,12 @@ func (s *Server) markTaskDoneForPR(ctx context.Context, repo string, prNumber in
 	})
 	if err != nil {
 		log.Printf("task lifecycle: mark task %s done (PR #%d merged): %v", task.ID, prNumber, err)
-		return
+		return false
 	}
 	if updated != nil {
 		log.Printf("task lifecycle: task %s done (PR #%d merged)", updated.ID, prNumber)
 	}
+	return true
 }
 
 // issueCloseSatisfiedDependencies reports whether a closed issue's
@@ -274,7 +293,7 @@ func (s *Server) markTaskInReviewForPR(ctx context.Context, repo string, prNumbe
 	if s == nil || s.tasks == nil {
 		return
 	}
-	task := s.resolveTaskForPR(ctx, strings.TrimSpace(repo), prNumber, info)
+	task, _ := s.resolveTaskForPR(ctx, strings.TrimSpace(repo), prNumber, info)
 	if task == nil {
 		return
 	}
@@ -343,9 +362,13 @@ func applyPRReviewTransition(t *state.Task, prNumber int) bool {
 // List only runs for PRs the stitch cannot resolve (renamed branch and a
 // body without a closing keyword). The sources agree on the task's issue
 // number, so the order only matters for resolution cost.
-func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) *state.Task {
+//
+// The ok flag reports whether resolution was definitive: false means a
+// transient store failure (the session-scan List) prevented the lookup —
+// the caller should treat the miss as inconclusive rather than settled.
+func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) (*state.Task, bool) {
 	if repo == "" || prNumber <= 0 {
-		return nil
+		return nil, true
 	}
 	lookup := func(n int) *state.Task {
 		if n <= 0 {
@@ -363,7 +386,7 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 	// 1. The head-branch stitch bot/issue-<N> (issue #553), falling back to
 	// a Closes/Fixes/Resolves #N line in the PR body.
 	if task := lookup(stitchIssueNumber(info)); task != nil {
-		return task
+		return task, true
 	}
 	// 2. Session metadata fallback: the hub auto-links a PR to the session
 	// whose branch matches it (PRAutoLinked, pkg/hub/ingest.go), and that
@@ -372,6 +395,7 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 		metas, err := s.state.List(ctx)
 		if err != nil {
 			log.Printf("task lifecycle: list sessions resolving PR #%d: %v", prNumber, err)
+			return nil, false
 		} else {
 			for _, m := range metas {
 				if m.PRNumber != prNumber || m.IssueNumber <= 0 {
@@ -384,10 +408,10 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 					continue
 				}
 				if task := lookup(m.IssueNumber); task != nil {
-					return task
+					return task, true
 				}
 			}
 		}
 	}
-	return nil
+	return nil, true
 }

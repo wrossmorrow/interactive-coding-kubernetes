@@ -308,8 +308,10 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 					// fire and later redeliveries are suppressed by it — so the
 					// CAS-guarded done transition fires from the cached record
 					// (a no-op if the transition already happened elsewhere).
+					// A transient TaskStore failure leaves the key pending for the
+					// next PollOnce sweep to re-attempt (#769 review).
 					if w.hub != nil {
-						w.hub.markTaskDoneForPR(ctx, repo, pr.Number, cached)
+						w.setPendingTaskMerge(repo, pr.Number, !w.hub.markTaskDoneForPR(ctx, repo, pr.Number, cached))
 					}
 					// Use cached, not info: the payload is stale by
 					// construction in this path, so cached carries the
@@ -414,8 +416,11 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 	// Task lifecycle (issue #768): a merged PR advances its task to done
 	// (PR-keyed rows and merged-with-open-issue cases; the CAS guard in
 	// markTaskDoneForPR keeps webhook+poll double-detection idempotent).
+	// A transient TaskStore failure leaves the key pending for the next
+	// PollOnce sweep to re-attempt — the cached Merged record above
+	// suppresses every later re-detection (#769 review).
 	if taskMerged && w.hub != nil {
-		w.hub.markTaskDoneForPR(ctx, repo, pr.Number, info)
+		w.setPendingTaskMerge(repo, pr.Number, !w.hub.markTaskDoneForPR(ctx, repo, pr.Number, info))
 	}
 	switch {
 	case prOpened:
