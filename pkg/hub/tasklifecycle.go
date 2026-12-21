@@ -364,29 +364,43 @@ func applyPRReviewTransition(t *state.Task, prNumber int) bool {
 // number, so the order only matters for resolution cost.
 //
 // The ok flag reports whether resolution was definitive: false means a
-// transient store failure (the session-scan List) prevented the lookup —
-// the caller should treat the miss as inconclusive rather than settled.
+// transient store failure (a LookupByIssueRef hiccup on any probe, or the
+// session-scan List) prevented the lookup — the caller should treat the
+// miss as inconclusive rather than settled. A LookupByIssueRef blip is
+// indistinguishable from a clean miss inside the closure alone, so the
+// transient flag is threaded out and poisons the miss: queueing the key
+// for retry is always safe (the transition is CAS-guarded and idempotent),
+// while discarding it would strand a PR-keyed task with no compensation
+// path (#769 review).
 func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int, info *PullInfo) (*state.Task, bool) {
 	if repo == "" || prNumber <= 0 {
 		return nil, true
 	}
-	lookup := func(n int) *state.Task {
+	// lookup reports the task for issue n plus whether the probe hit a
+	// transient (non-NotFound) store error — a blip must never be settled
+	// as a definitive miss, since the caller's retry is the only
+	// compensation path for PR-keyed tasks.
+	lookup := func(n int) (*state.Task, bool) {
 		if n <= 0 {
-			return nil
+			return nil, false
 		}
 		task, err := s.tasks.LookupByIssueRef(ctx, repo, taskSubmitExternalProvider, n)
 		if err != nil {
 			if !errors.Is(err, state.ErrTaskNotFound) {
 				log.Printf("task lifecycle: lookup task for PR #%d (issue #%d): %v", prNumber, n, err)
+				return nil, true
 			}
-			return nil
+			return nil, false
 		}
-		return task
+		return task, false
 	}
+	sawTransient := false
 	// 1. The head-branch stitch bot/issue-<N> (issue #553), falling back to
 	// a Closes/Fixes/Resolves #N line in the PR body.
-	if task := lookup(stitchIssueNumber(info)); task != nil {
+	if task, transient := lookup(stitchIssueNumber(info)); task != nil {
 		return task, true
+	} else if transient {
+		sawTransient = true
 	}
 	// 2. Session metadata fallback: the hub auto-links a PR to the session
 	// whose branch matches it (PRAutoLinked, pkg/hub/ingest.go), and that
@@ -407,11 +421,18 @@ func (s *Server) resolveTaskForPR(ctx context.Context, repo string, prNumber int
 				if r := strings.TrimSpace(m.Repo); r != "" && r != repo {
 					continue
 				}
-				if task := lookup(m.IssueNumber); task != nil {
+				task, transient := lookup(m.IssueNumber)
+				if transient {
+					sawTransient = true
+				}
+				if task != nil {
 					return task, true
 				}
 			}
 		}
 	}
-	return nil, true
+	// Any probe that saw a transient store error makes the miss
+	// inconclusive: mirror the List-error arm and let the caller queue the
+	// retry instead of discarding it.
+	return nil, !sawTransient
 }

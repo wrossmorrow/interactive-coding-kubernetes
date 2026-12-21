@@ -38,6 +38,26 @@ func (s *flakyTaskStore) UpdateTask(ctx context.Context, id string, fn func(*sta
 	return s.TaskStore.UpdateTask(ctx, id, fn)
 }
 
+// flakyLookupTaskStore wraps a TaskStore, failing LookupByIssueRef with a
+// transient (non-NotFound) error for one specific issue number — the
+// stitch-probe blip the #769 lookup-threading review pins (everything else
+// delegates to the wrapped store).
+type flakyLookupTaskStore struct {
+	state.TaskStore
+	mu    sync.Mutex
+	issue int // issue number whose lookup fails; 0 disables
+}
+
+func (s *flakyLookupTaskStore) LookupByIssueRef(ctx context.Context, repo, provider string, issueNumber int) (*state.Task, error) {
+	s.mu.Lock()
+	fail := s.issue != 0 && issueNumber == s.issue
+	s.mu.Unlock()
+	if fail {
+		return nil, errors.New("transient lookup blip")
+	}
+	return s.TaskStore.LookupByIssueRef(ctx, repo, provider, issueNumber)
+}
+
 // TestMergedPRDoneRetriedAfterTransientStoreError pins the #769 review
 // retry: a transient UpdateTask failure on the first merged-PR observation
 // must not strand the PR-keyed task — the watcher queues the key and the
@@ -188,5 +208,70 @@ func TestMergedPRDoneRetriedAcrossRestart(t *testing.T) {
 	wb.mu.Unlock()
 	if stillPending {
 		t.Fatal("o/r#77 still pending after the restart retry settled")
+	}
+}
+
+// TestMergedPRDoneRetriedAfterTransientLookupBlip pins the #769 review
+// lookup-threading fix: a transient LookupByIssueRef error on resolveTaskForPR's
+// stitch probe is indistinguishable from a clean miss inside the closure, so
+// the probe threads a transient flag out and the final miss settles as
+// inconclusive (ok=false) — markTaskDoneForPR reports transient and the
+// pendingTaskMerges retry queues the key instead of stranding the issue-keyed
+// task (which has no issue-close compensation path for a keyword-less merge).
+func TestMergedPRDoneRetriedAfterTransientLookupBlip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	// A live session carrying the PR so the card is poll-eligible, but with
+	// no issue number — the session scan must not resolve the PR, leaving
+	// the (blipping) stitch lookup as the only resolution source.
+	seedPruneMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-mr-blip",
+		Repo:        "o/r",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		PRNumber:    77,
+	})
+	// Issue-keyed task owning issue #9: the bot/issue-9 head-branch stitch
+	// is the only source that can resolve PR #77 back to it.
+	task := seedLifecycleTask(t, tasks, "task-blip", state.TaskStatusSolving)
+	if task == nil {
+		t.Fatal("seedLifecycleTask returned no task")
+	}
+	fetcher := newPruneFakeFetcher()
+	fetcher.pulls["o/r#77"] = &PullInfo{
+		Number: 77, State: "closed", Merged: true, MergedAt: "2026-01-01T00:00:00Z",
+		MergeCommitSHA: "msha", Head: "bot/issue-9", Base: "main", UpdatedAt: "2026-01-01T00:00:00Z",
+	}
+	w := NewTaskWatcher(srv, fetcher, 0)
+
+	// First observation: the stitch probe (issue #9) blips, the session scan
+	// has no issue number to resolve, and the miss must settle as
+	// inconclusive — the task stays solving and the key queues for retry.
+	srv.tasks = &flakyLookupTaskStore{TaskStore: tasks, issue: 9}
+	w.PollOnce(ctx)
+	if got := lifecycleStatus(t, tasks, "task-blip"); got != state.TaskStatusSolving {
+		t.Fatalf("status after blipped lookup = %q, want solving (transition never applied)", got)
+	}
+	w.mu.Lock()
+	pending := w.pendingTaskMerges["o/r#77"]
+	w.mu.Unlock()
+	if !pending {
+		t.Fatal("o/r#77 missing from pendingTaskMerges after the transient lookup blip (the miss settled as a definitive)")
+	}
+
+	// Next sweep with the store recovered: the pending key re-attempts and
+	// settles; pending clears.
+	srv.tasks = tasks
+	w.PollOnce(ctx)
+	if got := lifecycleStatus(t, tasks, "task-blip"); got != state.TaskStatusDone {
+		t.Fatalf("status after retry sweep = %q, want done", got)
+	}
+	w.mu.Lock()
+	_, stillPending := w.pendingTaskMerges["o/r#77"]
+	w.mu.Unlock()
+	if stillPending {
+		t.Fatal("o/r#77 still pending after the retry settled")
 	}
 }
