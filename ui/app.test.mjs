@@ -1999,6 +1999,105 @@ test("session_updated refreshes the transcript and swaps the banner on active→
   assert.ok(acts.includes("Fork Session"), `expected Fork button, got ${JSON.stringify(acts)}`);
 });
 
+// ── Issue #770: preserve expand state + live content across automated refreshes ──
+
+const ciToolMsg = {
+  role: "assistant",
+  timestamp: 1735689600000,
+  content: [
+    { type: "thinking", thinking: "pondering the plan" },
+    { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo hi" } },
+  ],
+};
+const ciToolResult = { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "hi" }] };
+// Dedupe by element identity: the fake DOM's append() pushes rather than
+// moves (real DOM), so blocks appended by their builder AND by
+// finalizeAssistant surface twice in the test tree.
+const uniqueCells = (env, cls) => [...new Set(findChildrenByClass(env.element("#transcript"), cls))];
+const toolCell = (env) => uniqueCells(env, "tool")[0];
+const thinkingCell = (env) => uniqueCells(env, "thinking")[0];
+
+test("automated session_updated refresh preserves expanded thinking and tool cells", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    transcriptResponses: [{ messages: [userMsg("turn one"), ciToolMsg, ciToolResult] }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(uniqueCells(env, "tool").length, 1, "boot rendered the tool cell");
+  assert.equal(uniqueCells(env, "thinking").length, 1, "boot rendered the thinking cell");
+  // Expand both cells (clicking the head toggles .open).
+  toolCell(env).children[0].click();
+  thinkingCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), true);
+  assert.equal(thinkingCell(env).classList.contains("open"), true);
+
+  const before = env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(env.calls.filter((c) => c.url.endsWith("/transcript")).length > before, "transcript re-fetched on session_updated");
+  assert.equal(uniqueCells(env, "tool").length, 1, "rebuild rendered one tool cell");
+  assert.equal(uniqueCells(env, "thinking").length, 1, "rebuild rendered one thinking cell");
+  assert.equal(toolCell(env).classList.contains("open"), true, "tool cell stays expanded after the rebuild");
+  assert.equal(thinkingCell(env).classList.contains("open"), true, "thinking cell stays expanded after the rebuild");
+
+  // A closed cell must not reopen on the next rebuild (openCellKeys tracks closes too).
+  toolCell(env).children[0].click();
+  assert.equal(toolCell(env).classList.contains("open"), false);
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(toolCell(env).classList.contains("open"), false, "closed cell stays closed across rebuilds");
+});
+
+test("live SSE event applied during an in-flight automated refresh is replayed, not lost", async () => {
+  const env = await bootApp({
+    metaOverride: automatedMeta,
+    // The archived snapshot lags the live stream: it carries the tool call
+    // but no result for call_1.
+    transcriptResponses: [{
+      messages: [userMsg("turn one"), { role: "assistant", timestamp: 1735689600000, content: [{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo hi" } }] }],
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  const before = env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+
+  // Hold the refresh fetch in flight, then fire session_updated.
+  env.holdTranscriptFetches();
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  for (let i = 0; i < 100 && env.pendingTranscriptFetches() < 1; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(env.pendingTranscriptFetches(), 1, "refresh transcript fetch is in flight");
+
+  // A live tool result arrives while the fetch is in flight; the archived
+  // snapshot being fetched does not contain it.
+  vm.runInContext(`handleEvent({ type: "tool_execution_end", toolCallId: "call_1", result: [{ type: "text", text: "live-only output" }] })`, env.context);
+  env.releaseTranscriptFetch(0);
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.ok(env.calls.filter((c) => c.url.endsWith("/transcript")).length > before, "refresh rendered");
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("turn one"), `rebuild kept the archived content, got: ${tree}`);
+  assert.ok(tree.includes("live-only output"), `buffered live event must survive the rebuild, got: ${tree}`);
+});
+
+test("automated transcript refresh defers while a text selection is active", async () => {
+  const env = await bootApp({ metaOverride: automatedMeta, transcriptResponses: [{ messages: [userMsg("turn one")] }] });
+  await new Promise((r) => setTimeout(r, 50));
+  const calls = () => env.calls.filter((c) => c.url.endsWith("/transcript")).length;
+  const before = calls();
+  // The fake DOM has no selection API; install one whose anchor sits inside
+  // #transcript so hasTranscriptSelection() sees an active selection.
+  vm.runInContext(`document.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: document.querySelector("#transcript").children[0] });`, env.context);
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:05Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls(), before, "no transcript fetch while a selection is active");
+  // Clearing the selection lets the next session_updated refresh proceed.
+  vm.runInContext(`document.getSelection = () => ({ rangeCount: 1, isCollapsed: true, anchorNode: null });`, env.context);
+  env.fireSessionEvent({ type: "session_updated", session: { ...automatedMeta, updated_at: "2025-01-01T00:00:06Z" } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(calls() > before, "refresh resumes once the selection is cleared");
+});
+
 test("session_updated paints the metrics chip for an automated session carrying resource_summary", async () => {
   const env = await bootApp({ metaOverride: automatedMeta });
   // Issue #228: the uptime chip is visible from boot even without a

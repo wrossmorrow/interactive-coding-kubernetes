@@ -102,6 +102,22 @@ const T = {
 };
 let bashSeq = 0;
 let resyncing = null;
+// Issue #770: while an automated-transcript refresh fetch is in flight,
+// session events arriving via handleEvent are buffered here and replayed on
+// top of the rebuilt snapshot (resyncActive's buffer pattern), so a rebuild
+// never regresses content that was already streamed.
+let transcriptRefresh = null;
+// Issue #770: transcript rebuilds (the per-flush automated session_updated
+// refresh, resync) destroy the DOM and drop the .open class the user toggled
+// on thought/tool cells. openCellKeys remembers open cells across rebuilds,
+// keyed by stable ids (tool-call id; msgKey + content index for thinking).
+const openCellKeys = new Set();
+function syncOpenCell(node, key) {
+  node.classList.toggle("open");
+  if (!key) return;
+  if (node.classList.contains("open")) openCellKeys.add(key);
+  else openCellKeys.delete(key);
+}
 
 function sessionAPI(path) {
   return `/s/${encodeURIComponent(H.currentId)}${path}`;
@@ -408,7 +424,9 @@ function thinkingBlock(parent) {
   copy.hidden = true;
   head.append(label, copy);
   b.el.append(head, body);
-  head.addEventListener("click", () => b.el.classList.toggle("open"));
+  // Issue #770: b.key (msgKey + content index) is assigned at finalize time;
+  // the remembered open state is re-applied on transcript rebuilds.
+  head.addEventListener("click", () => syncOpenCell(b.el, b.key));
   b.paint = () => {
     const n = b.text.length;
     label.textContent = `∴ ${b.live ? "thinking…" : "thought"}  ${n ? fmtNum(n) + " chars" : ""}`;
@@ -505,9 +523,13 @@ function toolView(id, name, args, opts = {}) {
   argsHead.append(el("span", "tool-args-label", "args"), argsCopy);
   const argsBlock = el("div", "tool-args");
   argsBlock.append(argsHead, argsPre);
+  t.body = body; // issue #770: scroll-offset preservation across rebuilds
   t.el.append(head, tail, argsBlock, body);
   t.paintArgs = () => { argsPre.textContent = fullArgsText(t); };
-  head.addEventListener("click", () => t.el.classList.toggle("open"));
+  // Issue #770: the tool-call id is a stable key, so an expanded cell stays
+  // expanded across automated-transcript rebuilds.
+  head.addEventListener("click", () => syncOpenCell(t.el, t.id));
+  if (openCellKeys.has(id)) t.el.classList.add("open");
   // Issue #402: refresh only the meta span. The 500ms running tick uses this
   // instead of full paint(): rebuilding the body DOM twice a second would
   // reset .tool-body pre scrollTop and destroy text selection while a tool's
@@ -564,6 +586,10 @@ function finalizeAssistant(v, m) {
       b = keep.get(i)?.kind === "thinking" ? keep.get(i) : thinkingBlock(v.el);
       v.el.append(b.el);
       b.text = c.thinking || ""; b.live = false; b.paint();
+      // Issue #770: stable key (message key + content index) so the
+      // remembered open state survives transcript rebuilds.
+      b.key = msgKey(m) + "#" + i;
+      if (openCellKeys.has(b.key)) b.el.classList.add("open");
       if (!b.text.trim()) b.el.remove();
     } else if (c.type === "toolCall") {
       b = T.tools.get(c.id) || toolView(c.id, c.name, c.arguments);
@@ -680,6 +706,10 @@ function msgKey(m) {
 
 function handleEvent(ev) {
   if (resyncing) { resyncing.buffer.push(ev); return; }
+  // Issue #770: buffer session events while an automated-transcript refresh
+  // fetch is in flight; they are replayed on top of the rebuilt snapshot so
+  // the rebuild cannot render a state older than what was already applied.
+  if (transcriptRefresh) { transcriptRefresh.buffer.push(ev); return; }
   apply(ev);
 }
 
@@ -1525,14 +1555,35 @@ function showArchiveBanner(meta) {
   }
 }
 
+// firstPre returns the first <pre> child of a container (tool-body output).
+function firstPre(container) {
+  if (!container) return null;
+  for (const c of container.children) if (c && c.tagName === "PRE") return c;
+  return null;
+}
+
 // renderTranscriptMessages repaints the transcript from `msgs`. History push
 // side effects (S.history) are rolled back so repeated refreshes of a live
 // session do not accumulate duplicate entries.
 function renderTranscriptMessages(msgs) {
+  // Issue #770: preserve per-tool-body scroll offsets across the rebuild so
+  // an open output pane does not jump back to the top on each refresh.
+  const savedScroll = new Map();
+  for (const [id, t] of T.tools) {
+    const pre = firstPre(t.body);
+    if (pre && pre.scrollTop) savedScroll.set(id, pre.scrollTop);
+  }
   clearTranscript();
   const prevHistoryLen = S.history.length;
   for (const m of msgs) historyMessage(m);
   S.history.length = prevHistoryLen;
+  for (const [id, t] of T.tools) {
+    const top = savedScroll.get(id);
+    if (top != null) {
+      const pre = firstPre(t.body);
+      if (pre) pre.scrollTop = top;
+    }
+  }
   if (!msgs.length) {
     T.root.append(el("div", "empty", "No messages recorded in this session yet."));
   }
@@ -1582,26 +1633,57 @@ async function loadArchivedTranscript(id) {
   afterContent();
 }
 
+// hasTranscriptSelection reports whether the user has a non-collapsed text
+// selection anchored inside the transcript (issue #770). A rebuild would
+// destroy it, so an active selection defers the next automated refresh (the
+// following session_updated retries).
+function hasTranscriptSelection() {
+  if (typeof document.getSelection !== "function") return false;
+  const sel = document.getSelection();
+  if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
+  let n = sel.anchorNode;
+  if (n && n.nodeType === 3) n = n.parentNode;
+  while (n) {
+    if (n === T.root) return true;
+    n = n.parentNode;
+  }
+  return false;
+}
+
 // refreshAutomatedTranscript re-fetches and re-renders the transcript for a
 // live ARC session, preserving scroll position (jump-to-bottom only when the
-// user was already near the bottom).
+// user was already near the bottom). Issue #770: it defers while a text
+// selection is active, and session events applied while the fetch is in
+// flight are buffered and replayed on top of the rebuild, so the archived
+// JSONL lagging the live stream by one flush cannot regress rendered content.
 async function refreshAutomatedTranscript() {
   const id = H.currentId;
   if (!id) return;
+  if (hasTranscriptSelection()) return;
   const seq = nextTranscriptSeq(id);
   const wasStick = stick;
+  const refresh = { buffer: [] };
+  transcriptRefresh = refresh;
+  const replay = (known) => {
+    const evs = refresh.buffer.splice(0);
+    for (const ev of evs) apply(ev, known);
+  };
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript`);
-    if (!r.ok) return;
+    if (!r.ok) { replay(); return; }
     const data = await r.json();
     // The user may have switched sessions while the fetch was in flight;
     // a stale response must not render into the current session.
-    if (H.currentId !== id) return;
-    if (!isLatestTranscriptSeq(id, seq)) return;
-    renderTranscriptMessages(data.messages || []);
+    if (H.currentId !== id) { replay(); return; }
+    if (!isLatestTranscriptSeq(id, seq)) { replay(); return; }
+    const messages = data.messages || [];
+    renderTranscriptMessages(messages);
+    replay(new Set(messages.map(msgKey)));
     stick = wasStick;
     afterContent();
-  } catch {}
+  } catch { replay(); } finally {
+    if (transcriptRefresh === refresh) transcriptRefresh = null;
+  }
 }
 
 function connectActiveSession(id) {
