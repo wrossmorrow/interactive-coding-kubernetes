@@ -3090,6 +3090,8 @@ func TestOauth2ProxyDisabledByDefault(t *testing.T) {
 // podSelector-scoped ingress rule for the oauth2-proxy pods on service.port.
 func TestOauth2ProxyEnabledTopology(t *testing.T) {
 	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
 oauth2Proxy:
   enabled: true
   existingSecret: oauth2-creds
@@ -3167,6 +3169,8 @@ networkPolicy:
 func TestOauth2ProxyUserGateDerivation(t *testing.T) {
 	// Org gate wins as the explicit source.
 	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
 oauth2Proxy:
   enabled: true
   existingSecret: creds
@@ -3179,11 +3183,12 @@ users:
 	}
 	// No org: derive the --github-user allowlist from users: + auth.allowedUsers.
 	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
+  allowedUsers: [root]
 oauth2Proxy:
   enabled: true
   existingSecret: creds
-auth:
-  allowedUsers: [root]
 users:
   - github: alice
   - github: bob
@@ -3204,11 +3209,12 @@ users:
 	}
 	// auth.allowedUsers alone is enough.
 	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
+  allowedUsers: [solo]
 oauth2Proxy:
   enabled: true
   existingSecret: creds
-auth:
-  allowedUsers: [solo]
 `)
 	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
 	if !strings.Contains(dep, "- --github-user=solo\n") {
@@ -3216,10 +3222,39 @@ auth:
 	}
 	// Neither source: fail closed.
 	expectChartRenderFail(t, `
+auth:
+  mode: proxy-headers
 oauth2Proxy:
   enabled: true
   existingSecret: creds
 `, "requires a user gate")
+}
+
+// TestOauth2ProxyRequiresProxyHeadersMode pins the issue #859 pairing guard:
+// oauth2Proxy.enabled with the chart-default auth.mode=none is a half-wired
+// posture (proxy injects identity the hub never reads), so the render fails
+// with a message pointing at auth.mode=proxy-headers. With the mode set, the
+// same values render cleanly.
+func TestOauth2ProxyRequiresProxyHeadersMode(t *testing.T) {
+	// Default auth.mode=none: fail with an actionable message.
+	expectChartRenderFail(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: myorg
+`, "auth.mode=proxy-headers")
+	// The paired posture renders the bundled proxy.
+	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: myorg
+`)
+	if dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n"); !strings.Contains(dep, "--github-org=myorg") {
+		t.Errorf("oauth2Proxy.enabled + auth.mode=proxy-headers must render the proxy, got:\n%s", dep)
+	}
 }
 
 // TestOauth2ProxyEnabledRequiresExistingSecret pins the render-time guard:

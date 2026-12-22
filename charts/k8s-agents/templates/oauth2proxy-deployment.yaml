@@ -30,6 +30,19 @@
 {{- if and (not $org) (not $usersResolved.allowedUsers) }}
 {{- fail "oauth2Proxy.enabled requires a user gate: set oauth2Proxy.githubOrg (org allowlist) or list GitHub identities in users:[].github / auth.allowedUsers (--github-user allowlist)" }}
 {{- end }}
+{{- /* Issue #859: pair the component with the hub-side consumer. The proxy
+       injects X-Forwarded-User/X-Forwarded-Email, but only
+       auth.mode=proxy-headers makes the hub read them; with the default
+       auth.mode=none the front door gates login while the hub-side 401/403
+       allowlist, per-user repo scope, and Sessions/Slack attribution silently
+       no-op — the same half-wired posture the auth.repoScope guard in
+       deployment.yaml refuses. Set auth.mode=proxy-headers (userHeader/
+       emailHeader defaults match the injected headers). Breaking only for
+       installs already pairing oauth2Proxy.enabled=true with
+       auth.mode=none (feature merged 2026-12-22, see values.yaml). */}}
+{{- if ne ((.Values.auth).mode) "proxy-headers" }}
+{{- fail "oauth2Proxy.enabled requires auth.mode=proxy-headers: oauth2-proxy injects X-Forwarded-User/X-Forwarded-Email, but only auth.mode=proxy-headers makes the hub consume them (auth.userHeader/auth.emailHeader defaults already match); with auth.mode=none the hub-side allowlist, per-user repo scope, and Sessions/Slack attribution would silently no-op behind the proxy's login gate" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
