@@ -2030,3 +2030,160 @@ func TestMCPDerivedTokenClosedGateFailsOpenObservably(t *testing.T) {
 		t.Fatalf("ErrNotFound must not be reported as a lookup failure: %q", out)
 	}
 }
+
+// TestMCPGetSessionProgressJobs pins the JobStore enrichment of
+// get_session_progress (issue #795, Phase 2.1): the response carries the
+// hub-owned job rows for the caller session's RunID (kind, status, 1-based
+// attempt, conclusion, summary — attempt-ascending across re-runs), both
+// through the task-stamped ListJobsByTask path and the repo-window
+// ListJobsByRepo path, while rows from other runs/tasks/repos stay out.
+// Fail-open: no JobStore, no run id, or no matching rows omit the jobs key.
+func TestMCPGetSessionProgressJobs(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepoA = "mcp_progress_jobs_token_secret"
+		repoA    = "wrossmorrow/github-agent-runner"
+	)
+	ctx := context.Background()
+	jobs := state.NewMemoryJobStore()
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	if err := tasks.CreateTask(ctx, &state.Task{
+		ID: "t-prog-jobs", Repo: repoA, Title: "Jobs task", Status: state.TaskStatusSolving,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+	// Task-stamped caller: RunID 9001, task t-prog-jobs.
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-task", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{900},
+		RunID: "9001", TaskID: "t-prog-jobs",
+	})
+	// Repo-window caller: no task stamp, RunID 9100.
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-run", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{901},
+		RunID: "9100",
+	})
+	// Runless caller: fail-open (no jobs key).
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-none", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{902},
+	})
+
+	seedJob := func(taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary string) {
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, TaskID: taskID, Kind: kind, Status: status,
+			Conclusion: conclusion, Summary: summary,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: runID, Attempt: attempt,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Attempt 2 seeded first: the response must still sort attempt-ascending.
+	seedJob("t-prog-jobs", "9001", 2, state.JobKindSolve, state.JobStatusSucceeded, "success", "flake recovered")
+	seedJob("t-prog-jobs", "9001", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "flaked")
+	// A different run of the same task must not appear in the session's history.
+	seedJob("t-prog-jobs", "9002", 1, state.JobKindReview, state.JobStatusRunning, "", "")
+	// The repo-window caller's row (no task stamp).
+	seedJob("", "9100", 1, state.JobKindFix, state.JobStatusFailed, "failure", "compile error")
+
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Jobs:    jobs,
+		Tasks:   tasks,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	h := srv.Routes()
+	call := func(id int, sessionID string) (string, bool) {
+		rec := mcpPost(t, h, tokRepoA, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": sessionID}},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+
+	var resp struct {
+		Jobs []struct {
+			Kind       string `json:"kind"`
+			Status     string `json:"status"`
+			Attempt    int    `json:"attempt"`
+			Conclusion string `json:"conclusion"`
+			Summary    string `json:"summary"`
+		} `json:"jobs"`
+	}
+
+	// Task-stamped path: both attempts of run 9001, attempt-ascending, and
+	// nothing from other runs or tasks.
+	txt, isErr := call(1, "sess-jobs-task")
+	if isErr {
+		t.Fatalf("get_session_progress (task-stamped) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal task-stamped progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 2 {
+		t.Fatalf("task-stamped jobs = %+v, want the 2 attempts of run 9001", resp.Jobs)
+	}
+	if resp.Jobs[0].Attempt != 1 || resp.Jobs[0].Status != "failed" || resp.Jobs[0].Conclusion != "failure" || resp.Jobs[0].Summary != "flaked" {
+		t.Errorf("attempt 1 row = %+v", resp.Jobs[0])
+	}
+	if resp.Jobs[1].Attempt != 2 || resp.Jobs[1].Status != "succeeded" || resp.Jobs[1].Conclusion != "success" {
+		t.Errorf("attempt 2 row = %+v", resp.Jobs[1])
+	}
+	if strings.Contains(txt, "9002") || strings.Contains(txt, "compile error") {
+		t.Fatalf("rows from other runs/tasks leaked: %s", txt)
+	}
+
+	// Repo-window path (no task stamp): the session's run row appears.
+	txt, isErr = call(2, "sess-jobs-run")
+	if isErr {
+		t.Fatalf("get_session_progress (repo-window) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal repo-window progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 1 || resp.Jobs[0].Kind != "fix" || resp.Jobs[0].Attempt != 1 {
+		t.Fatalf("repo-window jobs = %+v, want the single attempt of run 9100", resp.Jobs)
+	}
+
+	// Fail-open: runless session and unconfigured JobStore omit the key.
+	txt, isErr = call(3, "sess-jobs-none")
+	if isErr {
+		t.Fatalf("get_session_progress (runless) unexpected error: %s", txt)
+	}
+	if strings.Contains(txt, `"jobs"`) {
+		t.Fatalf("runless session must omit jobs: %s", txt)
+	}
+	srvNoJobs := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	txt, isErr = decodeMCPToolText(t, mcpPost(t, srvNoJobs.Routes(), tokRepoA, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-jobs-task"}},
+	}))
+	if isErr {
+		t.Fatalf("get_session_progress (no job store) unexpected error: %s", txt)
+	}
+	if strings.Contains(txt, `"jobs"`) {
+		t.Fatalf("unconfigured JobStore must omit jobs: %s", txt)
+	}
+}
