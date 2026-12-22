@@ -46,9 +46,15 @@ package hub
 //     dispatch: delivery reloads the row and takes the same resume-once-
 //     then-deliver path, so a resumable session doesn't forfeit the
 //     already-stamped wrap-up;
-//   - closed: terminal in this draft — the skipped wrap-up is logged and
-//     the session is left untouched (fork-based delivery is a follow-up
-//     draft).
+//   - closed (issue #780): closed is terminal for direct delivery (prompt/
+//     rejoin routes 409), so the hook stamps the at-most-once WaveWrapUpAt
+//     guard on the ORIGINAL session, forks it in-process through the
+//     forkSessionCore (the fork keeps the planner kind, transcript, workspace
+//     bundle, and Slack thread mapping), and delivers the wrap-up prompt to
+//     the fork through the active-state path. The stamp lives on the
+//     original session BEFORE the fork, so a later completion signal for the
+//     same wave never forks again; a fork/spawn failure degrades to a logged
+//     skip.
 //
 // A stuck in_review card (PR closed unmerged / issue left open) does NOT
 // fire the wave: waveComplete requires every task terminal, so the
@@ -172,10 +178,9 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	}
 	switch {
 	case meta.Status == sessions.StatusClosed:
-		// Terminal in this draft: leave the session untouched; the
-		// skipped wrap-up is logged, and fork-based delivery is a
-		// follow-up draft.
-		log.Printf("wave wrap-up: planner %s is closed; skipping wrap-up delivery (fork-based delivery is a follow-up draft)", plannerID)
+		// Closed is terminal for direct delivery: route the wrap-up
+		// through a fork (issue #780) instead of skipping it.
+		s.waveWrapUpClosedFork(ctx, plannerID, meta, tasks)
 		return
 	case meta.SessionKind.IsAutomated():
 		log.Printf("wave wrap-up: skipping automated session %s", plannerID)
@@ -217,6 +222,60 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 		defer s.waveWrapUpWG.Done()
 		defer cancel()
 		s.deliverWaveWrapUp(wctx, plannerID, meta, prompt)
+	}()
+}
+
+// waveWrapUpClosedFork is the closed-session delivery path (issue #780):
+// closed is terminal for direct prompt/rejoin (the routes 409), so the hook
+// forks the closed planner through forkSessionCore — bearer-free, in-process,
+// same discipline as the internal dispatch in-process path — and delivers the
+// wrap-up prompt to the fork through the active-state path. The fork inherits
+// the transcript, so the prompt can reference the original plan without
+// replay.
+//
+// At-most-once: the WaveWrapUpAt guard is stamped on the ORIGINAL session
+// before forking (a fork is a fresh session; the guard on the source keeps a
+// later completion signal for the same wave from forking again). A replica
+// without a spawner (--role=web) or a fork/spawn failure degrades to a
+// logged skip: the guard stays stamped, and the operator can fork manually.
+func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sessions.Metadata, tasks []state.Task) {
+	if s.spawner == nil {
+		log.Printf("wave wrap-up: planner %s is closed but this replica has no spawner wired; skipping fork-based wrap-up delivery", id)
+		return
+	}
+	stamped, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status != sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+			return nil, nil
+		}
+		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
+		return existing, nil
+	})
+	if err != nil {
+		log.Printf("wave wrap-up: stamp closed planner %s: %v", id, err)
+		return
+	}
+	if stamped == nil {
+		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", id)
+		return
+	}
+	prompt := BuildWaveWrapUpPrompt(meta, tasks)
+	log.Printf("wave wrap-up: planner %s is closed (%d tasks); forking for wrap-up delivery", id, len(tasks))
+	// Detach from the webhook/poll request, same as the live-state path: the
+	// fork spawn + daemon-wait retry loop must outlive the delivery.
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.waveWrapUpWaitTimeout)
+	s.waveWrapUpWG.Add(1)
+	go func() {
+		defer s.waveWrapUpWG.Done()
+		defer cancel()
+		fork, ferr := s.forkSessionCore(wctx, id, forkOptions{}, "wave-wrap-up")
+		if ferr != nil {
+			log.Printf("wave wrap-up: fork of closed planner %s failed: %v (wrap-up undelivered; WaveWrapUpAt stays stamped on the source)", id, ferr)
+			return
+		}
+		log.Printf("wave wrap-up: created fork %s of closed planner %s; delivering wrap-up prompt to the fork", fork.SessionID, id)
+		// The fork is active with a live sandbox: the active-state delivery
+		// path (internal dispatch + daemon-wait retry loop) applies as-is.
+		s.deliverWaveWrapUp(wctx, fork.SessionID, fork, prompt)
 	}()
 }
 

@@ -376,6 +376,12 @@ type Server struct {
 	// disabled (no sink configured: no goroutine, no outbound traffic).
 	notifier *notify.Notifier
 
+	// notifyThreadStore is the Slack thread correlation store (issue #780):
+	// forkSessionCore copies the source's session-key → (channel, thread_ts)
+	// mapping onto the fork so the fork's events thread onto the same root
+	// message. nil = nothing to inherit (a fresh root).
+	notifyThreadStore notify.ThreadStore
+
 	// rejoinMu guards rejoinLocks, the per-session keyed mutexes that
 	// serialize rejoinSession (PR #635 review): auto-resume makes
 	// concurrent rejoins of the same paused session routine, and an
@@ -593,6 +599,7 @@ func NewServer(cfg Config) *Server {
 	}
 	srv.k8sEvents = cfg.K8sEvents
 	srv.workloadSource = cfg.WorkloadSource
+	srv.notifyThreadStore = cfg.NotifyThreadStore
 	// Outbound Slack notifier (issue #504): opt-in only — neither a webhook
 	// URL nor a bot token leaves the feature fully inert (no subscription,
 	// no goroutine). The sink is process-scoped like the event log itself; a misconfigured
@@ -2639,6 +2646,26 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, meta)
 }
 
+// forkOptions carries the explicit per-fork overrides; empty fields inherit
+// the source session's values.
+type forkOptions struct {
+	Name      string
+	Toolchain string
+	Size      string
+	Provider  string
+	Model     string
+}
+
+// forkError is a forkSessionCore failure carrying the HTTP status the fork
+// route surfaces; in-process callers (the wave wrap-up fork, issue #780)
+// treat every failure uniformly as a logged skip.
+type forkError struct {
+	status int
+	msg    string
+}
+
+func (e *forkError) Error() string { return e.msg }
+
 func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if s.spawner == nil {
 		// --role=web (issue #520): a fork must spawn a sandbox; fail closed
@@ -2647,15 +2674,6 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	srcID := r.PathValue("id")
-	srcMeta, err := s.loadMetadata(r.Context(), srcID)
-	if err != nil {
-		if errors.Is(err, sessions.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "source session not found"})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-		return
-	}
 
 	// Optional overrides. An empty body (or "{}") is fully backwards-compatible
 	// with the pre-override behavior: the fork inherits the source session's
@@ -2671,39 +2689,72 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
 		return
 	}
-	req.Size = strings.ToLower(strings.TrimSpace(req.Size))
-	if !sessions.ValidSize(req.Size) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid size: want small, medium, or large"})
-		return
-	}
-
-	raw, err := sessions.ReadRawJSONL(r.Context(), s.store, srcID)
+	forked, err := s.forkSessionCore(r.Context(), srcID, forkOptions{
+		Name:      req.Name,
+		Toolchain: req.Toolchain,
+		Size:      req.Size,
+		Provider:  req.Provider,
+		Model:     req.Model,
+	}, ActorFromContext(r.Context()))
 	if err != nil {
+		var fe *forkError
+		if errors.As(err, &fe) {
+			writeJSON(w, fe.status, map[string]any{"success": false, "error": fe.msg})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
+	}
+	writeJSON(w, http.StatusCreated, forked)
+}
+
+// forkSessionCore is the in-process fork core (issue #780): it copies the
+// source session's transcript, workspace bundle, and rescued WIP patch into
+// a fresh session and spawns it through the wired Spawner (spawner parity:
+// LocalSpawner stays the k8s proxy). The fork preserves the source's
+// SessionKind — a planner fork stays KindPlanner end-to-end (planner sandbox
+// prompt, planner draft tools) — and inherits the source's Slack thread
+// mapping so the fork's events thread onto the same root message. Interactive
+// sources keep the pre-#780 KindInteractive behavior.
+func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOptions, author string) (*sessions.Metadata, error) {
+	srcMeta, err := s.loadMetadata(ctx, srcID)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return nil, &forkError{status: http.StatusNotFound, msg: "source session not found"}
+		}
+		return nil, fmt.Errorf("load source session: %w", err)
+	}
+
+	size := strings.ToLower(strings.TrimSpace(opts.Size))
+	if !sessions.ValidSize(size) {
+		return nil, &forkError{status: http.StatusBadRequest, msg: "invalid size: want small, medium, or large"}
+	}
+
+	raw, err := sessions.ReadRawJSONL(ctx, s.store, srcID)
+	if err != nil {
+		return nil, fmt.Errorf("read source transcript: %w", err)
 	}
 
 	name := srcMeta.SessionName
 	if name != "" {
 		name += " (fork)"
 	}
-	if n := strings.TrimSpace(req.Name); n != "" {
+	if n := strings.TrimSpace(opts.Name); n != "" {
 		name = n
 	}
-	toolchain := strings.TrimSpace(req.Toolchain)
+	toolchain := strings.TrimSpace(opts.Toolchain)
 	if toolchain == "" {
 		toolchain = srcMeta.Toolchain
 	}
-	size := req.Size
 	if size == "" {
 		size = srcMeta.Size
 	}
 	provider, _ := srcMeta.ModelConfig["provider"].(string)
 	modelID, _ := srcMeta.ModelConfig["modelId"].(string)
-	if p := strings.TrimSpace(req.Provider); p != "" {
+	if p := strings.TrimSpace(opts.Provider); p != "" {
 		provider = p
 	}
-	if m := strings.TrimSpace(req.Model); m != "" {
+	if m := strings.TrimSpace(opts.Model); m != "" {
 		modelID = m
 	}
 	// Copy the source model config so the fork can be reconfigured without
@@ -2722,8 +2773,16 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	// The fork may override provider/model; re-validate the inherited
 	// thinking level against the resolved model, same as create.
 	if thinkingLevel != "" && thinkingLevel != "off" && !s.modelSupportsReasoning(provider, modelID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": fmt.Sprintf("model %s/%s does not support reasoning; thinking_level must be off", provider, modelID)})
-		return
+		return nil, &forkError{status: http.StatusBadRequest, msg: fmt.Sprintf("model %s/%s does not support reasoning; thinking_level must be off", provider, modelID)}
+	}
+
+	// Preserve the source's session kind (issue #780): a planner fork stays
+	// KindPlanner end-to-end (planner sandbox prompt + planner draft tools);
+	// an interactive source keeps today's KindInteractive behavior (a legacy
+	// empty kind normalizes to interactive).
+	kind := srcMeta.SessionKind
+	if kind == "" {
+		kind = sessions.KindInteractive
 	}
 
 	newID := sessions.NewID()
@@ -2733,19 +2792,17 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if len(raw) > 0 {
 		gz, err := sessions.GzipBytes(raw)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
+			return nil, fmt.Errorf("gzip transcript: %w", err)
 		}
-		if err := s.store.Put(r.Context(), sessions.PartKey(newID, 0), gz, sessions.PartContentType); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
+		if err := s.store.Put(ctx, sessions.PartKey(newID, 0), gz, sessions.PartContentType); err != nil {
+			return nil, fmt.Errorf("store transcript part: %w", err)
 		}
 		partCount = 1
 	}
 
 	// Copy workspace.bundle if present on source.
-	if bundle, err := s.store.Get(r.Context(), sessions.WorkspaceBundleKey(srcID)); err == nil && len(bundle) > 0 {
-		_ = s.store.Put(r.Context(), sessions.WorkspaceBundleKey(newID), bundle, sessions.BundleContentType)
+	if bundle, err := s.store.Get(ctx, sessions.WorkspaceBundleKey(srcID)); err == nil && len(bundle) > 0 {
+		_ = s.store.Put(ctx, sessions.WorkspaceBundleKey(newID), bundle, sessions.BundleContentType)
 	}
 
 	// Copy the rescued WIP patch (if any) so the fork rehydrates the source's
@@ -2755,8 +2812,8 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	// is consumed at fork startup. If the forked run later fails resumably,
 	// /internal/archive re-sets the flag with the new base SHA.
 	if srcMeta.HasWipPatch {
-		if patch, err := s.store.Get(r.Context(), sessions.WipPatchKey(srcID)); err == nil && len(patch) > 0 {
-			if err := s.store.Put(r.Context(), sessions.WipPatchKey(newID), patch, sessions.PartContentType); err != nil {
+		if patch, err := s.store.Get(ctx, sessions.WipPatchKey(srcID)); err == nil && len(patch) > 0 {
+			if err := s.store.Put(ctx, sessions.WipPatchKey(newID), patch, sessions.PartContentType); err != nil {
 				log.Printf("fork %s: failed to copy wip patch from %s: %v", newID, srcID, err)
 			}
 		}
@@ -2765,7 +2822,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	meta := &sessions.Metadata{
 		SessionID:   newID,
 		SessionName: name,
-		SessionKind: sessions.KindInteractive,
+		SessionKind: kind,
 		Status:      sessions.StatusActive,
 		Repo:        srcMeta.Repo,
 		Branch:      srcMeta.Branch,
@@ -2775,21 +2832,42 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		LastOffset:  int64(len(raw)),
 		PartCount:   partCount,
 		ModelConfig: modelConfig,
-		Author:      ActorFromContext(r.Context()),
+		Author:      author,
 		StartedAt:   now,
 		UpdatedAt:   now,
 		Running:     true,
 	}
-	if err := s.saveMetadata(r.Context(), meta); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-		return
+	if err := s.saveMetadata(ctx, meta); err != nil {
+		return nil, fmt.Errorf("save fork metadata: %w", err)
+	}
+
+	// Inherit the source's Slack thread mapping (issue #780): ThreadStore
+	// supports N keys → one (channel, thread_ts) (the issue #593 alias keys),
+	// so the fork's events — including the planner_turn_end notifier — thread
+	// onto the source's original root. Degrade gracefully: an absent/expired
+	// mapping (memory-store TTL, no Postgres) means the fork's first
+	// notification opens a fresh root. Accepted inbound limitation: with two
+	// session keys mapped to one thread, LookupByThread's single-key reply
+	// forwarding is ambiguous — fine for a one-shot wrap-up fork, whose
+	// thread replies may resolve to either key.
+	if s.notifyThreadStore != nil {
+		switch ch, ts, ok, lerr := s.notifyThreadStore.Lookup(ctx, srcID); {
+		case lerr != nil:
+			log.Printf("fork %s: thread mapping lookup for source %s failed: %v", newID, srcID, lerr)
+		case !ok:
+			log.Printf("fork %s: no thread mapping for source %s; the fork's first notification opens a fresh root", newID, srcID)
+		default:
+			if perr := s.notifyThreadStore.Put(ctx, newID, ch, ts); perr != nil {
+				log.Printf("fork %s: failed to inherit thread mapping from %s: %v", newID, srcID, perr)
+			}
+		}
 	}
 
 	tok := s.tokens.Issue(newID)
-	if _, err := s.spawner.Spawn(r.Context(), SpawnSpec{
+	if _, err := s.spawner.Spawn(ctx, SpawnSpec{
 		SessionID:     newID,
 		SessionName:   meta.SessionName,
-		SessionKind:   sessions.KindInteractive,
+		SessionKind:   kind,
 		Repo:          meta.Repo,
 		Branch:        meta.Branch,
 		Toolchain:     toolchain,
@@ -2802,12 +2880,11 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		meta.Status = sessions.StatusPaused
 		meta.Running = false
-		_ = s.saveMetadata(r.Context(), meta)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error()})
-		return
+		_ = s.saveMetadata(ctx, meta)
+		return nil, &forkError{status: http.StatusBadGateway, msg: err.Error()}
 	}
 	s.broadcastSessionUpdate(meta)
-	writeJSON(w, http.StatusCreated, meta)
+	return meta, nil
 }
 
 func (s *Server) handleHubEvents(w http.ResponseWriter, r *http.Request) {

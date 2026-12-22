@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -437,5 +439,159 @@ func TestForkSessionNoWipPatchLeavesNoObject(t *testing.T) {
 	}
 	if _, err := store.Get(context.Background(), sessions.WipPatchKey(forked.SessionID)); err == nil {
 		t.Fatal("fork wip patch object exists, want none")
+	}
+}
+
+// TestForkSessionPreservesSourceKind verifies that a fork of a planner
+// session stays KindPlanner end-to-end (forked metadata + spawn spec, so the
+// planner sandbox prompt and draft tools apply), while an interactive source
+// keeps today's KindInteractive behavior (issue #780).
+func TestForkSessionPreservesSourceKind(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-planner",
+		SessionName: "plan-src",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-int",
+		SessionName: "int-src",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	for _, c := range []struct {
+		src  string
+		want sessions.Kind
+	}{
+		{"sess-fork-planner", sessions.KindPlanner},
+		{"sess-fork-int", sessions.KindInteractive},
+	} {
+		resp := postJSONRaw(t, ts.URL+"/api/sessions/"+c.src+"/fork", map[string]any{})
+		if resp.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("fork of %s status = %d: %s", c.src, resp.StatusCode, string(b))
+		}
+		var forked sessions.Metadata
+		if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if forked.SessionKind != c.want {
+			t.Fatalf("fork of %s kind = %q, want %q", c.src, forked.SessionKind, c.want)
+		}
+		if forked.ForkedFrom != c.src {
+			t.Fatalf("fork of %s forked_from = %q", c.src, forked.ForkedFrom)
+		}
+	}
+	specs := sp.lastSpecs(t)
+	if len(specs) != 2 {
+		t.Fatalf("spawner spawns = %d, want 2", len(specs))
+	}
+	if got := specs[0].SessionKind; got != sessions.KindPlanner {
+		t.Fatalf("planner-fork spawn spec kind = %q, want planner", got)
+	}
+	if got := specs[1].SessionKind; got != sessions.KindInteractive {
+		t.Fatalf("interactive-fork spawn spec kind = %q, want interactive", got)
+	}
+}
+
+// TestForkSessionInheritsSlackThreadMapping verifies that a fork copies the
+// source's ThreadStore (session key → channel, thread_ts) mapping so the
+// fork's events thread onto the source's original root (issue #780).
+func TestForkSessionInheritsSlackThreadMapping(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	threads := notify.NewMemoryThreadStore(time.Hour)
+	if err := threads.Put(ctx, "sess-fork-src", "C-wave", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp, NotifyThreadStore: threads})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	ch, tsRef, ok, err := threads.Lookup(ctx, forked.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || ch != "C-wave" || tsRef != "111.222" {
+		t.Fatalf("fork thread mapping = (%q, %q, ok=%v), want (C-wave, 111.222, true)", ch, tsRef, ok)
+	}
+}
+
+// TestForkSessionThreadMappingAbsentDegrades verifies that an absent source
+// mapping is a graceful degradation: the fork is still created, and its
+// first notification simply opens a fresh root (issue #780).
+func TestForkSessionThreadMappingAbsentDegrades(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-src",
+		SessionName: "src-name",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	threads := notify.NewMemoryThreadStore(time.Hour)
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{Store: store, Spawner: sp, NotifyThreadStore: threads})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-src/fork", map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if _, _, ok, err := threads.Lookup(ctx, forked.SessionID); err != nil || ok {
+		t.Fatalf("fork thread lookup = (ok=%v, err=%v), want (false, nil): fresh root degradation", ok, err)
 	}
 }
