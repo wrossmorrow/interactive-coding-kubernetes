@@ -463,6 +463,18 @@ func TestAppendDraftLinkUnit(t *testing.T) {
 	} else if !strings.Contains(huge, "\u2026"+linkLine) {
 		t.Errorf("over-budget body not truncated with the ellipsis: %q", huge)
 	}
+	// Issue #829: a link line alone that exceeds the cap (only reachable via
+	// an absurd PublicURL) must not panic — the link is skipped and the body
+	// returns unchanged, staying inside draftMessageMaxRunes.
+	hugeLink := "https://hub.example/#s/" + strings.Repeat("x", draftMessageMaxRunes+2)
+	body := renderDraftMessage(1, 1, slackifierDraftFact{title: "t"}, "")
+	skipped := appendDraftLink(body, hugeLink, "View full draft")
+	if skipped != body {
+		t.Errorf("over-budget link line mutated the text: %q", skipped)
+	}
+	if r := []rune(skipped); len(r) > draftMessageMaxRunes {
+		t.Errorf("over-budget link render over cap: %d runes", len(r))
+	}
 }
 
 // TestRenderDraftMessageUnit pins the pure render: label, exact title

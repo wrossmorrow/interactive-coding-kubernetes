@@ -124,7 +124,12 @@ func renderDraftMessage(display, total int, fact slackifierDraftFact, gloss stri
 // the link line to fit, so the compact message shape and the 1200-rune cap
 // hold with the link present. An empty link (no PublicURL configured, or an
 // id that failed URL-safe validation) returns the text unchanged, leaving
-// the pre-#816 render byte-for-byte.
+// the pre-#816 render byte-for-byte. A link line that ALONE exceeds the cap
+// minus the body budget (only reachable via an absurdly long operator-
+// configured PublicURL — the parsePublicURL length cap makes it moot but
+// belt-and-suspenders here, issue #829) also returns the text unchanged,
+// mirroring the empty-link contract instead of slicing with a negative
+// index: the panic-free path never drops the body.
 func appendDraftLink(text, link, label string) string {
 	if strings.TrimSpace(link) == "" {
 		return text
@@ -133,6 +138,11 @@ func appendDraftLink(text, link, label string) string {
 	// The truncated body costs budget+1 runes (the ellipsis marker), plus the
 	// newline and the link line: the total lands exactly on draftMessageMaxRunes.
 	budget := draftMessageMaxRunes - len([]rune(line)) - 2
+	if budget < 0 {
+		// The link line alone exceeds the cap: skip the link rather than
+		// slice with a negative budget (issue #829 panic hardening).
+		return text
+	}
 	if r := []rune(text); len(r) > budget {
 		text = string(r[:budget]) + "\u2026"
 	}
