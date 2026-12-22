@@ -206,6 +206,8 @@ func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 	if _, err := s.githubJobRunner(token).Dispatch(ctx, JobSpec{
 		Kind:       JobKindForSession(meta.SessionKind),
 		Repo:       meta.Repo,
+		SessionID:  meta.SessionID,
+		TaskID:     meta.TaskID,
 		RerunRunID: meta.RunID,
 		Attempt:    run.RunAttempt + 1,
 	}); err != nil {

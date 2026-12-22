@@ -198,7 +198,7 @@ func TestJobRunnerCancelRoutesSessionCancelEndpoint(t *testing.T) {
 // TestAutoRerunWritesJobAttemptRow: the auto-rerun evaluator routes its rerun
 // POST through the seam and upserts the attempt row on the natural key
 // (github_actions, repo, run_id, run_attempt+1), queued, classified from the
-// session kind.
+// session kind, with the session/task linkage stamped on the row.
 func TestAutoRerunWritesJobAttemptRow(t *testing.T) {
 	gh := &fakeGitHub{GETBodies: map[string]any{
 		"GET " + rerunRunPath: map[string]any{"status": "completed", "run_attempt": 1},
@@ -229,6 +229,14 @@ func TestAutoRerunWritesJobAttemptRow(t *testing.T) {
 	}
 	if row.Status != state.JobStatusQueued || row.Kind != state.JobKindReview || row.Repo != rerunRepo {
 		t.Fatalf("unexpected job row: %+v", row)
+	}
+	// The rerun path uniquely has the session (and task) in hand, so the
+	// ledger row must carry the linkage for join-free attribution.
+	if row.SessionID != rerunSessionID {
+		t.Fatalf("job row session linkage = %q, want %q", row.SessionID, rerunSessionID)
+	}
+	if row.TaskID != "" {
+		t.Fatalf("job row task linkage = %q, want empty (no task on this session)", row.TaskID)
 	}
 	// The pre-seam claim/idempotency behavior is unchanged.
 	meta := readRerunStoredMetadata(t, store, rerunSessionID)
