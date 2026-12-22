@@ -302,8 +302,10 @@ func TestNotifyThreadLookupByThreadSQLShape(t *testing.T) {
 }
 
 // TestNotifyThreadUpsertSQLShape pins the upsert path: a single trivially
-// keyed INSERT ... ON CONFLICT (thread_key) upsert (last-write-wins, TTL
-// restart via updated_at), with the exec error surfacing to the caller.
+// keyed INSERT ... ON CONFLICT (thread_key) upsert (last-write-wins on
+// (channel, thread_ts), keep-old-on-empty on created_by per the #791
+// review, TTL restart via updated_at), with the exec error surfacing to the
+// caller.
 func TestNotifyThreadUpsertSQLShape(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -319,8 +321,14 @@ func TestNotifyThreadUpsertSQLShape(t *testing.T) {
 	if !strings.Contains(sql, "INSERT INTO notify_threads") || !strings.Contains(sql, "ON CONFLICT (thread_key) DO UPDATE") {
 		t.Fatalf("unexpected upsert SQL: %s", sql)
 	}
-	if !strings.Contains(sql, "created_by") || !strings.Contains(sql, "created_by = EXCLUDED.created_by") {
+	if !strings.Contains(sql, "created_by") {
 		t.Fatalf("upsert SQL must persist created_by (issue #786): %s", sql)
+	}
+	// Review on #791: an empty incoming creator must never clobber a stored
+	// non-empty one (a fresh-root Put after a Lookup error would otherwise
+	// discard the mention target).
+	if !strings.Contains(sql, "created_by = COALESCE(NULLIF(EXCLUDED.created_by, ''), notify_threads.created_by)") {
+		t.Fatalf("upsert SQL must keep the stored creator when the incoming one is empty (review on #791): %s", sql)
 	}
 	if len(ex.args) != 1 || len(ex.args[0]) != 4 ||
 		ex.args[0][0] != any("sess-1") || ex.args[0][1] != any("C1") || ex.args[0][2] != any("111.222") ||

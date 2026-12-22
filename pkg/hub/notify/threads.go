@@ -51,9 +51,13 @@ type ThreadStore interface {
 	// roots and draft/task seam keys record ""; the slackbot listeners pass
 	// the invoking Slack member ID so a later needs-attention / approved-not-
 	// automergeable alert can @-mention the human whose conversation started
-	// the thread, issue #786). Alias/mirror writers (mirrorIssueThread,
-	// aliasIssueThread) propagate the source row's creator so the
-	// issue:/pr: keys inherit it through the alias chain.
+	// the thread, issue #786). A non-empty createdBy wins, but an empty one
+	// never clobbers a previously stored non-empty creator (review on #791):
+	// a fresh-root Put with "" — e.g. after a Lookup error left the notifier
+	// unable to resolve the stored creator — must not discard the mention
+	// target. Alias/mirror writers (mirrorIssueThread, aliasIssueThread)
+	// propagate the source row's creator so the issue:/pr: keys inherit it
+	// through the alias chain.
 	Put(ctx context.Context, key, channel, threadTS, createdBy string) error
 }
 
@@ -192,6 +196,16 @@ func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS, creat
 			if now.Sub(e.at) >= s.ttl {
 				delete(s.m, k)
 			}
+		}
+	}
+	// Keep-old-on-empty (issue #786 follow-up, review on #791): an empty
+	// incoming creator never clobbers a stored non-empty one — a fresh-root
+	// Put after a Lookup error must not discard the mention target. Mirrors
+	// the Postgres upsert's COALESCE(NULLIF(EXCLUDED.created_by, ''), ...)
+	// so both stores stay in parity.
+	if createdBy == "" {
+		if e, ok := s.m[key]; ok && e.createdBy != "" {
+			createdBy = e.createdBy
 		}
 	}
 	s.m[key] = memoryThread{channel: channel, threadTS: threadTS, createdBy: createdBy, at: s.now()}

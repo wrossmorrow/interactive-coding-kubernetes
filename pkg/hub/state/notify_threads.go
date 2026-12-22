@@ -153,17 +153,22 @@ func lookupNotifyThreadsByThread(ctx context.Context, q notifyThreadRowsQuerier,
 }
 
 // notifyThreadUpsertSQL is the trivially-keyed upsert: one row per
-// correlation key, last-write-wins on (channel, thread_ts, created_by),
-// updated_at bumped so the row's TTL restarts with every re-root. created_by
-// (issue #786) records the invoking Slack member ID the listeners know at
-// Put time ("" = no creator; the slackbot mirrors the memory store's
-// last-write-wins semantics for it too).
+// correlation key, last-write-wins on (channel, thread_ts), updated_at bumped
+// so the row's TTL restarts with every re-root. created_by (issue #786)
+// records the invoking Slack member ID the listeners know at Put time; a
+// non-empty incoming value wins, but an empty one never clobbers a stored
+// non-empty creator (review on #791): a fresh-root Put with creator "" —
+// e.g. after a Lookup error left the notifier unable to resolve the stored
+// creator — must not discard the session's mention target, so the upsert
+// falls back to the stored value when the incoming one is empty (the
+// upsert's COALESCE/NULLIF pair). The memory store mirrors this keep-old-
+// on-empty rule to keep both implementations in parity.
 const notifyThreadUpsertSQL = `INSERT INTO notify_threads (thread_key, channel, thread_ts, created_by, updated_at)
 VALUES ($1, $2, $3, $4, now())
 ON CONFLICT (thread_key) DO UPDATE SET
 	channel    = EXCLUDED.channel,
 	thread_ts  = EXCLUDED.thread_ts,
-	created_by = EXCLUDED.created_by,
+	created_by = COALESCE(NULLIF(EXCLUDED.created_by, ''), notify_threads.created_by),
 	updated_at = now()`
 
 // Put implements notify.ThreadStore.

@@ -610,6 +610,42 @@ func TestMemoryThreadStoreTTLAndBound(t *testing.T) {
 	}
 }
 
+// TestMemoryThreadStorePutKeepsOldCreatorOnEmpty pins the #791-review fix:
+// a Put with an empty creator must not clobber a stored non-empty one (a
+// fresh-root re-Put after a Lookup error would otherwise discard the
+// session's mention target), while a non-empty creator still overwrites
+// (last-write-wins for real creator updates).
+func TestMemoryThreadStorePutKeepsOldCreatorOnEmpty(t *testing.T) {
+	s := newMemoryThreadStore(time.Hour, time.Now)
+	ctx := context.Background()
+
+	if err := s.Put(ctx, "s1", "C1", "100.0001", "U786AUTH"); err != nil {
+		t.Fatal(err)
+	}
+	// Empty creator must not erase the stored mention target.
+	if err := s.Put(ctx, "s1", "C1", "100.0002", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ts, creator, ok, err := s.Lookup(ctx, "s1"); err != nil || !ok ||
+		ts != "100.0002" || creator != "U786AUTH" {
+		t.Fatalf("lookup after empty-creator Put = (%q, %q, %v, %v), want (100.0002, U786AUTH, true, nil)", ts, creator, ok, err)
+	}
+	// A real creator update still wins.
+	if err := s.Put(ctx, "s1", "C1", "100.0003", "U999NEW"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, creator, _, _ := s.Lookup(ctx, "s1"); creator != "U999NEW" {
+		t.Fatalf("creator after non-empty overwrite = %q, want U999NEW", creator)
+	}
+	// A key that never had a creator stays creatorless on empty Puts.
+	if err := s.Put(ctx, "s2", "C1", "200.0001", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, creator, ok, _ := s.Lookup(ctx, "s2"); !ok || creator != "" {
+		t.Fatalf("creatorless key = (%q, %v), want (\"\", true)", creator, ok)
+	}
+}
+
 // TestMemoryThreadStoreLookupByThread exercises the reverse lookup
 // (issue #532): a (channel, thread_ts) pair resolves to its correlated key,
 // an unknown pair reads as absent, and an expired entry reads as absent
