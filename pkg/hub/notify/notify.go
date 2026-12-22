@@ -750,7 +750,7 @@ func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
 		log.Printf("notify: dropping planner_session_started root for %s: %v", sessionID, err)
 		return
 	}
-	n.recordThread(ctx, sessionID, res)
+	n.recordThread(ctx, sessionID, res, "") // the notifier owns no human creator here
 	n.markDelivered(key)
 }
 
@@ -1470,8 +1470,12 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// threaded reply is the reply's ts, not the root's, and the
 			// root's TTL must not be perpetually extended by activity.
 			if !threaded {
-				n.recordThread(ctx, key, res)
-				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS, "")
+				// creator rides along on re-roots (issue #786): a stale-thread
+				// rejection leaves the previously resolved creator in scope, and
+				// the fresh root must not clobber the row's mention target — a
+				// plain fresh root simply passes "" (creator is already empty).
+				n.recordThread(ctx, key, res, creator)
+				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS, creator)
 			} else {
 				// A threaded post replies into the root the existing mapping
 				// points at; mirror the issue alias onto that same root,
@@ -1617,7 +1621,11 @@ func (n *Notifier) mirrorIssueThread(ctx context.Context, ev events.Event, f fie
 // feature degrades to one root per event (the pre-#505 behavior), and the
 // missing ts is logged once so silent no-op threading is observable in
 // production instead of failing silently.
-func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostResult) {
+//
+// createdBy (issue #786) rides the row: "" for a plain fresh root, or the
+// previously resolved creator on a stale-thread re-root so the mention
+// target survives the root refresh.
+func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostResult, createdBy string) {
 	if key == "" {
 		return
 	}
@@ -1628,7 +1636,7 @@ func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostRe
 		}
 		return
 	}
-	if err := n.threads.Put(ctx, key, res.Channel, res.TS, ""); err != nil {
+	if err := n.threads.Put(ctx, key, res.Channel, res.TS, createdBy); err != nil {
 		n.logThreadErr("thread record", err)
 	}
 }

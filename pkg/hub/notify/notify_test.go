@@ -4367,6 +4367,120 @@ func TestMentionFailOpenOnStoreError(t *testing.T) {
 	}
 }
 
+// TestMentionStaleThreadReRootPreservesCreator: a stale-thread re-root must
+// not drop the mention target — the fresh root's recordThread/mirrorIssue
+// writes keep the previously resolved creator on the row instead of
+// overwriting created_by with "" (review on #791), so later human-loop
+// alerts on the re-rooted key still @-mention the creator.
+func TestMentionStaleThreadReRootPreservesCreator(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	// Request-aware Web API stub: every post answers {ok, channel, ts} with
+	// a synthetic increasing ts, except the first request carrying thread_ts,
+	// which is rejected with the stale-thread msg_ts error.
+	var mu sync.Mutex
+	var bodies []map[string]any
+	var reqs int
+	staleSent := false
+	arrived := make(chan struct{}, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		reqs++
+		// The first threaded reply hits the stale mapping and is rejected
+		// exactly once (the re-root re-posts top-level and must succeed).
+		_, hasTS := parsed["thread_ts"]
+		threaded := hasTS && !staleSent
+		if threaded {
+			staleSent = true
+		}
+		bodies = append(bodies, parsed)
+		cur := reqs
+		mu.Unlock()
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if threaded {
+			_, _ = w.Write([]byte(`{"ok":false,"error":"msg_ts"}`))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"ok":true,"channel":"C123","ts":"100.%04d"}`, cur)
+	}))
+	t.Cleanup(srv.Close)
+
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	if err := store.Put(context.Background(), "s1", "C123", "100.0001", "U786AUTH"); err != nil {
+		t.Fatal(err)
+	}
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention,egress_denied", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s1",
+		Payload: sessionUpdatedPayload(t, "s1", "needs-attention")})
+	// Threaded reply rejected as stale, then a single re-root (2 posts).
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		got := reqs
+		mu.Unlock()
+		if got >= 2 {
+			break
+		}
+		select {
+		case <-arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for the re-root post, got %d", got)
+		}
+	}
+	// Poll the row until the re-root's Put lands: the fresh root must keep
+	// the creator recorded by the original root.
+	deadline = time.After(5 * time.Second)
+	for {
+		_, ts, creator, ok, err := store.Lookup(ctx, "s1")
+		if err == nil && ok && ts == "100.0002" {
+			if creator != "U786AUTH" {
+				t.Fatalf("re-rooted row creator = %q, want U786AUTH (re-root must not clobber created_by)", creator)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("re-root row never refreshed (ok=%v, err=%v)", ok, err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	// A later event still threads into the re-rooted row.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload("fresh.example", "fqDENY")})
+	deadline = time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		got := len(bodies)
+		mu.Unlock()
+		if got >= 3 {
+			mu.Lock()
+			b := bodies[2]
+			mu.Unlock()
+			if ts, ok := b["thread_ts"].(string); !ok || ts != "100.0002" {
+				t.Fatalf("post-re-root thread_ts = (%v, %T), want (\"100.0002\", string)", b["thread_ts"], b["thread_ts"])
+			}
+			break
+		}
+		select {
+		case <-arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for the post-re-root reply, got %d posts", got)
+		}
+	}
+}
+
 // TestSlackUserIDPatternAndMentionTriggered pins the two gates: the strict
 // Slack user-ID pattern an unsafe store value must match, and the
 // human-loop trigger predicate.
