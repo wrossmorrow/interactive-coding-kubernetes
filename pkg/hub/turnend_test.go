@@ -456,8 +456,11 @@ func TestTurnEndFullTextEnrichment(t *testing.T) {
 			t.Fatalf("test bug: text = %d bytes, want > 2 KB", len(text))
 		}
 		seedTurnEndTranscript(t, store, planner.SessionID, text)
+		// Issue #818: the summary is the daemon's TAIL excerpt of the
+		// just-finished message, so a fresh transcript matches it.
+		summary := text[len(text)-40:]
 		resp := postTurnEnd(t, ts.URL, planner.SessionID, "tok-turn",
-			`{"type":"turn_end","summary":"Drafted issue #1: Issue One."}`)
+			fmt.Sprintf(`{"type":"turn_end","summary":%q}`, summary))
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
 		}
@@ -472,8 +475,99 @@ func TestTurnEndFullTextEnrichment(t *testing.T) {
 		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
 			t.Fatal(err)
 		}
-		if p.Summary != "Drafted issue #1: Issue One." || p.FullText != text {
+		if p.Summary != summary || p.FullText != text {
 			t.Fatalf("payload summary/full_text = %q/%d bytes, want the excerpt + full %d-byte text (incl. the late draft title)", p.Summary, len(p.FullText), len(text))
+		}
+	})
+
+	t.Run("stale transcript falls back to summary-only", func(t *testing.T) {
+		// Issue #818: on a resumed session the store can still hold the
+		// PREVIOUS turn's assistant message when the turn-end signal lands.
+		// The latest assistant text no longer ends with the live summary, so
+		// the hub must publish summary-only instead of stale earlier-turn text.
+		t.Parallel()
+		m := planner
+		m.SessionID = "sess-turn-ft-stale"
+		srv, ts, store := newTurnEndServer(t, m)
+		seedTurnEndTranscript(t, store, m.SessionID, "Stale turn-1 text: drafted the first issue draft and nothing else.")
+		resp := postTurnEnd(t, ts.URL, m.SessionID, "tok-turn",
+			`{"type":"turn_end","summary":"Live tail of the fresh turn-2 message."}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			Summary  string `json:"summary"`
+			FullText string `json:"full_text"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Summary != "Live tail of the fresh turn-2 message." || p.FullText != "" {
+			t.Fatalf("payload = %+v, want summary-only fallback (stale full_text dropped)", p)
+		}
+	})
+
+	t.Run("> 24 KB message with a matching uncapped tail still publishes full_text", func(t *testing.T) {
+		// Issue #818 capping edge case: latestAssistantText's 24 KB HEAD cap
+		// would slice the tail summary off a huge message, so the staleness
+		// match must run against the uncapped text (and the payload still
+		// carries the head-capped text).
+		t.Parallel()
+		m := planner
+		m.SessionID = "sess-turn-ft-huge"
+		srv, ts, store := newTurnEndServer(t, m)
+		huge := strings.Repeat("a\u00e9", 16<<10) + " FINAL VERDICT SENTENCE"
+		seedTurnEndTranscript(t, store, m.SessionID, huge)
+		summary := " FINAL VERDICT SENTENCE"
+		resp := postTurnEnd(t, ts.URL, m.SessionID, "tok-turn",
+			fmt.Sprintf(`{"type":"turn_end","summary":%q}`, summary))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			FullText string `json:"full_text"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.FullText) == 0 || len(p.FullText) > 24<<10 {
+			t.Errorf("full_text = %d bytes, want the head-capped text (non-empty, <= 24 KB) for a matching uncapped tail", len(p.FullText))
+		}
+	})
+
+	t.Run("empty summary keeps current behavior", func(t *testing.T) {
+		// Issue #818: with no daemon-captured summary there is nothing to
+		// verify against, so the transcript text still publishes as full_text.
+		t.Parallel()
+		m := planner
+		m.SessionID = "sess-turn-ft-nosum"
+		srv, ts, store := newTurnEndServer(t, m)
+		text := multiDraftText()
+		seedTurnEndTranscript(t, store, m.SessionID, text)
+		resp := postTurnEnd(t, ts.URL, m.SessionID, "tok-turn", `{"type":"turn_end"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
+		}
+		evs := listPlannerTurnEnd(t, srv)
+		if len(evs) != 1 {
+			t.Fatalf("planner_turn_end events = %d, want 1", len(evs))
+		}
+		var p struct {
+			FullText string `json:"full_text"`
+		}
+		if err := json.Unmarshal(evs[0].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.FullText != text {
+			t.Fatalf("payload full_text = %d bytes, want the uncapped-summary fallback text (%d bytes)", len(p.FullText), len(text))
 		}
 	})
 
@@ -484,7 +578,8 @@ func TestTurnEndFullTextEnrichment(t *testing.T) {
 		srv, ts, store := newTurnEndServer(t, m)
 		huge := strings.Repeat("a\u00e9", 16<<10) // 48 KB of multi-byte runes
 		seedTurnEndTranscript(t, store, m.SessionID, huge)
-		resp := postTurnEnd(t, ts.URL, m.SessionID, "tok-turn", `{"type":"turn_end","summary":"s"}`)
+		// Summary must be a suffix of the message (issue #818 staleness guard).
+		resp := postTurnEnd(t, ts.URL, m.SessionID, "tok-turn", `{"type":"turn_end","summary":"\u00e9"}`)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("turn-end status = %d, want 200", resp.StatusCode)
 		}
