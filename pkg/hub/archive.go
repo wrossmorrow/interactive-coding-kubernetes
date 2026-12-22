@@ -659,6 +659,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.broadcastSessionUpdate(meta)
+	// JobStore enrichment (issue #794): stamp the workflow-run job row for
+	// this session (session linkage + verdict) when the JobStore is
+	// configured. Terminal uploads only — an active resync has no final
+	// outcome yet.
+	if !isActiveUpdate {
+		s.enrichArchivedSessionJob(r.Context(), meta)
+	}
 	// Solve-started hook (issue #551): /internal/archive is the only
 	// production path that creates records for issue-linked write-branch
 	// (CI solve) sessions — the sink token is not accepted on the

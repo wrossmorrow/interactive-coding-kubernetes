@@ -51,10 +51,9 @@ type storeBundle struct {
 	deploymentStore state.DeploymentStore
 	taskStore       state.TaskStore
 	// jobStore is the hub-owned execution ledger (issue #793, JobStore
-	// Phase 1.1): Postgres-backed when --database-url is set, nil
-	// otherwise (nil is the fail-open unconfigured path — no hub behavior
-	// reads or writes it yet; webhook/archive ingestion lands in the
-	// follow-up).
+	// Phase 1.2): Postgres-backed when --database-url is set, nil
+	// otherwise (nil is the fail-open unconfigured path — webhook and
+	// archive ingestion proceed unchanged in local DirStore / dev mode).
 	jobStore state.JobStore
 	closeAll func()
 }
@@ -250,11 +249,11 @@ func buildStores(o storeOptions) storeBundle {
 		taskStore = state.NewMemoryTaskStore()
 	}
 
-	// Hub-owned execution ledger (issue #793, JobStore Phase 1.1):
+	// Hub-owned execution ledger (issue #793, JobStore Phase 1.2):
 	// Postgres-backed on the shared --database-url pool when configured
 	// (the jobs table ships with the state store's migrations); nil
 	// otherwise — nil is the fail-open unconfigured path (local DirStore /
-	// dev mode proceed unchanged; ingestion lands in the follow-up).
+	// dev mode: webhook and archive ingestion proceed unchanged).
 	var jobStore state.JobStore
 	if pgStore != nil {
 		jobStore = state.NewPostgresJobStore(pgStore)

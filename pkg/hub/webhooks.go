@@ -144,17 +144,25 @@ type GitHubWebhookCheckRun struct {
 // GitHubWebhookWorkflowRun is the workflow_run section of a "workflow_run"
 // webhook payload.
 type GitHubWebhookWorkflowRun struct {
-	Action     string            `json:"action"`
-	Event      string            `json:"event"`
-	ID         int64             `json:"id"`
-	Name       string            `json:"name"`
-	Path       string            `json:"path"`
+	Action string `json:"action"`
+	Event  string `json:"event"`
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	// HeadBranch is the run's head branch (job ingestion stitches it to a
+	// Task via the bot/issue-<N> convention).
+	HeadBranch string            `json:"head_branch"`
 	HeadSHA    string            `json:"head_sha"`
 	Status     string            `json:"status"`
 	Conclusion string            `json:"conclusion"`
 	HTMLURL    string            `json:"html_url"`
 	CreatedAt  string            `json:"created_at"`
 	Repo       GitHubWebhookRepo `json:"repository"`
+	// RunAttempt is the 1-based re-run attempt (GitHub always sends it on
+	// workflow_run; the JobStore ingestion path defends against an absent
+	// value by defaulting to 1). Re-runs reuse the run id while incrementing
+	// this field, so (run id, attempt) is the immutable per-attempt key.
+	RunAttempt int `json:"run_attempt"`
 }
 
 // GitHubWebhookRef is the "create"/"delete" (tag push) webhook payload.

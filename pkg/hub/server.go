@@ -152,6 +152,12 @@ type Config struct {
 	// path inert (zero tasks → the legacy transcript path, and the MCP draft
 	// tools answer unavailable).
 	Tasks state.TaskStore
+	// Jobs is the hub-owned execution ledger (issues #793/#794): workflow_run
+	// webhooks and /internal/archive ingests upsert Job rows keyed on
+	// (github_actions, repo, run_id, attempt) via UpsertByExternalRef. Nil
+	// (the default — local DirStore / dev mode) is the fail-open
+	// unconfigured path: webhook and archive ingest proceed unchanged.
+	Jobs state.JobStore
 	// TasksAutoUnblock enables the hub-native auto-unblock of queued tasks
 	// when their last dependency reaches done (--tasks-auto-unblock, issue
 	// #733): the done transition (pkg/hub/taskunblock.go) dispatches /solve
@@ -273,6 +279,11 @@ type Server struct {
 	// the done transition auto-dispatches queued dependents whose deps are
 	// all done (pkg/hub/taskunblock.go). False = the external chain
 	// workflow stays the only dispatcher (unchanged behavior).
+	// jobs is the hub-owned execution ledger (cfg.Jobs, issues #793/#794):
+	// workflow_run webhook deliveries and archive ingests upsert Job rows
+	// (pkg/hub/jobs.go); nil = both ingestion paths are inert.
+	jobs state.JobStore
+
 	tasksAutoUnblock bool
 
 	// tasksWaveWrapUp is the issue #778 flag (cfg.TasksWaveWrapUp): the
@@ -537,6 +548,7 @@ func NewServer(cfg Config) *Server {
 		eventsCompactPartEvery:   cfg.EventsCompactPartEvery,
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
 		tasks:                    cfg.Tasks,
+		jobs:                     cfg.Jobs,
 		tasksAutoUnblock:         cfg.TasksAutoUnblock,
 		tasksWaveWrapUp:          cfg.TasksWaveWrapUp,
 		waveWrapUpWaitTimeout:    defaultWaveWrapUpWaitTimeout,

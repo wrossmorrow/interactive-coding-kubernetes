@@ -52,6 +52,7 @@ func (w *TaskWatcher) HandleGitHubWebhookEvent(ctx context.Context, ev GitHubWeb
 		w.webhookCheckRun(ctx, ev.CheckRun)
 	case "workflow_run":
 		w.webhookWorkflowRun(ctx, ev.WorkflowRun)
+		w.webhookJobRun(ctx, ev.WorkflowRun)
 	case "create", "delete":
 		w.webhookRefAsync(ev)
 	}

@@ -1,0 +1,303 @@
+// jobs_test.go covers the JobStore ingestion path end-to-end (issue #794,
+// Phase 1.2): the webhook UpsertByExternalRef handler (idempotent across
+// duplicate deliveries, immutable per attempt, monotonic status), and the
+// archive-ingest enrichment — plus the fail-open nil-store paths. The
+// unexported classifier/status mapping is covered in jobkind_internal_test.
+package hub_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// ---------- Webhook ingestion ----------
+
+// newJobWebhookEnv builds a webhook-wired hub server with the given stores
+// and a TaskWatcher whose interval-0 poller never fires.
+func newJobWebhookEnv(t *testing.T, jobs state.JobStore, tasks state.TaskStore) *hub.Server {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:               store,
+		Spawner:             &fakeSpawner{running: map[string]bool{}},
+		GitHubWebhookSecret: webhookTestSecret,
+		Jobs:                jobs,
+		Tasks:               tasks,
+	})
+	w := hub.NewTaskWatcher(srv, newFakeBoardFetcher(), 0,
+		hub.WithWebhookBroadcastDebounce(0), hub.WithBoardCache(state.NewMemoryBoardCacheStore()))
+	srv.SetTaskWatcher(w)
+	srv.SetGitHubWebhookHandler(w.HandleGitHubWebhookEvent)
+	return srv
+}
+
+// postWorkflowRun drives a signed workflow_run delivery and requires a 200.
+func postWorkflowRun(t *testing.T, srv *hub.Server, body string) {
+	t.Helper()
+	rec := postWebhook(srv, "workflow_run", "d-wfr", body, signBody(t, webhookTestSecret, body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /webhooks/github workflow_run = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// workflowRunBody is one workflow_run delivery payload for the review
+// workflow on issue #7 (run id / attempt / action configurable).
+func workflowRunBody(action, conclusion string, runID, attempt int) string {
+	return `{"action":"` + action + `","workflow_run":{"id":` + strconv.Itoa(runID) +
+		`,"name":"Agent Review","path":".github/workflows/agent-review.yml",` +
+		`"run_attempt":` + strconv.Itoa(attempt) + `,"head_branch":"bot/issue-7","head_sha":"abc123",` +
+		`"status":"` + action + `","conclusion":"` + conclusion +
+		`","html_url":"https://github.com/o/r/actions/runs/` + strconv.Itoa(runID) + `"}` +
+		`,"repository":{"full_name":"o/r"}}`
+}
+
+// TestWebhookWorkflowRunJobIngest drives the full lifecycle for one run:
+// queued → running → completed(failed), with a duplicate terminal delivery
+// (idempotent, no regression) and a re-run attempt landing on its own row.
+func TestWebhookWorkflowRunJobIngest(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	tasks := state.NewMemoryTaskStore()
+	if err := tasks.CreateTask(context.Background(), &state.Task{
+		Repo:        "o/r",
+		Title:       "Stitch target",
+		Status:      state.TaskStatusQueued,
+		ExternalRef: &state.TaskExternalRef{Provider: "github", Number: 7},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stitched, err := tasks.LookupByIssueRef(context.Background(), "o/r", "github", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newJobWebhookEnv(t, jobs, tasks)
+	ctx := context.Background()
+
+	// queued (attempt 1): the row is created with the stitched TaskID.
+	postWorkflowRun(t, srv, workflowRunBody("requested", "", 100, 1))
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "100", 1)
+	if err != nil {
+		t.Fatalf("lookup attempt-1 job: %v", err)
+	}
+	if job.Kind != state.JobKindReview || job.Status != state.JobStatusQueued {
+		t.Fatalf("job after requested = kind %q status %q, want review/queued", job.Kind, job.Status)
+	}
+	if job.TaskID != stitched.ID {
+		t.Fatalf("job TaskID = %q, want the stitched task id %q", job.TaskID, stitched.ID)
+	}
+	if job.ExternalRef == nil || job.ExternalRef.Workflow != ".github/workflows/agent-review.yml" ||
+		job.ExternalRef.URL == "" || job.ExternalRef.HeadSHA != "abc123" || job.ExternalRef.Attempt != 1 {
+		t.Fatalf("job ExternalRef = %+v", job.ExternalRef)
+	}
+	if job.StartedAt != nil {
+		t.Fatalf("queued job must not carry started_at, got %v", job.StartedAt)
+	}
+
+	// running: the same row advances (started_at stamped once).
+	postWorkflowRun(t, srv, workflowRunBody("in_progress", "", 100, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "100", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusRunning || job.StartedAt == nil || job.EndedAt != nil {
+		t.Fatalf("job after in_progress = status %q started %v ended %v", job.Status, job.StartedAt, job.EndedAt)
+	}
+	startedAt := *job.StartedAt
+
+	// completed(failure): terminal, with the conclusion recorded.
+	postWorkflowRun(t, srv, workflowRunBody("completed", "failure", 100, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "100", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusFailed || job.Conclusion != "failure" || job.EndedAt == nil {
+		t.Fatalf("job after completed = status %q conclusion %q ended %v", job.Status, job.Conclusion, job.EndedAt)
+	}
+	if !job.StartedAt.Equal(startedAt) {
+		t.Fatalf("started_at drifted across deliveries: %v → %v", startedAt, *job.StartedAt)
+	}
+
+	// Duplicate terminal delivery with a different conclusion: the row is
+	// unchanged (first terminal wins; no status regression).
+	postWorkflowRun(t, srv, workflowRunBody("completed", "success", 100, 1))
+	again, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "100", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Status != state.JobStatusFailed || again.Conclusion != "failure" {
+		t.Fatalf("duplicate delivery regressed job: status %q conclusion %q", again.Status, again.Conclusion)
+	}
+
+	// Re-run attempt 2 of the same run id: a distinct immutable row.
+	postWorkflowRun(t, srv, workflowRunBody("completed", "success", 100, 2))
+	second, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "100", 2)
+	if err != nil {
+		t.Fatalf("lookup attempt-2 job: %v", err)
+	}
+	if second.Status != state.JobStatusSucceeded || second.Conclusion != "success" || second.ID == job.ID {
+		t.Fatalf("attempt-2 job = %+v (want succeeded, distinct from %s)", second, job.ID)
+	}
+
+	// The run owns exactly two attempt rows.
+	if all, err := jobs.ListJobsByRepo(ctx, "o/r", 10); err != nil || len(all) != 2 {
+		t.Fatalf("ListJobsByRepo = %d jobs (err %v), want 2", len(all), err)
+	}
+}
+
+// TestWebhookWorkflowRunJobKinds covers classifier wiring through the
+// webhook: glue and postponed-scope workflows create no rows, while a CI
+// run does.
+func TestWebhookWorkflowRunJobKinds(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+
+	for _, path := range []string{"agent-sync-prs.yml", "agent-chain-issues.yml", "agent-automerge.yml", "containers.yml"} {
+		postWorkflowRun(t, srv, `{"action":"completed","workflow_run":{"id":900,"name":"x","path":".github/workflows/`+
+			path+`","run_attempt":1,"status":"completed","conclusion":"success"},"repository":{"full_name":"o/r"}}`)
+	}
+	if all, err := jobs.ListJobsByRepo(ctx, "o/r", 10); err != nil || len(all) != 0 {
+		t.Fatalf("excluded workflows created %d jobs (err %v), want 0", len(all), err)
+	}
+
+	postWorkflowRun(t, srv, `{"action":"completed","workflow_run":{"id":901,"name":"CI","path":".github/workflows/ci.yml",`+
+		`"run_attempt":1,"status":"completed","conclusion":"success"},"repository":{"full_name":"o/r"}}`)
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "901", 1)
+	if err != nil {
+		t.Fatalf("lookup CI job: %v", err)
+	}
+	if job.Kind != state.JobKindCI || job.Status != state.JobStatusSucceeded {
+		t.Fatalf("CI job = kind %q status %q, want ci/succeeded", job.Kind, job.Status)
+	}
+}
+
+// TestWebhookWorkflowRunJobFailOpen verifies the nil-JobStore path: the
+// delivery is acknowledged 200 and nothing else changes (local DirStore /
+// dev mode).
+func TestWebhookWorkflowRunJobFailOpen(t *testing.T) {
+	t.Parallel()
+	srv := newJobWebhookEnv(t, nil, nil)
+	postWorkflowRun(t, srv, workflowRunBody("completed", "success", 42, 1))
+}
+
+// ---------- Archive enrichment ----------
+
+// postArchive drives POST /internal/archive with the standard review-session
+// payload (repo wrossmorrow/k8s-agents, run_id 987654321) and requires 200.
+func postArchive(t *testing.T, srv *hub.Server, extra map[string]any) {
+	t.Helper()
+	req := buildArchiveRequest(t, "sink-token", extra)
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /internal/archive = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// seedJob inserts a running job row for the archive enrichment tests.
+func seedJob(t *testing.T, jobs state.JobStore, runID string, attempt int) *state.Job {
+	t.Helper()
+	now := time.Now().UTC()
+	seed := &state.Job{
+		Repo:   "wrossmorrow/k8s-agents",
+		Kind:   state.JobKindReview,
+		Status: state.JobStatusRunning,
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions",
+			RunID:    runID,
+			Attempt:  attempt,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	job, err := jobs.UpsertByExternalRef(context.Background(), seed,
+		func(existing, incoming *state.Job) (*state.Job, error) { return existing, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
+// TestArchiveEnrichesJobRow drives POST /internal/archive over seeded job
+// rows and asserts the session linkage + verdict enrichment, the
+// latest-attempt fallback, the verdict-less failure derivation, and the
+// fail-open paths.
+func TestArchiveEnrichesJobRow(t *testing.T) {
+	t.Parallel()
+	t.Run("verdict from archive", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		// Seed attempt 3 only: the archive payload carries no run_attempt,
+		// so enrichment must fall back to the latest attempt.
+		seeded := seedJob(t, jobs, "987654321", 3)
+		srv := hub.NewServer(hub.Config{
+			Store:            newStore(t),
+			ArchiveSinkToken: "sink-token",
+			Jobs:             jobs,
+		})
+		postArchive(t, srv, nil)
+		job, err := jobs.GetJob(context.Background(), seeded.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.SessionID != "ar-review-1234" {
+			t.Fatalf("job SessionID = %q, want ar-review-1234", job.SessionID)
+		}
+		if job.Conclusion != "REQUEST_CHANGES" {
+			t.Fatalf("job Conclusion = %q, want REQUEST_CHANGES", job.Conclusion)
+		}
+		if job.Status != state.JobStatusRunning {
+			t.Fatalf("job Status = %q, want the untouched running status", job.Status)
+		}
+	})
+	t.Run("failure derivation without verdict", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		seeded := seedJob(t, jobs, "987654321", 1)
+		srv := hub.NewServer(hub.Config{
+			Store:            newStore(t),
+			ArchiveSinkToken: "sink-token",
+			Jobs:             jobs,
+		})
+		postArchive(t, srv, map[string]any{"verdict": "", "error": "boom", "exit_code": 1})
+		job, err := jobs.GetJob(context.Background(), seeded.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Conclusion != "failure" || job.Summary != "boom" {
+			t.Fatalf("job conclusion/summary = %q/%q, want failure/boom", job.Conclusion, job.Summary)
+		}
+	})
+	t.Run("fail-open without job store or matching run", func(t *testing.T) {
+		t.Parallel()
+		// No Jobs store: the archive still succeeds.
+		srv := hub.NewServer(hub.Config{
+			Store:            newStore(t),
+			ArchiveSinkToken: "sink-token",
+		})
+		postArchive(t, srv, nil)
+		// With a store but no matching run id: still 200, no row touched.
+		jobs := state.NewMemoryJobStore()
+		srv2 := hub.NewServer(hub.Config{
+			Store:            newStore(t),
+			ArchiveSinkToken: "sink-token",
+			Jobs:             jobs,
+		})
+		postArchive(t, srv2, nil)
+		if all, err := jobs.ListJobsByRepo(context.Background(), "wrossmorrow/k8s-agents", 10); err != nil || len(all) != 0 {
+			t.Fatalf("unmatched archive created %d jobs (err %v), want 0", len(all), err)
+		}
+	})
+}
