@@ -1,0 +1,225 @@
+# JobStore — Hub-Owned Execution Ledger
+
+**Status:** Design note (ready for Phase 1 implementation)
+
+## Motivation
+
+`JobStore` completes the hub's three-entity core:
+
+- **`Task` (`TaskStore`)** — *what* work is requested (`draft` → `done` / `abandoned`, dependencies, optional external issue/PR reference).
+- **`Job` (`JobStore`)** — *an execution unit* (`solve`, `review`, `fix`, `ci`, `audit`, `release`, `deploy`) with a provider-agnostic lifecycle and outcome.
+- **`Session` (`SessionStore`)** — an interactive or automated `pi` transcript plus resource/token telemetry.
+
+### Goals
+
+1. **Eliminate GitHub Actions REST polling (`FetchActionsRuns`).** Persist execution state from `workflow_run` webhooks and `/internal/archive` ingests in Postgres so the board, `auto-rerun`, and progress queries do not burn the shared 5,000 req/hr installation quota.
+2. **Unify execution observability.** Give agent runs, CI checks (including `test-proof` `tree_sha`), releases, and deploys one queryable row shape attached to `Task`.
+3. **Create a provider-agnostic execution seam.** Keep GitHub Actions quirks (`run_id` + `run_attempt`) behind `ExternalRef` so non-GitHub executors (Tekton `PipelineRun`, K8s `Job`, local runners) can plug in later without changing `TaskStore`, Slack, or the UI.
+
+---
+
+## Data Model (`pkg/hub/state/jobs.go`)
+
+```go
+// JobStatus is a monotonic execution lifecycle stage.
+// Terminal states are succeeded, failed, and cancelled.
+type JobStatus string
+
+const (
+	JobStatusQueued    JobStatus = "queued"
+	JobStatusRunning   JobStatus = "running"
+	JobStatusSucceeded JobStatus = "succeeded"
+	JobStatusFailed    JobStatus = "failed"
+	JobStatusCancelled JobStatus = "cancelled"
+)
+
+// JobKind classifies what the execution did.
+type JobKind string
+
+const (
+	JobKindSolve   JobKind = "solve"
+	JobKindReview  JobKind = "review"
+	JobKindFix     JobKind = "fix"
+	JobKindCI      JobKind = "ci"
+	JobKindAudit   JobKind = "audit"
+	JobKindRelease JobKind = "release"
+	JobKindDeploy  JobKind = "deploy"
+	JobKindOther   JobKind = "other"
+)
+
+// JobProvider identifies the execution backend.
+type JobProvider string
+
+const (
+	JobProviderGitHubActions JobProvider = "github_actions"
+	JobProviderTekton        JobProvider = "tekton"
+	JobProviderK8s           JobProvider = "k8s"
+	JobProviderLocal         JobProvider = "local"
+)
+
+// JobExternalRef holds provider-specific execution coordinates (stored as JSONB,
+// mirroring Task.ExternalRef).
+type JobExternalRef struct {
+	Provider string `json:"provider"`            // e.g. "github_actions"
+	RunID    string `json:"run_id"`              // numeric GitHub run ID or Tekton/K8s UID
+	Attempt  int    `json:"attempt"`             // 1-based attempt (always >= 1)
+	Workflow string `json:"workflow,omitempty"`  // workflow path/name or Pipeline name
+	URL      string `json:"url,omitempty"`
+	HeadSHA  string `json:"head_sha,omitempty"`
+	TreeSHA  string `json:"tree_sha,omitempty"`  // optional test-proof git tree SHA
+}
+
+// Job is one hub-owned immutable-per-attempt execution record.
+type Job struct {
+	ID          string          `json:"id"`                     // UUIDv7
+	Repo        string          `json:"repo"`                   // owner/name
+	TaskID      string          `json:"task_id,omitempty"`      // optional link to TaskStore
+	SessionID   string          `json:"session_id,omitempty"`   // optional link to sessions.Metadata
+	Kind        JobKind         `json:"kind"`
+	Status      JobStatus       `json:"status"`
+	Conclusion  string          `json:"conclusion,omitempty"`   // bottom-line verdict/outcome
+	Summary     string          `json:"summary,omitempty"`      // short human-readable summary / failure reason
+	ExternalRef *JobExternalRef `json:"external_ref,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	StartedAt   *time.Time      `json:"started_at,omitempty"`
+	EndedAt     *time.Time      `json:"ended_at,omitempty"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+```
+
+### Field Design Notes & Downstream Impacts
+
+- **`TaskID` on `Job` (denormalized alongside `SessionID`).** Avoids three-table joins (`jobs → sessions → tasks`) for `ListJobsByTask`, and supports non-session jobs (`ci`, `release`, `deploy`) that have no `SessionID`.
+- **`Conclusion` & `Summary`.** Carry the bottom-line verdicts the hub already produces (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`, `READY`, `HOLD`, `success`, `failure`, `cancelled`, etc.) plus a concise reason/summary string. Consumers can render execution history without opening session transcripts.
+- **`ExternalRef` (JSONB).** Keeps provider-specific metadata extensible without schema churn across providers (`github_actions`, `tekton`, `k8s`, `local`).
+- **Telemetry excluded.** Token counts, CPU, throttling, and peak memory remain exclusively on `sessions` — `Job.SessionID` links directly to that record, avoiding dual-write drift and inflated `jobs` rows.
+
+---
+
+## Identity & Re-run Semantics
+
+**Natural key:** `(provider, repo, run_id, attempt)`
+
+- **Immutable row per attempt.** GitHub Actions reusing the same `run_id` across re-runs (while incrementing `run_attempt` `1 → 2`) is a GitHub-specific quirk. In Tekton and Kubernetes, every retry is a distinct `PipelineRun` / `Job` UID. Keying by `(provider, repo, run_id, attempt)` gives every backend the same model:
+  - Attempt 1's failure and session stay intact alongside attempt 2's success and session.
+  - Status transitions remain strictly monotonic (`queued` → `running` → `succeeded` | `failed` | `cancelled`).
+  - Flake and retry rates become a straightforward SQL query over `jobs`.
+- **Session linkage.** `sessions.Metadata.RunID` currently stores `run_id` without `run_attempt`. On `/internal/archive` ingest, the hub matches the `(github_actions, repo, run_id, attempt)` row (falling back to the latest attempt when `run_attempt` is absent). Adding an optional `run_attempt` field to `sessions.Metadata` later will tighten exact per-attempt matching without breaking existing sessions.
+
+---
+
+## Postgres Schema (`pkg/hub/state/migrations/012_jobs.sql`)
+
+```sql
+CREATE TABLE IF NOT EXISTS jobs (
+    id           TEXT PRIMARY KEY,
+    repo         TEXT NOT NULL,
+    task_id      TEXT NOT NULL DEFAULT '',
+    session_id   TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    conclusion   TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    provider     TEXT NOT NULL DEFAULT '',
+    external_id  TEXT NOT NULL DEFAULT '',
+    attempt      INT  NOT NULL DEFAULT 1,
+    external_ref JSONB,
+    created_at   TIMESTAMPTZ NOT NULL,
+    started_at   TIMESTAMPTZ,
+    ended_at     TIMESTAMPTZ,
+    updated_at   TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_external_ref
+    ON jobs (provider, repo, external_id, attempt)
+    WHERE provider <> '' AND external_id <> '';
+
+CREATE INDEX IF NOT EXISTS idx_jobs_task_created
+    ON jobs (task_id, created_at)
+    WHERE task_id <> '';
+
+CREATE INDEX IF NOT EXISTS idx_jobs_repo_created
+    ON jobs (repo, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_session
+    ON jobs (session_id)
+    WHERE session_id <> '';
+```
+
+`provider`, `external_id`, and `attempt` are promoted columns mirroring `ExternalRef` so the unique partial index enforces O(1) idempotent upserts across concurrent webhook deliveries and archive ingests.
+
+### `JobStore` Interface
+
+Implemented with full parity by `MemoryJobStore` and `PostgresJobStore` (following `TaskStore`'s convention):
+
+- `CreateJob(ctx, *Job) (*Job, error)` — assigns UUIDv7 if empty.
+- `UpsertByExternalRef(ctx, *Job, mergeFn) (*Job, error)` — atomic insert-or-merge keyed on `(provider, repo, external_id, attempt)`.
+- `GetJob(ctx, id) (*Job, error)` — returns `ErrJobNotFound` when absent.
+- `LookupByExternalRef(ctx, provider, repo, runID, attempt) (*Job, error)` — exact attempt lookup (and helper for latest attempt when `attempt <= 0`).
+- `ListJobsByTask(ctx, taskID) ([]Job, error)` — ordered by `created_at ASC`.
+- `ListJobsByRepo(ctx, repo, opts) ([]Job, error)` — ordered by `created_at DESC`, bounded limit.
+- `UpdateJob(ctx, id, fn) (*Job, error)` — CAS / advisory-locked mutation.
+
+---
+
+## Ingestion Scope (Phased & Extensible)
+
+Workflow classification lives in a single table/function mapping workflow path (or name) → `JobKind`, keeping scope decisions easy to extend later (including via optional repo/hub config) with zero schema changes.
+
+### Initial Scope (Phase 1)
+
+Focus on executions that already have deep hub integrations today:
+
+- **Agent runs (`solve`, `review`, `fix`, `audit`):** created/updated from `workflow_run` webhooks and enriched on `/internal/archive` ingest (`session_id`, `task_id`, `conclusion` / verdict).
+- **CI checks (`ci`):** created/updated from `workflow_run` webhooks, optionally enriched with `test-proof` `tree_sha`.
+- **Releases & deploys (`release`, `deploy`):** created/updated from `workflow_run` webhooks and `CutRelease` dispatch.
+
+### Explicitly Excluded Initially
+
+- **Housekeeping/orchestrator glue workflows** (`agent-sync-prs`, `agent-chain-issues`, `agent-automerge`). Their *effects* — synced PRs, triggered solve jobs, and merged PRs — are already captured as first-class `Job` rows, `Task` transitions, and `hub_events`.
+
+### Postponed / Extensible
+
+- Capturing additional repo workflows (e.g. `pages`, `containers`, lint-only workflows) or attaching repo-level workflow → `JobKind` overrides can be added later once Phase 1 proves out in production.
+
+---
+
+## Phased Rollout Plan
+
+Each PR is scoped to stay small, single-concern, and within the automerge cap (10 files / 500 lines) where possible.
+
+### Phase 1 — Storage & Ingestion
+
+- **PR 1.1:** `pkg/hub/state/jobs.go` + `pkg/hub/state/migrations/012_jobs.sql`
+  - `Job`, `JobStatus`, `JobKind`, `JobProvider`, `JobExternalRef`, `JobStore`
+  - `MemoryJobStore` and `PostgresJobStore` with full parity tests
+- **PR 1.2:** Webhook + archive ingestion
+  - Parse `run_attempt` on `GitHubWebhookWorkflowRun` in `pkg/hub/webhooks.go`
+  - Add workflow → `JobKind` classifier and `UpsertByExternalRef` handler
+  - Resolve `TaskID` via `TaskStore.LookupByIssueRef` / PR stitch
+  - Enrich matching `Job` row during `/internal/archive` ingest (`session_id`, `task_id`, `conclusion`/verdict)
+
+### Phase 2 — Read, Control & MCP Surfaces
+
+- **PR 2.1:** Read API + MCP
+  - `GET /api/tasks/{id}/jobs` and repo-scoped `GET /api/jobs` (gated by `policyRepoRead`)
+  - Enrich `get_session_progress` in `pkg/hub/mcp.go` *(automerge-blocked — human review)*
+- **PR 2.2:** UI & control paths
+  - Render `JobStore` execution history in Factory Card Detail and Flow run counts
+  - Read `JobStore` in `auto-rerun` and cancel flows to cut `FetchActionsRuns` polling
+
+### Phase 3 — Provider-Agnostic `JobRunner` Seam
+
+- **PR 3.1:** Executor abstraction
+  - Define `JobRunner` (`Dispatch`, `Cancel`) with GitHub Actions as provider #1
+  - Clean seam for adding Tekton `PipelineRun` / K8s `Job` executors without touching `TaskStore`, Slack, or UI
+
+---
+
+## Invariants & Non-Goals
+
+- **Hub owns `JobStore`.** Sandboxes hold no database or cloud credentials and never write `jobs` directly; all writes happen in the hub from webhooks, dispatch calls, or `/internal/archive`.
+- **Fail-open when unconfigured.** When `JobStore` is nil (e.g. local `DirStore` / dev mode), webhook and archive paths proceed unchanged with zero regressions.
+- **No telemetry duplication.** Tokens, CPU, throttling, and memory stay solely in `sessions`.
+- **No Phase 1 backfill.** Phase 1 is forward-only. An optional Postgres-only backfill from `sessions` + `board_cache` (mirroring `--backfill-tasks`) can follow if historical job queries are needed.
+- **GitHub API independence.** Routine `JobStore` reads and UI rendering never call GitHub REST APIs.
