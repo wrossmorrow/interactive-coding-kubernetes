@@ -50,7 +50,13 @@ type storeBundle struct {
 	eventLog        events.EventLog
 	deploymentStore state.DeploymentStore
 	taskStore       state.TaskStore
-	closeAll        func()
+	// jobStore is the hub-owned execution ledger (issue #793, JobStore
+	// Phase 1.1): Postgres-backed when --database-url is set, nil
+	// otherwise (nil is the fail-open unconfigured path — no hub behavior
+	// reads or writes it yet; webhook/archive ingestion lands in the
+	// follow-up).
+	jobStore state.JobStore
+	closeAll func()
 }
 
 // buildStores performs the object-store / Postgres / event-log /
@@ -244,6 +250,16 @@ func buildStores(o storeOptions) storeBundle {
 		taskStore = state.NewMemoryTaskStore()
 	}
 
+	// Hub-owned execution ledger (issue #793, JobStore Phase 1.1):
+	// Postgres-backed on the shared --database-url pool when configured
+	// (the jobs table ships with the state store's migrations); nil
+	// otherwise — nil is the fail-open unconfigured path (local DirStore /
+	// dev mode proceed unchanged; ingestion lands in the follow-up).
+	var jobStore state.JobStore
+	if pgStore != nil {
+		jobStore = state.NewPostgresJobStore(pgStore)
+	}
+
 	// Legacy task backfill (issue #742): flag-gated one-time idempotent
 	// creation of Task rows for issue/PR linkages predating the
 	// planner-draft pipeline. Runs after the sessions backfill above (the
@@ -274,6 +290,7 @@ func buildStores(o storeOptions) storeBundle {
 		eventLog:        eventLog,
 		deploymentStore: deploymentStore,
 		taskStore:       taskStore,
+		jobStore:        jobStore,
 		closeAll: func() {
 			for i := len(closers) - 1; i >= 0; i-- {
 				closers[i]()
