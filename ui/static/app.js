@@ -1518,6 +1518,11 @@ function setSessionTab(tab) {
   H.tab = tab === "drafts" ? "drafts" : "transcript";
   paintSessionTabBar();
   const onDrafts = H.tab === "drafts";
+  // Issue #841: remember whether the transcript was hidden before this flip.
+  // Only a flip that just made it visible re-evaluates auto-scroll — the
+  // boot/session-switch path (setSessionTab("transcript") with the
+  // transcript already shown) must not fight renderTranscript's own reset.
+  const wasHidden = $("#transcript").hidden;
   $("#transcript").hidden = onDrafts;
   $("#working").hidden = onDrafts || !S.streaming;
   // The jump pill belongs to transcript auto-scroll (gated on the active tab
@@ -1525,6 +1530,13 @@ function setSessionTab(tab) {
   $("#jump").hidden = true;
   const panel = $("#drafts-panel");
   if (panel) panel.hidden = !onDrafts;
+  // Issue #841: content streamed while the Drafts tab was active left the
+  // transcript at a stale scroll position with no #jump pill. Re-evaluate
+  // once the transcript is visible again: H.tab is already updated and
+  // afterContent() is tab-gated, so stick=true snaps back to the bottom and
+  // stick=false surfaces the pill. The Drafts direction needs nothing —
+  // scrollToSelected owns that scroll.
+  if (!onDrafts && wasHidden) afterContent();
 }
 
 $("#tab-transcript").onclick = () => {

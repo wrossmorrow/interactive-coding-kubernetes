@@ -8111,6 +8111,42 @@ test("Transcript | Drafts tab switcher swaps surfaces and clears ?draft= (issue 
   assert.equal(findChildrenByClass(env.element("#drafts-list"), "draft-row").length, 2, "the rows survive the toggle");
 });
 
+// Issue #841 review follow-up: content streamed into the hidden transcript
+// while the Drafts tab was active must re-evaluate auto-scroll on the flip
+// back to Transcript — a stick user lands at the bottom, a non-stick user
+// sees the #jump pill.
+test("flipping back from Drafts re-evaluates transcript auto-scroll (issue #841)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const env = await bootApp({ hash: "#s/sess_1?draft=t1", plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  await waitFor(() => env.element("#session-tabs").hidden === false, { what: "the tab bar" });
+  assert.equal(env.element("#transcript").hidden, true, "the deep link boots onto the Drafts tab");
+  const scroller = env.element("#scroll");
+  // Non-stick: simulate output that streamed into the hidden transcript.
+  vm.runInContext("stick = false", env.context);
+  scroller.scrollHeight = 2000;
+  scroller.scrollTop = 0;
+  vm.runInContext("afterContent()", env.context);
+  assert.equal(env.element("#jump").hidden, true, "afterContent stays gated while the transcript is hidden");
+  assert.equal(scroller.scrollTop, 0, "the hidden transcript is not scrolled while on Drafts");
+  env.element("#tab-transcript").click();
+  assert.equal(env.element("#transcript").hidden, false, "the flip restores the transcript");
+  assert.equal(env.element("#jump").hidden, false, "the non-stick flip surfaces the #jump pill");
+  // Stick: flip back to Drafts, stream more output, flip back — the stick
+  // user lands at the bottom with no pill.
+  vm.runInContext("stick = true", env.context);
+  env.element("#tab-drafts").click();
+  scroller.scrollTop = 0; // stale position from the streamed output
+  scroller.scrollHeight = 3000;
+  vm.runInContext("afterContent()", env.context);
+  assert.equal(env.element("#jump").hidden, true, "no pill while the transcript is hidden");
+  env.element("#tab-transcript").click();
+  assert.equal(scroller.scrollTop, 3000, "the stick flip snaps back to the bottom");
+  assert.equal(env.element("#jump").hidden, true, "the stick flip leaves no pill");
+});
+
 test("session switch resets to the Transcript tab unless the new hash carries ?draft= (issue #835)", async () => {
   const second = { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "planner" };
   const tasksFor = (gets, url) => (url.includes("sess_2")
