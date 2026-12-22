@@ -157,6 +157,52 @@ func TestAgentrunnerMultipartArchiveIngestAndReadOnlyEnforcement(t *testing.T) {
 	}
 }
 
+// TestAgentrunnerArchivePreservesRunLinkage verifies that a re-archive payload
+// omitting run_id/run_attempt does not revert the CI run linkage stamped by
+// the first archive (issue #813): exact-attempt JobStore matching depends on
+// the stored run_id/run_attempt, so the merge keeps the stamped values.
+func TestAgentrunnerArchivePreservesRunLinkage(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	// First archive stamps the run linkage (run_attempt added via extra).
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveRequest(t, "sink-secret-token", map[string]any{"run_attempt": 3}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	// Re-archive omitting both fields must not clear the stored linkage.
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, buildArchiveRequest(t, "sink-secret-token", map[string]any{"run_id": "", "run_attempt": 0}))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("re-archive status = %d, want 200 (%s)", w2.Code, w2.Body.String())
+	}
+
+	metaBytes, err := store.Get(context.Background(), sessions.MetadataKey("ar-review-1234"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.RunID != "987654321" {
+		t.Fatalf("RunID = %q, want %q", meta.RunID, "987654321")
+	}
+	if meta.RunAttempt != 3 {
+		t.Fatalf("RunAttempt = %d, want 3", meta.RunAttempt)
+	}
+}
+
 // TestAgentrunnerArchiveDuplicateIssuePRDrop verifies that an ingested archive
 // carrying issue_number == pr_number has its issue_number dropped to 0 so the
 // bogus alias never lands in the persisted record.

@@ -374,6 +374,16 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		if len(meta.IssueNumbers) == 0 && existing != nil && len(existing.IssueNumbers) > 0 {
 			meta.IssueNumbers = existing.IssueNumbers
 		}
+		// Same invariant for the CI run linkage (issue #813): run_id/run_attempt
+		// are stamped onto the session by the first archive that carries them,
+		// and a re-archive payload omitting them must not revert the stored run
+		// linkage (exact-attempt JobStore matching would silently drop the row).
+		if meta.RunID == "" && existing != nil && existing.RunID != "" {
+			meta.RunID = existing.RunID
+		}
+		if meta.RunAttempt == 0 && existing != nil && existing.RunAttempt > 0 {
+			meta.RunAttempt = existing.RunAttempt
+		}
 		// Same invariant for the repo-qualified issue_refs list (issue #399):
 		// the agentrunner archive shape carries no issue_refs, so an archiving
 		// planner must not lose its cross-repo draft cards (mirror

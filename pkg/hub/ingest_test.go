@@ -348,6 +348,108 @@ func TestDaemonFlushPreservesIssueNumber(t *testing.T) {
 	})
 }
 
+// TestDaemonFlushPreservesRunLinkage verifies the hub-side merge (issue
+// #813): a daemon metadata.json flush without run_id/run_attempt must not
+// revert the CI run linkage stamped by archive ingest onto the session,
+// since exact-attempt JobStore matching depends on it. A non-empty incoming
+// value still updates it (first-wins otherwise).
+func TestDaemonFlushPreservesRunLinkage(t *testing.T) {
+	t.Parallel()
+	flush := func(t *testing.T, seed sessions.Metadata, body map[string]any) sessions.Metadata {
+		t.Helper()
+		store, err := sessions.NewDirStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSessionMeta(t, store, seed)
+
+		srv := hub.NewServer(hub.Config{
+			Store: store,
+			TokenLookup: func(id string) (string, bool) {
+				if id == seed.SessionID {
+					return "tok-run", true
+				}
+				return "", false
+			},
+		})
+		ts := httptest.NewServer(srv.Routes())
+		defer ts.Close()
+
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+seed.SessionID+"/objects/metadata.json", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok-run")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ingest status = %d", resp.StatusCode)
+		}
+
+		gotBytes, err := store.Get(context.Background(), sessions.MetadataKey(seed.SessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got sessions.Metadata
+		_ = json.Unmarshal(gotBytes, &got)
+		return got
+	}
+
+	t.Run("flush omitting run fields preserves stamped linkage", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-run-a",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+			Branch:      "feat/run-a",
+			RunID:       "987654321",
+			RunAttempt:  3,
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "interactive",
+			"status":       "active",
+			"repo":         "wrossmorrow/k8s-agents",
+			"branch":       "feat/run-a",
+		})
+		if got.RunID != "987654321" {
+			t.Fatalf("RunID = %q, want %q", got.RunID, "987654321")
+		}
+		if got.RunAttempt != 3 {
+			t.Fatalf("RunAttempt = %d, want 3", got.RunAttempt)
+		}
+	})
+
+	t.Run("flush with non-empty run linkage updates it", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-run-b",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+			Branch:      "feat/run-b",
+			RunID:       "111",
+			RunAttempt:  1,
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "interactive",
+			"status":       "active",
+			"repo":         "wrossmorrow/k8s-agents",
+			"branch":       "feat/run-b",
+			"run_id":       "222",
+			"run_attempt":  2,
+		})
+		if got.RunID != "222" {
+			t.Fatalf("RunID = %q, want %q", got.RunID, "222")
+		}
+		if got.RunAttempt != 2 {
+			t.Fatalf("RunAttempt = %d, want 2", got.RunAttempt)
+		}
+	})
+}
+
 // TestDaemonMetricsObjectUpload verifies that PUT metrics.jsonl.gz succeeds
 // for a session token and that arbitrary paths stay rejected.
 func TestDaemonMetricsObjectUpload(t *testing.T) {
