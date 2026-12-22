@@ -54,7 +54,12 @@ package hub
 //     the fork through the active-state path. The stamp lives on the
 //     original session BEFORE the fork, so a later completion signal for the
 //     same wave never forks again; a fork/spawn failure degrades to a logged
-//     skip.
+//     skip. A close that lands DURING delivery (after the stamp, before or
+//     during the dispatch retry loop — on the live path or the closed-fork
+//     path) takes the same fork-and-deliver recovery on the 409
+//     session_inactive/closed, so the already-stamped wrap-up is never
+//     forfeited to a mid-delivery close; a close of the fork itself fails
+//     fast with an operator-visible log (no fork-of-fork).
 //
 // A stuck in_review card (PR closed unmerged / issue left open) does NOT
 // fire the wave: waveComplete requires every task terminal, so the
@@ -311,7 +316,11 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 // else fails fast so a delivered prompt is never duplicated and a terminal
 // session never burns the wait window. A pause that lands mid-delivery
 // (session_inactive/paused on dispatch) takes the same resume-once path so
-// the already-stamped wrap-up isn't forfeited on a resumable session.
+// the already-stamped wrap-up isn't forfeited on a resumable session, and a
+// close that lands mid-delivery (session_inactive/closed on dispatch) takes
+// the closed-fork path (issue #780 review) so it isn't forfeited either —
+// except on a fork, which is never re-forked (the fork's close fails fast
+// with an operator-visible log).
 func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *sessions.Metadata, prompt string) {
 	// resumed records that this delivery has already gone through the
 	// resume path (the paused-snapshot resume above, or the
@@ -362,6 +371,42 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 				log.Printf("wave wrap-up: planner %s paused during delivery; resumed and retrying", id)
 				continue
 			}
+		}
+		if errors.As(err, &de) && de.Status == http.StatusConflict &&
+			de.Code == DispatchCodeSessionInactive && de.SessionStatus == string(sessions.StatusClosed) &&
+			time.Now().Before(deadline) {
+			// Closed during delivery: a close landing after the WaveWrapUpAt
+			// stamp but before/during this dispatch (on the live path, or on
+			// the closed-fork path while the fork's daemon is still spawning)
+			// would fail fast and permanently forfeit the already-stamped
+			// wrap-up — the same defect class issue #780 closes at the
+			// snapshot seam. Recover the way the snapshot-time closed case
+			// does: fork the session and deliver to the fork. A close of the
+			// fork ITSELF fails fast (a fork is never re-forked — that would
+			// risk a fork chain), and a replica without a spawner cannot fork
+			// either; both degrade to an operator-visible log line with the
+			// stamp left standing.
+			if strings.TrimSpace(meta.ForkedFrom) != "" {
+				log.Printf("wave wrap-up: fork %s of closed planner %s closed during delivery; wrap-up undelivered (WaveWrapUpAt stays stamped on the source; the fork is not re-forked)", id, meta.ForkedFrom)
+				return
+			}
+			if s.spawner == nil {
+				log.Printf("wave wrap-up: planner %s closed during delivery and this replica has no spawner wired; wrap-up undelivered (WaveWrapUpAt stays stamped; fork manually to retry)", id)
+				return
+			}
+			log.Printf("wave wrap-up: planner %s closed during delivery; routing wrap-up through the closed-fork path", id)
+			fork, ferr := s.forkSessionCore(ctx, id, forkOptions{}, "wave-wrap-up")
+			if ferr != nil {
+				log.Printf("wave wrap-up: fork of %s after close-during-delivery failed: %v (wrap-up undelivered; WaveWrapUpAt stays stamped on the source)", id, ferr)
+				return
+			}
+			log.Printf("wave wrap-up: created fork %s of %s; delivering wrap-up prompt to the fork", fork.SessionID, id)
+			// The fork is active with a live sandbox: the active-state
+			// delivery path applies. The fork's meta carries ForkedFrom, so a
+			// close of the fork itself lands in the no-refork branch above —
+			// the recursion here is bounded to one level.
+			s.deliverWaveWrapUp(ctx, fork.SessionID, fork, prompt)
+			return
 		}
 		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {
 			select {
