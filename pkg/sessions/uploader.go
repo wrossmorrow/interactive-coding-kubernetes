@@ -239,32 +239,54 @@ func (u *Uploader) RebaseResumedPrefix(ctx context.Context, sessionKey string) e
 	if err != nil {
 		return fmt.Errorf("gzip rehydrated prefix for %s: %w", sessionKey, err)
 	}
-	if err := u.store.Put(ctx, CompactedKey(sessionKey), gz, PartContentType); err != nil {
-		return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
-	}
 	// The rehydrated prefix (data) already contains the bytes of every stored
 	// part (the local file was read back via ReadRawJSONL, which folds the
 	// old base plus all at/above-base parts before the header rewrite). Parts
 	// whose offset lands at/above the rebased base length are not shadowed by
 	// ReadRawJSONL's "offset < baseLen" filter and would be appended a second
-	// time (duplicating their lines in ReadTranscript), so drop them —
-	// mirroring compactClosedStream's compose-then-delete discipline. Deleting
-	// them cannot strand their bytes: the rebased base written above already
-	// carries them, and ComposeSession folds an existing compacted base as
-	// its first compose source, so every close/finalize recompose preserves
-	// them. The base Put above deliberately precedes this delete loop: a
-	// failure in between leaves transiently duplicated lines for concurrent
-	// readers (visible and logged), while the reverse order could strand the
-	// tail bytes inside the parts the loop deletes before the new base lands.
-	// Delete failures are logged (a leftover duplicate part would duplicate
-	// lines on every subsequent read and a later compose could bake it in),
-	// but the resume still fails open: like the rest of the resume path this
-	// cleanup is best-effort.
-	if keys, err := u.store.List(ctx, PartsPrefix(sessionKey)); err == nil {
-		for _, k := range keys {
-			if off, ok := ParsePartOffset(k); ok && off >= int64(len(data)) {
-				if err := u.store.Delete(ctx, k); err != nil {
-					log.Printf("session %s: rebase delete of shadowed part %s failed (duplicate transcript lines possible): %v", sessionKey, k, err)
+	// time (duplicating their lines in ReadTranscript), and a later hub-side
+	// ComposeSession would fold them behind the base and bake the duplicates
+	// into compacted.jsonl.gz permanently — so they must be dropped, mirroring
+	// compactClosedStream's compose-then-delete discipline.
+	if rb, ok := u.store.(Rebaser); ok {
+		// Real deployment: pi-sessiond talks to the hub via HTTPStore, and the
+		// hub exposes no DELETE route for objects, so the fallback Put +
+		// per-part-Delete sequence would leave every shadowed part in place
+		// (each delete fails and is only logged). Use the store's Rebaser
+		// capability instead: HTTPStore hands the new base to the hub's
+		// /internal/sessions/{id}/rebase endpoint, which swaps the base and
+		// deletes the shadowed parts atomically under the same state lock
+		// that serializes the hub-side compose paths, so no compose can
+		// observe (and bake in) the intermediate state.
+		if err := rb.RebaseBase(ctx, CompactedKey(sessionKey), gz); err != nil {
+			return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
+		}
+	} else {
+		// Local stores without a Rebaser (DirStore/GCSStore: tests, local
+		// dev) get the explicit sequence. The base Put deliberately precedes
+		// the delete loop: a failure in between leaves transiently duplicated
+		// lines for concurrent readers (visible and logged), while the reverse
+		// order could strand the tail bytes inside the parts the loop deletes
+		// before the new base lands. Deleting the parts cannot strand their
+		// bytes: the base written above already carries them, and
+		// ComposeSession folds an existing compacted base as its first compose
+		// source, so every close/finalize recompose preserves them.
+		// Failures are logged (a leftover shadowed part would duplicate lines
+		// on every subsequent read and a later compose could bake it in), but
+		// the resume still fails open: like the rest of the resume path this
+		// cleanup is best-effort.
+		if err := u.store.Put(ctx, CompactedKey(sessionKey), gz, PartContentType); err != nil {
+			return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
+		}
+		keys, listErr := u.store.List(ctx, PartsPrefix(sessionKey))
+		if listErr != nil {
+			log.Printf("session %s: rebase could not list parts to drop shadowed tails: %v", sessionKey, listErr)
+		} else {
+			for _, k := range keys {
+				if off, ok := ParsePartOffset(k); ok && off >= int64(len(data)) {
+					if err := u.store.Delete(ctx, k); err != nil {
+						log.Printf("session %s: rebase delete of shadowed part %s failed (duplicate transcript lines possible): %v", sessionKey, k, err)
+					}
 				}
 			}
 		}

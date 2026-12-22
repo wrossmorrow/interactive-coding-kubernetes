@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -380,8 +381,84 @@ func (s *Server) handleInternalCompose(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateInternal(w, r, id) {
 		return
 	}
-	if err := sessions.ComposeSession(r.Context(), s.store, id); err != nil {
+	if err := s.composeSessionLocked(r.Context(), id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// composeSessionLocked runs sessions.ComposeSession under the state layer's
+// Update lock, so the daemon-side resume rebase (handleInternalRebase) is
+// serialized against the hub's compose paths: a compose can never observe the
+// rebase's intermediate state (fresh base already on disk while the shadowed
+// at/above-base tail parts still exist, whose bytes the base already
+// contains) and permanently bake those duplicate tail bytes into
+// compacted.jsonl.gz. Callers must not already be inside an Update fn for
+// the same session (the archive-path compaction under Update calls
+// sessions.ComposeSession directly).
+func (s *Server) composeSessionLocked(ctx context.Context, id string) error {
+	_, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		return nil, sessions.ComposeSession(ctx, s.store, id)
+	})
+	return err
+}
+
+// maxRebaseBaseBytes caps the gzipped body of the resume-rebase POST
+// (mirrors the 64 MB cap on the object PUT path); maxRebaseBaseDecompressed
+// caps the decompressed base to match.
+const (
+	maxRebaseBaseBytes        = 64 << 20
+	maxRebaseBaseDecompressed = 64 << 20
+)
+
+// handleInternalRebase atomically applies the daemon-side resume rebase
+// (issue #823 follow-up): it swaps sessions/<id>/compacted.jsonl.gz to the
+// rehydrated prefix shipped in the request body and deletes every stored
+// part whose offset lands at/above the new base length (its bytes are
+// already inside the new base, and leaving them would duplicate their lines
+// on every ReadRawJSONL read and bake the duplicates into the archive on the
+// next compose). Both steps run under the state layer's Update lock — the
+// same serialization the close-time compaction uses — with the base Put
+// first (a failed Put cannot strand the tail bytes) and the deletes under
+// the same lock, so no concurrent hub-side ComposeSession can observe the
+// intermediate state. Daemon-token gated like the object PUT/GET paths.
+func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.authenticateInternal(w, r, id) {
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRebaseBaseBytes))
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	base, err := sessions.GunzipBytes(body, maxRebaseBaseDecompressed)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid compacted base gzip: " + err.Error()})
+		return
+	}
+	baseLen := int64(len(base))
+	_, uerr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if err := s.store.Put(r.Context(), sessions.CompactedKey(id), body, sessions.PartContentType); err != nil {
+			return nil, err
+		}
+		keys, err := s.store.List(r.Context(), sessions.PartsPrefix(id))
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range keys {
+			if off, ok := sessions.ParsePartOffset(k); ok && off >= baseLen {
+				if err := s.store.Delete(r.Context(), k); err != nil {
+					log.Printf("session %s: rebase delete of shadowed part %s failed: %v", id, k, err)
+					return nil, err
+				}
+			}
+		}
+		return nil, nil // object-level repair only: no metadata change
+	})
+	if uerr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})

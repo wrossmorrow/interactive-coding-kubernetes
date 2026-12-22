@@ -19,6 +19,21 @@ type Store interface {
 	Compose(ctx context.Context, dstKey string, srcKeys []string, contentType string) error
 }
 
+// Rebaser is an optional Store capability: stores that implement it can apply
+// the resume rebase (swap in the rehydrated compacted base AND drop the
+// shadowed at/above-base tail parts) as one operation on the backing store.
+// HTTPStore implements it so the pi-sessiond rebase talks to a hub endpoint
+// that performs both steps atomically under the hub's state lock: a naive
+// Put-base-then-per-part-Delete sequence never works against the hub, which
+// exposes no DELETE route for objects, and leaving the shadowed parts behind
+// would double-append their lines on every read and let a later hub-side
+// ComposeSession bake the duplicates into compacted.jsonl.gz permanently.
+// Stores without the capability (DirStore/GCSStore) fall back to the explicit
+// Put-then-Delete sequence in Uploader.RebaseResumedPrefix.
+type Rebaser interface {
+	RebaseBase(ctx context.Context, compactedKey string, gzippedBase []byte) error
+}
+
 // ComposeSession combines a session's canonical byte stream into
 // sessions/<id>/compacted.jsonl.gz using Store.Compose: an existing compacted
 // base is the first compose source, and only parts whose parsed byte offset

@@ -815,7 +815,9 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 		}
 		cb, _ := json.Marshal(rep)
 		_ = s.store.Put(r.Context(), sessions.ClosedKey(sessionID), cb, sessions.JSONContentType)
-		_ = sessions.ComposeSession(r.Context(), s.store, sessionID)
+		// Under the state lock so a concurrent daemon resume-rebase cannot be
+		// observed mid-flight (see composeSessionLocked).
+		_ = s.composeSessionLocked(r.Context(), sessionID)
 		s.tokens.Revoke(sessionID)
 		finalMeta.Running = s.spawner != nil && s.spawner.Running(sessionID)
 		s.broadcastSessionUpdate(finalMeta)

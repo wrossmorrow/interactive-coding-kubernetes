@@ -614,3 +614,197 @@ func mustGz(t *testing.T, s string) []byte {
 	}
 	return b
 }
+
+// rebasingTestStore wraps a DirStore and records the atomic RebaseBase calls
+// an HTTPStore-style store would make against the hub. The hub exposes no
+// DELETE route for objects, so stores that cannot succeed at per-part Delete
+// must delegate the base swap + shadowed-tail deletion to one atomic
+// Rebaser.RebaseBase call instead.
+type rebasingTestStore struct {
+	Store
+	rebaseCalls int
+	lastKey     string
+	lastBase    []byte
+	rebaseErr   error
+	deletes     int
+}
+
+func (s *rebasingTestStore) RebaseBase(_ context.Context, key string, gzippedBase []byte) error {
+	s.rebaseCalls++
+	s.lastKey = key
+	s.lastBase = append([]byte(nil), gzippedBase...)
+	return s.rebaseErr
+}
+
+func (s *rebasingTestStore) Delete(ctx context.Context, key string) error {
+	s.deletes++
+	return s.Store.Delete(ctx, key)
+}
+
+// listFailStore fails every List call (hub 5xx / timeout / EOF stand-in).
+type listFailStore struct{ Store }
+
+func (s listFailStore) List(context.Context, string) ([]string, error) {
+	return nil, errors.New("hub list unavailable")
+}
+
+// TestRebaseResumedPrefixUsesAtomicRebaser pins the real-deployment path of
+// the #823 rebase fix: when the store implements Rebaser (HTTPStore does —
+// the hub has no object DELETE route, so a Put-then-per-part-Delete sequence
+// would leave every shadowed part in place and duplicate its lines), the
+// rebase must delegate to a single atomic RebaseBase call carrying the new
+// compacted base, must not attempt per-part Deletes, and must propagate
+// rebase errors to the caller (which logs and fails open).
+func TestRebaseResumedPrefixUsesAtomicRebaser(t *testing.T) {
+	const (
+		longCWD  = "/home/runner/_work/interactive-coding-kubernetes/interactive-coding-kubernetes"
+		newCWD   = "/work/repo"
+		turn1Msg = "turn one done"
+	)
+	messageLine := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"` + turn1Msg + `"}]}}` + "\n"
+	tailLine := `{"type":"note","n":1}` + "\n"
+	ctx := context.Background()
+
+	dir, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &rebasingTestStore{Store: dir}
+	dir_ := t.TempDir()
+	initial := `{"type":"session","id":"` + testSessionID + `","cwd":"` + longCWD + `"}` + "\n" + messageLine
+	path := writeFile(t, dir_, testSessionID+".jsonl", initial)
+
+	// First run: flush turn 1, compact, then ship a small trailing part
+	// (the at/above-base shadowed tail of the compacted-tail fixture).
+	u1 := NewUploader(dir, time.Hour, DefaultMaxPartBytes, nil)
+	ref := &Ref{SessionID: testSessionID, Path: path}
+	if _, err := u1.Flush(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := ComposeSession(ctx, dir, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(initial+tailLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u1.Flush(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rejoining daemon: rehydrate with a shortening cwd rewrite, then rebase
+	// through the Rebaser-capable store.
+	raw, err := ReadRawJSONL(ctx, dir, testSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := RewriteSessionHeaderCWD(raw, newCWD)
+	if len(rewritten) >= len(raw) {
+		t.Fatalf("fixture must shorten the prefix: raw=%d rewritten=%d", len(raw), len(rewritten))
+	}
+	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u2 := NewUploader(rec, time.Hour, DefaultMaxPartBytes, nil)
+	if _, err := u2.Hydrate(ctx, testSessionID, path); err != nil {
+		t.Fatal(err)
+	}
+	u2.AdjustOffset(testSessionID, int64(len(rewritten)))
+	if err := u2.RebaseResumedPrefix(ctx, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if rec.rebaseCalls != 1 {
+		t.Fatalf("RebaseBase calls = %d, want 1", rec.rebaseCalls)
+	}
+	if rec.deletes != 0 {
+		t.Fatalf("per-part Delete attempts = %d, want 0 (the rebase must delegate to the atomic RebaseBase path)", rec.deletes)
+	}
+	if rec.lastKey != CompactedKey(testSessionID) {
+		t.Fatalf("RebaseBase key = %q, want %q", rec.lastKey, CompactedKey(testSessionID))
+	}
+	gotBase, err := GunzipBytes(rec.lastBase, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBase) != string(rewritten) {
+		t.Fatalf("RebaseBase carried base %q, want the rehydrated prefix %q", gotBase, rewritten)
+	}
+	// The fallback sequence must NOT have run: the compacted base in the
+	// underlying store is untouched (only the atomic call carries it).
+	storedBase, err := dir.Get(ctx, CompactedKey(testSessionID))
+	if err != nil {
+		t.Fatalf("read stored compacted base: %v", err)
+	}
+	if string(storedBase) == string(rec.lastBase) {
+		t.Fatal("fallback Put wrote the compacted base directly; the Rebaser path must delegate only")
+	}
+
+	// Rebase errors must surface to the caller (which logs and fails open).
+	boom := errors.New("rebase rejected")
+	rec.rebaseErr = boom
+	if err := u2.RebaseResumedPrefix(ctx, testSessionID); !errors.Is(err, boom) {
+		t.Fatalf("RebaseResumedPrefix err = %v, want %v", err, boom)
+	}
+}
+
+// TestRebaseResumedPrefixListFailureFailsOpen pins that a failing List in the
+// fallback (non-Rebaser) path is logged and the resume still fails open: the
+// base swap still lands and the function returns nil, rather than skipping
+// the cleanup silently with no signal at all.
+func TestRebaseResumedPrefixListFailureFailsOpen(t *testing.T) {
+	const (
+		longCWD = "/home/runner/_work/interactive-coding-kubernetes/interactive-coding-kubernetes"
+		newCWD  = "/work/repo"
+	)
+	messageLine := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"turn one"}]}}` + "\n"
+	ctx := context.Background()
+
+	dir, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir_ := t.TempDir()
+	initial := `{"type":"session","id":"` + testSessionID + `","cwd":"` + longCWD + `"}` + "\n" + messageLine
+	path := writeFile(t, dir_, testSessionID+".jsonl", initial)
+
+	u1 := NewUploader(dir, time.Hour, DefaultMaxPartBytes, nil)
+	ref := &Ref{SessionID: testSessionID, Path: path}
+	if _, err := u1.Flush(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := ComposeSession(ctx, dir, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := ReadRawJSONL(ctx, dir, testSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := RewriteSessionHeaderCWD(raw, newCWD)
+	if len(rewritten) >= len(raw) {
+		t.Fatalf("fixture must shorten the prefix: raw=%d rewritten=%d", len(raw), len(rewritten))
+	}
+	if err := os.WriteFile(path, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u2 := NewUploader(dir, time.Hour, DefaultMaxPartBytes, nil)
+	if _, err := u2.Hydrate(ctx, testSessionID, path); err != nil {
+		t.Fatal(err)
+	}
+	u2.AdjustOffset(testSessionID, int64(len(rewritten)))
+	// Swap in a store whose List fails (stand-in for a hub 5xx / timeout).
+	u2.store = listFailStore{Store: dir}
+	if err := u2.RebaseResumedPrefix(ctx, testSessionID); err != nil {
+		t.Fatalf("rebase with failing List must fail open, got err = %v", err)
+	}
+	// The base swap must still have landed despite the failed cleanup.
+	gz, err := dir.Get(ctx, CompactedKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBase, err := GunzipBytes(gz, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBase) != string(rewritten) {
+		t.Fatalf("compacted base = %q, want the rehydrated prefix %q", gotBase, rewritten)
+	}
+}
