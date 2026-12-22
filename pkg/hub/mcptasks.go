@@ -321,6 +321,15 @@ func (s *Server) mcpAbandonDraft(ctx context.Context, tok *MCPToken, rawArgs jso
 	if err != nil {
 		return mcpErrorResult("abandon draft: " + err.Error())
 	}
+	// Wave wrap-up hook (issue #778, flag-gated by cfg.TasksWaveWrapUp):
+	// abandon_draft is the only producer of TaskStatusAbandoned, and a wave
+	// whose last unsubmitted draft is abandoned after its siblings merged
+	// becomes fully terminal right here — with no later done transition to
+	// fire the hook from tasklifecycle.go. Evaluate wave completion on this
+	// seam too; it is a no-op unless the abandon completed the planner's
+	// wave (waveComplete), and the hub-owned WaveWrapUpAt stamp keeps
+	// repeat abandonment signals from delivering twice.
+	s.maybeWaveWrapUp(ctx, saved)
 	return mcpJSONResult(map[string]any{"task": mcpDraftSummary(*saved, nil)})
 }
 

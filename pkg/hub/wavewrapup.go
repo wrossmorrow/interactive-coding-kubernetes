@@ -1,0 +1,299 @@
+package hub
+
+// Planner wave wrap-up (issue #778): when a planner session drafts a wave
+// of tasks (e.g. 5 issues via Slack /plan) and /solve sessions carry them
+// to merge, the planner is never re-engaged — findings and loose ends go
+// untriaged and the originator gets no close-out. This hook closes the
+// loop: on an actual CAS-verified transition to TaskStatusDone
+// (markTaskDoneForIssue / markTaskDoneForPR) or to TaskStatusAbandoned
+// (mcpAbandonDraft — the only producer of abandoned; a wave whose last
+// unsubmitted draft is abandoned after its siblings merged completes
+// there, with no later done transition to fire from), if EVERY task
+// carrying the transitioned task's PlannerSessionID is terminal (done or
+// abandoned) with at least one done, the hub delivers a wrap-up prompt to
+// the planner session:
+//
+//   - it calls get_session_progress (issue #681) and verifies every
+//     submitted issue's PR actually merged into main;
+//   - triages [INFO] review findings and loose ends into follow-up issue
+//     drafts (create_draft / update_draft) — TaskStore drafts for human
+//     review only, never auto-submitted;
+//   - ends with one concise close-out that the existing planner_turn_end
+//     notifier (issue #554) delivers to the originating Slack thread.
+//
+// The hook mirrors the flag-gated unblockDependentsOnDone pattern (issue
+// #733, pkg/hub/taskunblock.go): gated on cfg.TasksWaveWrapUp
+// (--tasks-wave-wrap-up / SESSION_PLANNER_WAVE_WRAPUP, default off = zero
+// behavior change), runs hub-side only on the actual done/abandoned
+// transitions, and is best-effort — every failure logs and returns; nothing
+// here blocks the webhook/poll path.
+//
+// State-aware delivery for the two live completion states:
+//
+//   - active (or needs-attention): the prompt goes through the internal
+//     dispatch surface (DispatchClient.PromptSession — in-process for
+//     role=all parity) inside the daemon-wait retry loop from
+//     slackbot.Listener.waitForDaemonAndPrompt (StartupTransient errors
+//     retry until the wait budget expires; anything else fails fast so an
+//     already-delivered prompt is never duplicated);
+//   - paused: resume via the rejoin core (the issue #631 auto-resume
+//     discipline — resume exactly once, before the retry loop, so a
+//     resumed session never receives a duplicated prompt; a resume
+//     failure degrades to a logged skip, leaving the session paused for
+//     the resume link) and then deliver. A pause that lands after the
+//     snapshot (idle reaper or a human /pause between the status check
+//     and the daemon call) surfaces as a 409 session_inactive/paused on
+//     dispatch: delivery reloads the row and takes the same resume-once-
+//     then-deliver path, so a resumable session doesn't forfeit the
+//     already-stamped wrap-up;
+//   - closed: terminal in this draft — the skipped wrap-up is logged and
+//     the session is left untouched (fork-based delivery is a follow-up
+//     draft).
+//
+// A stuck in_review card (PR closed unmerged / issue left open) does NOT
+// fire the wave: waveComplete requires every task terminal, so the
+// planner surfaces such loose ends inside the wrap-up instead of the hub
+// papering over them. Abandoned tasks never block completion.
+//
+// At-most-once: the hub stamps the hub-owned WaveWrapUpAt metadata field
+// (sessions.Metadata) under a state.Update transaction BEFORE delivery,
+// so duplicate completion signals (webhook + poll overlap, late close
+// signals) and post-wrap-up transitions cannot re-trigger. The field
+// survives daemon flushes per the mergeHubMetadata hub-owned-fields
+// invariant (pkg/hub/ingest.go). Delivery runs on a request-detached
+// goroutine (the webhook/poll handler must not block on the daemon-wait
+// loop); waveWrapUpWG tracks the in-flight deliveries for tests.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+const (
+	// defaultWaveWrapUpWaitTimeout / defaultWaveWrapUpRetryEvery bound the
+	// wrap-up delivery's daemon-wait retry loop, mirroring the slackbot
+	// listener's /plan prompt-wait defaults.
+	defaultWaveWrapUpWaitTimeout = 2 * time.Minute
+	defaultWaveWrapUpRetryEvery  = 2 * time.Second
+)
+
+// waveComplete reports whether a planner wave has fully landed: EVERY task
+// is terminal (done or abandoned) with at least one done. Abandoned tasks
+// never block completion, and any non-terminal task — including a stuck
+// in_review card (PR closed unmerged / issue left open) — holds the wave
+// back: the planner surfaces such loose ends inside the wrap-up, and a
+// half-landed wave has nothing coherent to wrap up.
+func waveComplete(tasks []state.Task) bool {
+	done := false
+	for _, t := range tasks {
+		switch t.Status {
+		case state.TaskStatusDone:
+			done = true
+		case state.TaskStatusAbandoned:
+			// Never blocks the wave.
+		default:
+			return false
+		}
+	}
+	return done
+}
+
+// BuildWaveWrapUpPrompt constructs the wrap-up prompt injected into the
+// planner session when its wave completes (mirroring BuildWakeupPrompt,
+// pkg/hub/wakeup.go): it instructs the planner to verify the wave actually
+// merged (get_session_progress, issue #681), compare the outcome against
+// its own plan, triage [INFO] findings and loose ends into draft-only
+// follow-ups, and end with one concise close-out.
+func BuildWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Every task drafted in this session's wave has reached a terminal state. Wrap the wave up:\n\n")
+	if len(tasks) > 0 {
+		b.WriteString("Wave tasks:\n")
+		for _, t := range tasks {
+			ref := strings.TrimSpace(t.Repo)
+			if ref == "" && meta != nil {
+				ref = strings.TrimSpace(meta.Repo)
+			}
+			if t.ExternalRef != nil && t.ExternalRef.Number > 0 {
+				ref += "#" + strconv.Itoa(t.ExternalRef.Number)
+			}
+			fmt.Fprintf(&b, "- [%s] %s — %s\n", t.Status, ref, strings.TrimSpace(t.Title))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Instructions:\n")
+	fmt.Fprintf(&b, "1. Call the `get_session_progress` MCP tool for this session and verify that every submitted issue's PR actually merged into main (e.g. `gh pr view <n> --json state,mergedAt,baseRefName`). Investigate and surface any task marked done whose PR did not merge.\n")
+	b.WriteString("2. Compare the merged changes against the original plan you drafted in this session's transcript: state whether the wave satisfied the plan and note any deviations.\n")
+	b.WriteString("3. Triage `[INFO]` review findings and loose ends across the wave's PRs into follow-up issue drafts using `create_draft` / `update_draft`. These drafts are for human review ONLY — do NOT submit them yourself; issue submission stays on the user's submit path.\n")
+	b.WriteString("4. End your final message with one concise wrap-up summary of what landed; the existing planner turn-end notifier delivers it to the originating thread automatically.\n")
+	return b.String()
+}
+
+// maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
+// CAS-verified queued/solving/in_review → done transitions in
+// markTaskDoneForIssue and markTaskDoneForPR and on the draft → abandoned
+// transition in mcpAbandonDraft: when the transition completes
+// the planner's wave (waveComplete over TaskStore.ListTasks), it stamps the
+// at-most-once WaveWrapUpAt guard and delivers BuildWaveWrapUpPrompt to the
+// planner on a request-detached goroutine. No-op with the flag off
+// (cfg.TasksWaveWrapUp); every failure logs and returns.
+func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
+	if s == nil || s.tasks == nil || !s.tasksWaveWrapUp || s.state == nil {
+		return
+	}
+	plannerID := strings.TrimSpace(doneTask.PlannerSessionID)
+	if plannerID == "" {
+		return
+	}
+	tasks, err := s.tasks.ListTasks(ctx, plannerID)
+	if err != nil {
+		log.Printf("wave wrap-up: list tasks for planner %s: %v", plannerID, err)
+		return
+	}
+	if !waveComplete(tasks) {
+		// The wave is not complete (or a stuck in_review card holds it
+		// back): the planner surfaces loose ends inside the wrap-up, so
+		// this is a deliberate no-op, not a failure.
+		return
+	}
+	meta, err := s.loadMetadata(ctx, plannerID)
+	if err != nil {
+		log.Printf("wave wrap-up: load planner session %s: %v", plannerID, err)
+		return
+	}
+	switch {
+	case meta.Status == sessions.StatusClosed:
+		// Terminal in this draft: leave the session untouched; the
+		// skipped wrap-up is logged, and fork-based delivery is a
+		// follow-up draft.
+		log.Printf("wave wrap-up: planner %s is closed; skipping wrap-up delivery (fork-based delivery is a follow-up draft)", plannerID)
+		return
+	case meta.SessionKind.IsAutomated():
+		log.Printf("wave wrap-up: skipping automated session %s", plannerID)
+		return
+	case meta.Status == sessions.StatusStarting:
+		// Provisioning is still in flight; there is no daemon to prompt
+		// and no safe rejoin (the rejoin core 409s on starting).
+		log.Printf("wave wrap-up: planner %s is still provisioning; skipping wrap-up delivery", plannerID)
+		return
+	}
+	// At-most-once guard: stamp WaveWrapUpAt BEFORE delivery under the
+	// guarded read-modify-write Update, so concurrent duplicate completion
+	// signals (webhook + poll overlap, late close signals) and any later
+	// transition find the stamp already set and skip. A closed or automated
+	// row that raced in since the snapshot is refused here too.
+	stamped, err := s.state.Update(ctx, plannerID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status == sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+			return nil, nil
+		}
+		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
+		return existing, nil
+	})
+	if err != nil {
+		log.Printf("wave wrap-up: stamp planner %s: %v", plannerID, err)
+		return
+	}
+	if stamped == nil {
+		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", plannerID)
+		return
+	}
+	prompt := BuildWaveWrapUpPrompt(meta, tasks)
+	log.Printf("wave wrap-up: planner %s wave complete (%d tasks); delivering wrap-up prompt (status %s)", plannerID, len(tasks), meta.Status)
+	// Detach from the webhook/poll request: the daemon-wait retry loop may
+	// legitimately wait for the spawn window, and a canceled GitHub
+	// delivery must not poison it (the #743-review discipline).
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.waveWrapUpWaitTimeout)
+	s.waveWrapUpWG.Add(1)
+	go func() {
+		defer s.waveWrapUpWG.Done()
+		defer cancel()
+		s.deliverWaveWrapUp(wctx, plannerID, meta, prompt)
+	}()
+}
+
+// deliverWaveWrapUp delivers the wrap-up prompt with the
+// slackbot.Listener.waitForDaemonAndPrompt discipline: a paused planner is
+// resumed exactly once through the rejoin core (issue #631 auto-resume
+// discipline — a resume failure degrades to a logged skip, and a resumed
+// session never receives a duplicated prompt because the resume happens
+// before the retry loop, never inside it), then the prompt goes through
+// the internal dispatch surface (DispatchClient.PromptSession — in-process
+// for role=all parity, so the LocalSpawner E2E stays the k8s proxy). Only
+// StartupTransient errors retry, until the wait budget expires; anything
+// else fails fast so a delivered prompt is never duplicated and a terminal
+// session never burns the wait window. A pause that lands mid-delivery
+// (session_inactive/paused on dispatch) takes the same resume-once path so
+// the already-stamped wrap-up isn't forfeited on a resumable session.
+func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *sessions.Metadata, prompt string) {
+	// resumed records that this delivery has already gone through the
+	// resume path (the paused-snapshot resume above, or the
+	// pause-during-delivery resume below): the resume is at-most-once per
+	// delivery, so a session that keeps getting paused (or closes) cannot
+	// loop it.
+	resumed := false
+	if meta.Status == sessions.StatusPaused {
+		rejoined, err := s.rejoinSession(ctx, meta)
+		if err != nil {
+			// Degrade like the Slack auto-resume path (which falls back to
+			// the resume-link reply): the wave is stamped, the session is
+			// left paused, and the log line is the operator's signal.
+			log.Printf("wave wrap-up: resume of paused planner %s failed: %v (wrap-up undelivered; resume the session to retry manually)", id, err)
+			return
+		}
+		meta = rejoined
+		resumed = true
+	}
+	deadline := time.Now().Add(s.waveWrapUpWaitTimeout)
+	for {
+		err := s.Dispatch().PromptSession(ctx, id, prompt)
+		if err == nil {
+			log.Printf("wave wrap-up: delivered wrap-up prompt to planner %s", id)
+			return
+		}
+		var de *DispatchError
+		if !resumed && errors.As(err, &de) && de.Status == http.StatusConflict &&
+			de.Code == DispatchCodeSessionInactive && de.SessionStatus == string(sessions.StatusPaused) &&
+			time.Now().Before(deadline) {
+			// Paused during delivery: the planner was active at the
+			// maybeWaveWrapUp snapshot but an idle reaper or a human /pause
+			// landed before this dispatch reached the daemon. WaveWrapUpAt
+			// was stamped before delivery, so failing fast here would
+			// forfeit the wrap-up on a resumable session. Reload the fresh
+			// row and take the same resume-once-then-deliver path as the
+			// paused-snapshot case; a session closed (or unpaused) in the
+			// interim falls through to normal classification below.
+			fresh, ferr := s.loadMetadata(ctx, id)
+			if ferr == nil && fresh != nil && fresh.Status == sessions.StatusPaused {
+				rejoined, rerr := s.rejoinSession(ctx, fresh)
+				if rerr != nil {
+					log.Printf("wave wrap-up: resume of planner %s after pause-during-delivery failed: %v (wrap-up undelivered; resume the session to retry manually)", id, rerr)
+					return
+				}
+				resumed = true
+				meta = rejoined
+				log.Printf("wave wrap-up: planner %s paused during delivery; resumed and retrying", id)
+				continue
+			}
+		}
+		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				log.Printf("wave wrap-up: delivery to planner %s canceled: %v", id, ctx.Err())
+				return
+			case <-time.After(s.waveWrapUpRetryEvery):
+			}
+			continue
+		}
+		log.Printf("wave wrap-up: wrap-up prompt delivery to planner %s failed: %v", id, err)
+		return
+	}
+}

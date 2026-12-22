@@ -1,0 +1,627 @@
+package hub
+
+// Planner wave wrap-up tests (issue #778): the done transition fires the
+// wrap-up only when EVERY task the planner authored is terminal with at
+// least one done; abandoned tasks never block; a stuck in_review card holds
+// the wave back; the flag off is a zero-change no-op; active sessions get
+// the prompt through the internal dispatch path (with the daemon-wait
+// retry loop riding out transient failures); paused sessions resume-then-
+// deliver exactly once; closed sessions are skipped untouched; and the
+// hub-owned WaveWrapUpAt stamp keeps duplicate completion signals from
+// delivering twice.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// waveWrapDaemon is a fake pi-sessiond: it records every accepted prompt
+// and can fail the first N requests with 503 (exercising the delivery's
+// daemon-wait retry loop).
+type waveWrapDaemon struct {
+	mu        sync.Mutex
+	prompts   []string
+	failFirst int
+}
+
+func (d *waveWrapDaemon) handle(w http.ResponseWriter, r *http.Request) {
+	var cmd struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	d.mu.Lock()
+	fail := d.failFirst > 0
+	if fail {
+		d.failFirst--
+	}
+	d.mu.Unlock()
+	if fail {
+		http.Error(w, "daemon starting up", http.StatusServiceUnavailable)
+		return
+	}
+	d.mu.Lock()
+	d.prompts = append(d.prompts, cmd.Message)
+	d.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"success":true}`))
+}
+
+func (d *waveWrapDaemon) promptCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.prompts)
+}
+
+func (d *waveWrapDaemon) lastPrompt() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.prompts) == 0 {
+		return ""
+	}
+	return d.prompts[len(d.prompts)-1]
+}
+
+// waveWrapSpawner is a Spawner whose endpoints all point at the fake
+// daemon; Spawn marks the session running (the paused-resume path).
+type waveWrapSpawner struct {
+	mu       sync.Mutex
+	endpoint string
+	running  map[string]bool
+	spawns   int
+}
+
+func (s *waveWrapSpawner) Spawn(_ context.Context, spec SpawnSpec) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.spawns++
+	s.running[spec.SessionID] = true
+	return s.endpoint, nil
+}
+
+func (s *waveWrapSpawner) Endpoint(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running[id] {
+		return s.endpoint, true
+	}
+	return "", false
+}
+
+func (s *waveWrapSpawner) Running(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running[id]
+}
+
+func (s *waveWrapSpawner) spawnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.spawns
+}
+
+func (s *waveWrapSpawner) WaitExit(context.Context, string) {}
+func (s *waveWrapSpawner) Stop(_ context.Context, id string) error {
+	s.mu.Lock()
+	delete(s.running, id)
+	s.mu.Unlock()
+	return nil
+}
+func (s *waveWrapSpawner) CloseAll() error { return nil }
+
+// waveWrapFixture builds a task-lifecycle server with the wrap-up flag as
+// given, a planner session (sess-wave) at the status passed in, a fake
+// daemon spawner, and fast delivery timings.
+func waveWrapFixture(t *testing.T, flagOn bool, status sessions.Status) (*Server, *state.MemoryTaskStore, *waveWrapDaemon, *waveWrapSpawner) {
+	t.Helper()
+	srv, _, tasks := newTaskSubmitServer(t, nil)
+	srv.tasksWaveWrapUp = flagOn
+	srv.waveWrapUpWaitTimeout = 5 * time.Second
+	srv.waveWrapUpRetryEvery = 5 * time.Millisecond
+	daemon := &waveWrapDaemon{}
+	daemonSrv := httptest.NewServer(http.HandlerFunc(daemon.handle))
+	t.Cleanup(daemonSrv.Close)
+	sp := &waveWrapSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+	if status == sessions.StatusActive || status == sessions.StatusNeedsAttention {
+		// Active sessions have a live sandbox: the prompt path resolves the
+		// endpoint directly (no resume needed). Paused fixtures stay un-
+		// running so the resume path goes through Spawn.
+		sp.running["sess-wave"] = true
+	}
+	srv.spawner = sp
+	meta := sessions.Metadata{
+		SessionID:   "sess-wave",
+		SessionKind: sessions.KindPlanner,
+		Status:      status,
+		Repo:        "o/r",
+	}
+	// state.Save writes through to the store and keeps the index in sync.
+	if err := srv.state.Save(context.Background(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	return srv, tasks, daemon, sp
+}
+
+// seedWaveTask creates a task for the planner session at the given status
+// with an ExternalRef on issue `number` of o/r.
+func seedWaveTask(t *testing.T, tasks *state.MemoryTaskStore, id string, number int, status state.TaskStatus) {
+	t.Helper()
+	task := seedTaskRow(t, tasks, id, "sess-wave", "Task "+id, "body")
+	if _, err := tasks.UpdateTask(context.Background(), task.ID, func(cur *state.Task) (*state.Task, error) {
+		cur.Status = status
+		cur.ExternalRef = &state.TaskExternalRef{
+			Provider: taskSubmitExternalProvider,
+			Number:   number,
+			URL:      "https://github.com/o/r/issues/" + strconv.Itoa(number),
+		}
+		return cur, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitWaveWrapUps blocks until every in-flight wrap-up delivery goroutine
+// has finished (or the generous test deadline expires).
+func waitWaveWrapUps(t *testing.T, srv *Server) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		srv.waveWrapUpWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for wave wrap-up deliveries")
+	}
+}
+
+func loadWaveMeta(t *testing.T, srv *Server) *sessions.Metadata {
+	t.Helper()
+	meta, err := srv.state.Get(context.Background(), "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta
+}
+
+// TestWaveWrapFiresOnlyWhenEveryWaveTaskIsTerminal: completing one task of
+// a two-task wave delivers nothing; completing the last task delivers the
+// wrap-up prompt exactly once (active delivery through the internal
+// dispatch path), and stamps WaveWrapUpAt.
+func TestWaveWrapFiresOnlyWhenEveryWaveTaskIsTerminal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-wave-1", 1, state.TaskStatusSolving)
+	seedWaveTask(t, tasks, "task-wave-2", 2, state.TaskStatusSolving)
+
+	// First close: task 1 done, but task 2 is still solving — no wrap-up.
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	if got := lifecycleStatus(t, tasks, "task-wave-1"); got != state.TaskStatusDone {
+		t.Fatalf("task-wave-1 status = %q, want done", got)
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 while the wave is incomplete", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty while the wave is incomplete", meta.WaveWrapUpAt)
+	}
+
+	// Second close completes the wave: exactly one wrap-up prompt lands.
+	srv.markTaskDoneForIssue(ctx, "o/r", 2, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 on wave completion", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, "get_session_progress") || !strings.Contains(p, "create_draft") {
+		t.Fatalf("wrap-up prompt missing required instructions: %q", p)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty after wrap-up delivery")
+	}
+}
+
+// TestWaveWrapAbandonedNeverBlocks: a wave whose only other task was
+// abandoned completes on the first done transition.
+func TestWaveWrapAbandonedNeverBlocks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-ab-live", 1, state.TaskStatusSolving)
+	seedWaveTask(t, tasks, "task-ab-dead", 2, state.TaskStatusAbandoned)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (abandoned task must not block the wave)", n)
+	}
+}
+
+// TestWaveWrapStuckInReviewHoldsWave: a PR closed unmerged leaves the task
+// in in_review; the wave does NOT fire and the planner surfaces the loose
+// end inside the wrap-up.
+func TestWaveWrapStuckInReviewHoldsWave(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-ir-1", 1, state.TaskStatusSolving)
+	seedWaveTask(t, tasks, "task-ir-2", 2, state.TaskStatusInReview)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 while a task is stuck in in_review", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty while the wave is incomplete", meta.WaveWrapUpAt)
+	}
+}
+
+// TestWaveWrapFlagOffIsNoOp: with the flag off (the default), a completed
+// wave changes nothing — no prompt, no stamp.
+func TestWaveWrapFlagOffIsNoOp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, false, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-off-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 with the flag off", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty with the flag off", meta.WaveWrapUpAt)
+	}
+}
+
+// TestWaveWrapPausedResumesThenDelivers: a paused planner is resumed
+// exactly once through the rejoin core, then receives the prompt — no
+// duplicated prompt after the resume.
+func TestWaveWrapPausedResumesThenDelivers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusPaused)
+	seedWaveTask(t, tasks, "task-p-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 after resume-then-deliver", n)
+	}
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want exactly 1 (resume exactly once)", n)
+	}
+	meta := loadWaveMeta(t, srv)
+	if meta.Status != sessions.StatusActive {
+		t.Fatalf("session status = %q after resume, want active", meta.Status)
+	}
+	if meta.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty after paused wrap-up delivery")
+	}
+}
+
+// TestWaveWrapPausedResumeFailureDegrades: when the rejoin fails, the
+// wrap-up degrades to a logged skip — the session is left paused and no
+// prompt is delivered (the operator resume-link fallback).
+func TestWaveWrapPausedResumeFailureDegrades(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusPaused)
+	// A paused planner whose rejoin fails (Spawn refused) degrades to a
+	// logged skip: the session stays paused, untouched, no prompt lands.
+	srv.spawner = &waveWrapSpawnFailSpawner{inner: srv.spawner.(*waveWrapSpawner)}
+	seedWaveTask(t, tasks, "task-pf-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 when the resume fails", n)
+	}
+	if m := loadWaveMeta(t, srv); m.Status != sessions.StatusPaused {
+		t.Fatalf("session status = %q after failed resume, want paused (untouched)", m.Status)
+	}
+}
+
+// waveWrapSpawnFailSpawner refuses Spawn (the rejoin fails), delegating
+// the read-only lookups to the inner spawner.
+type waveWrapSpawnFailSpawner struct{ inner *waveWrapSpawner }
+
+func (s *waveWrapSpawnFailSpawner) Spawn(context.Context, SpawnSpec) (string, error) {
+	return "", http.ErrServerClosed
+}
+func (s *waveWrapSpawnFailSpawner) Endpoint(id string) (string, bool) { return s.inner.Endpoint(id) }
+func (s *waveWrapSpawnFailSpawner) Running(id string) bool            { return s.inner.Running(id) }
+func (s *waveWrapSpawnFailSpawner) WaitExit(context.Context, string)  {}
+func (s *waveWrapSpawnFailSpawner) Stop(context.Context, string) error {
+	return s.inner.Stop(context.Background(), "")
+}
+func (s *waveWrapSpawnFailSpawner) CloseAll() error { return nil }
+
+// TestWaveWrapClosedSessionSkipped: a closed planner is terminal in this
+// draft — the wrap-up is skipped, the session untouched, no stamp.
+func TestWaveWrapClosedSessionSkipped(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
+	seedWaveTask(t, tasks, "task-c-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 for a closed planner", n)
+	}
+	if n := sp.spawnCount(); n != 0 {
+		t.Fatalf("spawner spawns = %d, want 0 for a closed planner", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" || meta.Status != sessions.StatusClosed {
+		t.Fatalf("closed planner mutated: WaveWrapUpAt=%q status=%q", meta.WaveWrapUpAt, meta.Status)
+	}
+}
+
+// TestWaveWrapAtMostOnceUnderDuplicateSignals: after the wrap-up lands, a
+// duplicate completion signal (a repeat close — CAS no-op — plus a direct
+// re-entry simulating a webhook + poll overlap that both observed the
+// final transition) must not deliver a second prompt.
+func TestWaveWrapAtMostOnceUnderDuplicateSignals(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-dup-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 after the first completion", n)
+	}
+
+	// Duplicate close signal: the CAS guard makes it a no-op before the
+	// hook even runs.
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	// Late/overlapping completion signal that bypasses the CAS: direct
+	// hook re-entry with the already-done task.
+	done := getTaskPtr(t, tasks, "task-dup-1")
+	srv.maybeWaveWrapUp(ctx, done)
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want still 1 (WaveWrapUpAt must block re-delivery)", n)
+	}
+}
+
+// TestWaveWrapConcurrentCompletionSignalsStampOnce: two goroutines racing
+// the hook on the same completed wave (webhook + poll overlap) deliver the
+// prompt exactly once — the state.Update stamp is the guard.
+func TestWaveWrapConcurrentCompletionSignalsStampOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-race-1", 1, state.TaskStatusDone)
+	task := getTaskPtr(t, tasks, "task-race-1")
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.maybeWaveWrapUp(ctx, task)
+		}()
+	}
+	wg.Wait()
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 under concurrent completion signals", n)
+	}
+}
+
+// TestWaveWrapDeliveryRetriesTransientFailures: the daemon-wait retry loop
+// rides out transient (503) daemon failures until one succeeds — the
+// prompt lands exactly once.
+func TestWaveWrapDeliveryRetriesTransientFailures(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	daemon.failFirst = 2
+	seedWaveTask(t, tasks, "task-retry-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 after transient retries", n)
+	}
+}
+
+// TestWaveWrapPRMergeCompletionAlsoFires: the merged-PR half of the
+// lifecycle fires the hook too (a merged PR advancing the last task).
+func TestWaveWrapPRMergeCompletionAlsoFires(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-pr-1", 1, state.TaskStatusInReview)
+
+	ok := srv.markTaskDoneForPR(ctx, "o/r", 1, &PullInfo{Number: 1, Merged: true})
+	if !ok {
+		t.Fatal("markTaskDoneForPR reported a transient failure")
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 on merged-PR wave completion", n)
+	}
+}
+
+// TestWaveWrapAbandonDraftCompletesWave: the last unsubmitted draft is
+// abandoned via abandon_draft (the only producer of TaskStatusAbandoned)
+// after its sibling already merged — the wave becomes fully terminal on
+// that seam, and the wrap-up must fire there too (no later done transition
+// would ever run the tasklifecycle.go hook).
+func TestWaveWrapAbandonDraftCompletesWave(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-ad-done", 1, state.TaskStatusDone)
+	seedWaveTask(t, tasks, "task-ad-draft", 2, state.TaskStatusDraft)
+
+	tok := &MCPToken{ID: "test-abandon", SessionOwnerID: "sess-wave", Repos: []string{"o/r"}}
+	args, err := json.Marshal(map[string]any{"task_id": "task-ad-draft"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := srv.mcpAbandonDraft(ctx, tok, args)
+	if res.IsError {
+		t.Fatalf("abandon_draft failed: %+v", res)
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (abandon_draft completing the wave must fire the wrap-up)", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty after an abandon-completed wrap-up")
+	}
+}
+
+// TestWaveWrapAbandonDraftIncompleteWaveDoesNotFire: abandoning a draft
+// while another task is still solving leaves the wave incomplete — no
+// prompt and no stamp until the wave actually completes.
+func TestWaveWrapAbandonDraftIncompleteWaveDoesNotFire(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-ai-live", 1, state.TaskStatusSolving)
+	seedWaveTask(t, tasks, "task-ai-draft", 2, state.TaskStatusDraft)
+
+	tok := &MCPToken{ID: "test-abandon", SessionOwnerID: "sess-wave", Repos: []string{"o/r"}}
+	args, err := json.Marshal(map[string]any{"task_id": "task-ai-draft"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := srv.mcpAbandonDraft(ctx, tok, args); res.IsError {
+		t.Fatalf("abandon_draft failed: %+v", res)
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 while a task is still solving", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty while the wave is incomplete", meta.WaveWrapUpAt)
+	}
+}
+
+// TestWaveWrapPauseDuringDeliveryResumesAndDelivers: a planner active at
+// snapshot time but paused (idle reaper or a human /pause) before the
+// dispatch reaches the daemon answers 409 session_inactive/paused; the
+// delivery reloads the row, resumes exactly once, and delivers — the
+// already-stamped wrap-up is not forfeited on a resumable session.
+func TestWaveWrapPauseDuringDeliveryResumesAndDelivers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-pd-1", 1, state.TaskStatusSolving)
+
+	// Snapshot as maybeWaveWrapUp would take it: active planner + tasks.
+	snapshot, err := srv.loadMetadata(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasksList, err := srv.tasks.ListTasks(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := BuildWaveWrapUpPrompt(snapshot, tasksList)
+
+	// The planner pauses between the snapshot and the dispatch (status
+	// flipped and the sandbox reaped) — the pre-stamp snapshot in the
+	// caller still says active.
+	if _, err := srv.state.Update(ctx, "sess-wave", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+		m.Status = sessions.StatusPaused
+		return m, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sp.Stop(ctx, "sess-wave")
+
+	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (pause-during-delivery must resume-then-deliver)", n)
+	}
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want exactly 1 (resume exactly once)", n)
+	}
+	if m := loadWaveMeta(t, srv); m.Status != sessions.StatusActive {
+		t.Fatalf("session status = %q after mid-delivery resume, want active", m.Status)
+	}
+}
+
+// TestWaveCompleteTable pins the waveComplete predicate directly.
+func TestWaveCompleteTable(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		tasks []state.Task
+		want  bool
+	}{
+		{"empty", nil, false},
+		{"single done", []state.Task{{Status: state.TaskStatusDone}}, true},
+		{"done + abandoned", []state.Task{{Status: state.TaskStatusDone}, {Status: state.TaskStatusAbandoned}}, true},
+		{"all abandoned", []state.Task{{Status: state.TaskStatusAbandoned}}, false},
+		{"done + in_review", []state.Task{{Status: state.TaskStatusDone}, {Status: state.TaskStatusInReview}}, false},
+		{"done + solving", []state.Task{{Status: state.TaskStatusDone}, {Status: state.TaskStatusSolving}}, false},
+		{"done + draft", []state.Task{{Status: state.TaskStatusDone}, {Status: state.TaskStatusDraft}}, false},
+	}
+	for _, c := range cases {
+		if got := waveComplete(c.tasks); got != c.want {
+			t.Errorf("waveComplete(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestBuildWaveWrapUpPromptContent pins the prompt's required guidance:
+// the wave task list, the get_session_progress verification step, the
+// draft-only follow-up rule (never auto-submit), and the concise close-out.
+func TestBuildWaveWrapUpPromptContent(t *testing.T) {
+	t.Parallel()
+	meta := &sessions.Metadata{SessionID: "sess-wave", Repo: "o/r"}
+	tasks := []state.Task{
+		{Repo: "o/r", Title: "Add retries", Status: state.TaskStatusDone, ExternalRef: &state.TaskExternalRef{Number: 3}},
+		{Repo: "", Title: "Docs pass", Status: state.TaskStatusAbandoned},
+	}
+	prompt := BuildWaveWrapUpPrompt(meta, tasks)
+	for _, want := range []string{
+		"o/r#3", "Add retries", "[done]", "[abandoned]", "Docs pass",
+		"get_session_progress", "merged into main",
+		"create_draft", "update_draft", "human review", "do NOT submit",
+		"concise wrap-up",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("wrap-up prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+// TestMergeHubMetadataPreservesWaveWrapUpAt pins the ingest invariant
+// (issue #778, requirement 5): a daemon flush never carries the hub-owned
+// WaveWrapUpAt stamp, so mergeHubMetadata must keep it — otherwise a flush
+// would clear the at-most-once guard and let a duplicate completion signal
+// re-trigger the wrap-up.
+func TestMergeHubMetadataPreservesWaveWrapUpAt(t *testing.T) {
+	t.Parallel()
+	existing := &sessions.Metadata{SessionID: "sess-wave", WaveWrapUpAt: "2026-01-01T00:00:00Z"}
+	incoming := &sessions.Metadata{SessionID: "sess-wave"}
+	mergeHubMetadata(incoming, existing, false)
+	if incoming.WaveWrapUpAt != existing.WaveWrapUpAt {
+		t.Fatalf("WaveWrapUpAt = %q after merge, want %q preserved", incoming.WaveWrapUpAt, existing.WaveWrapUpAt)
+	}
+}
