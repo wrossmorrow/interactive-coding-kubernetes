@@ -234,3 +234,113 @@ func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Me
 		log.Printf("job ingest: enrich job %s for session %s: %v", job.ID, sessionID, uerr)
 	}
 }
+
+// ---------- Board run-set reads (issue #796, Phase 2.2) ----------
+
+// jobStoreRunsLimit bounds the JobStore scan the board watcher performs for
+// one merge commit's run set (ListJobsByRepo requires a positive limit; the
+// window comfortably covers the per-commit push runs a board card renders).
+const jobStoreRunsLimit = 500
+
+// jobStoreActionsRuns resolves the board's run-set view for one commit's
+// head SHA from the JobStore (issue #796): when a GitHub Actions job row for
+// the repo carries the SHA, the watcher can render the card's main-build
+// state without a FetchActionsRuns REST poll. It reports ok=false when the
+// JobStore is unconfigured (dev/local mode), the store errors, or no row for
+// the repo covers the SHA — every miss falls open to the REST poller so
+// repos without webhook coverage keep their existing behavior.
+func (w *TaskWatcher) jobStoreActionsRuns(ctx context.Context, repo, sha string) ([]ActionsRunInfo, bool) {
+	if w == nil || w.hub == nil || w.hub.jobs == nil {
+		return nil, false
+	}
+	jobs, err := w.hub.jobs.ListJobsByRepo(ctx, repo, jobStoreRunsLimit)
+	if err != nil {
+		log.Printf("board: JobStore run lookup %s#%s: %v; falling back to REST", repo, sha, err)
+		return nil, false
+	}
+	return jobRunsForSHA(jobs, sha)
+}
+
+// jobRunsForSHA projects JobStore rows into the board's []ActionsRunInfo
+// view of the runs on sha (case-insensitive HeadSHA match), or ok=false when
+// no row covers it. GitHub Actions reuses one run_id across re-runs while
+// incrementing run_attempt, so each run contributes only its highest-attempt
+// row — mirroring the REST list, where a re-run replaces the earlier record.
+func jobRunsForSHA(jobs []state.Job, sha string) ([]ActionsRunInfo, bool) {
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if sha == "" {
+		return nil, false
+	}
+	out := make([]ActionsRunInfo, 0, len(jobs))
+	idxOf := map[string]int{}     // run id → index into out
+	attemptOf := map[string]int{} // run id → highest attempt seen
+	for _, j := range jobs {
+		ref := j.ExternalRef
+		if ref == nil || ref.Provider != string(state.JobProviderGitHubActions) {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(ref.HeadSHA)) != sha {
+			continue
+		}
+		runID := strings.TrimSpace(ref.RunID)
+		if runID == "" {
+			continue
+		}
+		workflow := strings.TrimSpace(ref.Workflow)
+		info := ActionsRunInfo{
+			Status:     jobRunBoardStatus(j.Status),
+			Conclusion: jobRunBoardConclusion(j.Status),
+			HTMLURL:    strings.TrimSpace(ref.URL),
+			CreatedAt:  j.CreatedAt.UTC().Format(time.RFC3339),
+		}
+		if strings.Contains(workflow, "/") {
+			info.Path = workflow
+		} else {
+			info.Name = workflow
+		}
+		if idx, seen := idxOf[runID]; seen {
+			if j.ExternalRef.Attempt >= attemptOf[runID] {
+				out[idx] = info // a newer (or equal) attempt supersedes the row
+				attemptOf[runID] = j.ExternalRef.Attempt
+			}
+			continue
+		}
+		idxOf[runID] = len(out)
+		attemptOf[runID] = j.ExternalRef.Attempt
+		out = append(out, info)
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// jobRunBoardStatus maps a Job lifecycle status onto the GitHub Actions run
+// status vocabulary the board's aggregatePushRuns consumes.
+func jobRunBoardStatus(s state.JobStatus) string {
+	switch s {
+	case state.JobStatusRunning:
+		return "in_progress"
+	case state.JobStatusSucceeded, state.JobStatusFailed, state.JobStatusCancelled:
+		return "completed"
+	default: // queued
+		return "queued"
+	}
+}
+
+// jobRunBoardConclusion maps a terminal Job status onto the run conclusion
+// vocabulary (failingRunConclusion). Non-terminal statuses carry no
+// conclusion — the stored verdict/conclusion field is execution metadata,
+// not the run's own conclusion.
+func jobRunBoardConclusion(s state.JobStatus) string {
+	switch s {
+	case state.JobStatusSucceeded:
+		return "success"
+	case state.JobStatusFailed:
+		return "failure"
+	case state.JobStatusCancelled:
+		return "cancelled"
+	default:
+		return ""
+	}
+}

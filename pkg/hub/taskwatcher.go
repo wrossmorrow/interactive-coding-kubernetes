@@ -1290,6 +1290,21 @@ func (w *TaskWatcher) getChecks(repo string, sha string) []CheckRunInfo {
 }
 
 func (w *TaskWatcher) fetchActionsRuns(ctx context.Context, repo string, sha string) bool {
+	// Issue #796: when the JobStore holds run rows for this commit, it is the
+	// authoritative run set — skip the FetchActionsRuns REST poll entirely
+	// (quota-preserving). Webhook write-through entries already cached for the
+	// key are merged rather than clobbered; commits with no JobStore coverage
+	// fall through to the REST poller unchanged.
+	if runs, ok := w.jobStoreActionsRuns(ctx, repo, sha); ok {
+		key2 := fmt.Sprintf("%s#%s", repo, sha)
+		w.mu.Lock()
+		merged := mergeBoardRuns(w.runsData[key2], runs)
+		changed := !jsonDeepEqual(w.runsData[key2], merged)
+		w.runsData[key2] = merged
+		w.runsFetched[key2] = true
+		w.mu.Unlock()
+		return changed
+	}
 	key := "runs:" + repo + "#" + sha
 	w.mu.Lock()
 	etag := w.etags[key]

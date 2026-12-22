@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
+  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskJobs = null, repoJobs = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -527,6 +527,21 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       const spec = typeof resolveTasks === "function" ? resolveTasks(url) : resolveTasks;
       if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "not found" }) };
       return ok({ tasks: Array.isArray(spec) ? spec : [] });
+    }
+    // Issue #796: JobStore execution-history read surfaces. GET
+    // /api/tasks/{id}/jobs returns the armed per-task rows and GET
+    // /api/jobs?repo= the armed repo rows ([] when unset, so boards render
+    // unchanged); "404" arms the repo-scope refusal on /api/jobs.
+    if (/^\/api\/tasks\/[^/]+\/jobs$/.test(url.split("?")[0]) && method === "GET") {
+      const tid = decodeURIComponent(url.split("?")[0].split("/")[3]);
+      const spec = typeof taskJobs === "function" ? taskJobs(tid, url) : taskJobs;
+      if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "not found" }) };
+      return ok({ jobs: Array.isArray(spec) ? spec : [] });
+    }
+    if (url.split("?")[0] === "/api/jobs" && method === "GET") {
+      const spec = typeof repoJobs === "function" ? repoJobs(url) : repoJobs;
+      if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "not found" }) };
+      return ok({ jobs: Array.isArray(spec) ? spec : [] });
     }
     // Issue #699: TaskStore-backed submit surface. GET tasks returns the
     // armed plannerTasks rows ([] when unset, so legacy tests keep falling
@@ -3038,6 +3053,101 @@ test("card detail lists planner tasks with status, external_ref, and dimmed aban
   const abandoned = findChildrenByClass(box, "abandoned");
   assert.equal(abandoned.length, 1, "exactly one dimmed row");
   assert.ok(textTree(abandoned[0]).includes("Dropped task"), "the abandoned row is the dropped task");
+});
+
+// Issue #796 (Phase 2.2): the Factory card detail renders the JobStore
+// execution history for the card's task via GET /api/tasks/{id}/jobs —
+// sessions stay the telemetry source; the ledger only adds run history.
+test("card detail renders JobStore execution history for the card's task", async () => {
+  const jobs = [
+    { id: "j1", repo: "owner/repo", task_id: "t1", kind: "solve", status: "succeeded", conclusion: "success", summary: "shipped", created_at: "2025-01-02T01:00:00Z", updated_at: "2025-01-02T02:00:00Z",
+      external_ref: { provider: "github_actions", run_id: "10", attempt: 1, workflow: ".github/workflows/agent-solve.yml", url: "https://github.com/owner/repo/actions/runs/10" } },
+    { id: "j2", repo: "owner/repo", task_id: "t1", kind: "review", status: "failed", conclusion: "failure", summary: "verdict: REQUEST_CHANGES", created_at: "2025-01-02T03:00:00Z", updated_at: "2025-01-02T04:00:00Z",
+      external_ref: { provider: "github_actions", run_id: "11", attempt: 2, workflow: ".github/workflows/agent-review.yml" } },
+  ];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "in_review", title: "Wire the chip", external_ref: { provider: "github", number: 7, pr_number: 11 } }],
+    taskJobs: jobs,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail-jobs").length === 1, { what: "job history section" });
+  // The per-task read settles and repaints the section in place.
+  await waitFor(() => {
+    const b = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+    return b && textTree(b).includes("succeeded");
+  }, { what: "ledger rows painted" });
+  const box = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+  const text = textTree(box);
+  assert.ok(text.includes("execution history"), "section heading");
+  assert.ok(text.includes("succeeded") && text.includes("failed"), `statuses listed, got: ${text}`);
+  assert.ok(text.includes("solve") && text.includes("review"), `kinds listed, got: ${text}`);
+  assert.ok(text.includes("agent-solve.yml") && text.includes("agent-review.yml"), `workflow basenames shown, got: ${text}`);
+  assert.ok(text.includes("verdict: REQUEST_CHANGES"), `summary shown, got: ${text}`);
+  assert.equal(findChildrenByClass(box, "card-detail-jobs-row").length, 2, "one row per ledger entry");
+  const jobCall = env.calls.find((c) => c.url.split("?")[0] === "/api/tasks/t1/jobs" && c.method === "GET");
+  assert.ok(jobCall, "the per-task jobs read fired for the card's task id");
+});
+
+// Issue #796: an empty ledger renders an explicit "no recorded runs" line —
+// the surface answers honestly instead of hiding (the detail is opt-in).
+test("card detail shows the empty ledger state for a task without jobs", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "solving", title: "Wire the chip" }],
+    taskJobs: [],
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => {
+    const b = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+    return b && textTree(b).includes("no recorded runs");
+  }, { what: "empty ledger state" });
+  const box = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+  assert.ok(textTree(box).includes("no recorded runs"), `empty state shown, got: ${textTree(box)}`);
+});
+
+// Issue #796: the Flow run-count badge prefers the JobStore ledger — when
+// rows cover the card's task the badge counts executions, not sessions.
+test("flow run badge counts JobStore executions when the ledger covers the task", async () => {
+  const jobs = [
+    { id: "j1", repo: "owner/repo", task_id: "t1", kind: "solve", status: "succeeded", created_at: "2025-01-02T01:00:00Z", updated_at: "2025-01-02T02:00:00Z" },
+    { id: "j2", repo: "owner/repo", task_id: "t1", kind: "review", status: "failed", created_at: "2025-01-02T03:00:00Z", updated_at: "2025-01-02T04:00:00Z" },
+  ];
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "in_review", title: "Wire the chip", external_ref: { provider: "github", number: 7, pr_number: 11 } }],
+    repoJobs: jobs,
+  });
+  await waitFor(
+    () => flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:7" && textTree(n).includes("2 runs")),
+    { what: "JobStore-backed run badge" },
+  );
+  const repoCall = env.calls.find((c) => c.url.split("?")[0] === "/api/jobs" && c.method === "GET");
+  assert.ok(repoCall, "the repo-scoped jobs read fired");
+  assert.ok(repoCall.url.includes("repo=owner%2Frepo") || repoCall.url.includes("repo=owner/repo"), "repo-qualified read");
+});
+
+// Issue #796: an empty (or unconfigured) ledger keeps the legacy
+// session-derived badge — JobStore counts are additive, never a regression
+// of the fallback surface.
+test("flow run badge falls back to session-derived counts without ledger rows", async () => {
+  const env = await bootApp({
+    storedView: "flow",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "solving", title: "Wire the chip" }],
+    repoJobs: [],
+  });
+  await waitFor(() => flowNodeEls(env).some((n) => n.getAttribute("data-node-id") === "issue:7"), { what: "issue node" });
+  await waitFor(() => env.calls.some((c) => c.url.split("?")[0] === "/api/jobs"), { what: "jobs read" });
+  await new Promise((r) => setTimeout(r, 30)); // let the settle repaint land
+  const issueNode = flowNodeEls(env).find((n) => n.getAttribute("data-node-id") === "issue:7");
+  const badges = findChildrenByClass(issueNode, "flow-node-badge");
+  assert.ok(badges.every((b) => !/\d+ runs/.test(b.textContent)), `no ledger-backed run count, got: ${badges.map((b) => b.textContent).join(",")}`);
 });
 
 test("flow view renders a task chip on the issue node only, never on PR nodes (issues #734/#751)", async () => {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -342,5 +343,132 @@ func TestAutoRerunExistingClaimSkips(t *testing.T) {
 	meta := readRerunStoredMetadata(t, store, rerunSessionID)
 	if meta.AutoRerunAt != claim {
 		t.Fatalf("AutoRerunAt claim not preserved: got %q, want %q", meta.AutoRerunAt, claim)
+	}
+}
+
+// ---------- JobStore-first run lookups (issue #796) ----------
+
+// newAutoRerunServerWithJobs is newAutoRerunServer with a configured JobStore:
+// the auto-rerun evaluation reads run status/conclusion/attempt from the
+// hub-owned ledger instead of the GitHub Actions REST lookup.
+func newAutoRerunServerWithJobs(t *testing.T, baseURL string, kinds []string, maxAttempts int, jobs state.JobStore) (*hub.Server, sessions.Store) {
+	t.Helper()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:                  store,
+		ArchiveSinkToken:       rerunArchiveSink,
+		GitHubAPIBaseURL:       baseURL,
+		GitHubAppTokenProvider: rerunTokenProvider{token: "app-token"},
+		AutoRerunKinds:         kinds,
+		AutoRerunMaxAttempts:   maxAttempts,
+		Jobs:                   jobs,
+	})
+	return srv, store
+}
+
+// seedJobRow creates one JobStore row for the auto-rerun run.
+func seedJobRow(t *testing.T, jobs state.JobStore, status state.JobStatus, attempt int) {
+	t.Helper()
+	if _, err := jobs.CreateJob(context.Background(), &state.Job{
+		Repo:   rerunRepo,
+		Kind:   state.JobKindReview,
+		Status: status,
+		ExternalRef: &state.JobExternalRef{
+			Provider: string(state.JobProviderGitHubActions),
+			RunID:    rerunRunID,
+			Attempt:  attempt,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// noAutoRerunRunLookup asserts the fake GitHub never saw the REST run-status
+// GET — the JobStore answered the evaluation instead.
+func noAutoRerunRunLookup(t *testing.T, gh *fakeGitHub) {
+	t.Helper()
+	for _, r := range gh.recorded() {
+		if r.Method == http.MethodGet && r.Path == rerunRunPath {
+			t.Fatalf("unexpected REST run lookup %s despite JobStore coverage", r.Path)
+		}
+	}
+}
+
+// TestAutoRerunJobStoreSkipsRunLookup: with a failed JobStore row for the
+// run, the rerun fires straight from the ledger — no REST run-status GET.
+func TestAutoRerunJobStoreSkipsRunLookup(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	jobs := state.NewMemoryJobStore()
+	seedJobRow(t, jobs, state.JobStatusFailed, 1)
+	srv, store := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+
+	if !waitForAutoRerunRequest(t, gh, http.MethodPost, rerunRerunPath) {
+		t.Fatal("no rerun POST issued for a JobStore-failed review archive")
+	}
+	noAutoRerunRunLookup(t, gh)
+	meta := readRerunStoredMetadata(t, store, rerunSessionID)
+	if meta.AutoRerunAt == "" {
+		t.Fatalf("AutoRerunAt claim not recorded: %+v", meta)
+	}
+}
+
+// TestAutoRerunJobStoreCancelledSkips: a cancelled JobStore row is not a hard
+// failure — no rerun, and still no REST lookup.
+func TestAutoRerunJobStoreCancelledSkips(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	jobs := state.NewMemoryJobStore()
+	seedJobRow(t, jobs, state.JobStatusCancelled, 1)
+	srv, _ := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+	noAutoRerunRequest(t, gh)
+	noAutoRerunRunLookup(t, gh)
+}
+
+// TestAutoRerunJobStoreAttemptCap: the JobStore's latest attempt counts
+// against the cap exactly like GitHub's run_attempt did.
+func TestAutoRerunJobStoreAttemptCap(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	jobs := state.NewMemoryJobStore()
+	seedJobRow(t, jobs, state.JobStatusFailed, 2) // already at the 2-attempt cap
+	srv, _ := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+	noAutoRerunRequest(t, gh)
+	noAutoRerunRunLookup(t, gh)
+}
+
+// TestAutoRerunJobStoreMissFallsBackToREST: with a configured JobStore that
+// has no row for the run (uncovered repo), the REST run lookup stays the
+// fail-open authority and the rerun fires from it.
+func TestAutoRerunJobStoreMissFallsBackToREST(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{GETBodies: map[string]any{
+		"GET " + rerunRunPath: map[string]any{"status": "completed", "run_attempt": 1},
+	}}
+	jobs := state.NewMemoryJobStore() // configured, but empty for this run
+	srv, store := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+
+	if !waitForAutoRerunRequest(t, gh, http.MethodPost, rerunRerunPath) {
+		t.Fatal("no rerun POST issued via the REST fallback path")
+	}
+	sawRunLookup := false
+	for _, r := range gh.recorded() {
+		if r.Method == http.MethodGet && r.Path == rerunRunPath {
+			sawRunLookup = true
+		}
+	}
+	if !sawRunLookup {
+		t.Fatal("REST run lookup missing on the JobStore-miss fallback path")
+	}
+	meta := readRerunStoredMetadata(t, store, rerunSessionID)
+	if meta.AutoRerunAt == "" {
+		t.Fatalf("AutoRerunAt claim not recorded: %+v", meta)
 	}
 }

@@ -44,6 +44,8 @@ func TestRoutePolicyDeclarationTable(t *testing.T) {
 		"GET /api/board/workflow-dispatch-target":     policyRepoRead,
 		"POST /api/board/workflow-dispatches":         policyRepoWrite,
 		"GET /api/tasks/resolve":                      policyRepoRead,
+		"GET /api/tasks/{id}/jobs":                    policyRepoRead,
+		"GET /api/jobs":                               policyRepoRead,
 		"POST /api/sessions":                          policyRepoWrite,
 		"GET /api/sessions/{id}":                      policyRepoRead,
 		"GET /api/sessions/{id}/transcript":           policyRepoRead,
