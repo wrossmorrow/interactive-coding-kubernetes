@@ -557,11 +557,10 @@ func TestSlackMrkdwnInjectionEscaped(t *testing.T) {
 	if !strings.Contains(bodies[0], "deny&lt;here&gt;&amp;more") {
 		t.Errorf("egress body missing escaped reason: %s", bodies[0])
 	}
-	if !strings.Contains(bodies[0], "o/&lt;@U123&gt;") {
-		t.Errorf("egress body missing escaped repo: %s", bodies[0])
-	}
-	if !strings.Contains(bodies[0], "*Session:* &lt;!channel&gt;") {
-		t.Errorf("egress body missing escaped session id: %s", bodies[0])
+	// The compact egress line (issue #784) carries no *Repo:*/*Session:*
+	// field lines, so those values never reach the mrkdwn at all.
+	if strings.Contains(bodies[0], "*Repo:*") || strings.Contains(bodies[0], "*Session:*") {
+		t.Errorf("egress body must not carry field lines: %s", bodies[0])
 	}
 	if !strings.Contains(bodies[1], "v&lt;!channel&gt; &lt;@U123&gt;") {
 		t.Errorf("deployment body missing escaped tag/environment: %s", bodies[1])
@@ -765,7 +764,7 @@ func TestTaskLinkIssueAnchoredForIssueOnlySession(t *testing.T) {
 // TestTaskLinkFallsBackToSingularIssueNumber covers the legacy singular
 // issue_number field: sessions linked only via the old "Link Issue" flow
 // (no issue_numbers list) still get an issue-anchored task link and the
-// "*Issue:*" line, matching the board card built from IssueNumber.
+// inline (#N) suffix, matching the board card built from IssueNumber.
 func TestTaskLinkFallsBackToSingularIssueNumber(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -787,8 +786,8 @@ func TestTaskLinkFallsBackToSingularIssueNumber(t *testing.T) {
 	if !strings.Contains(text, "<https://agents.example.com/#task/owner/name/issue:77|Open issue #77>") {
 		t.Errorf("issue-anchored task deep link missing from post: %s", text)
 	}
-	if !strings.Contains(text, "*Issue:* #77") {
-		t.Errorf("issue line missing from post: %s", text)
+	if !strings.Contains(text, "(#77)") {
+		t.Errorf("issue suffix missing from post: %s", text)
 	}
 }
 
@@ -947,12 +946,16 @@ func TestClosedWithPRRendersTitleAndLink(t *testing.T) {
 		}),
 	})
 	bodies := rec.waitForPosts(t, 1)
-	if !strings.Contains(bodies[0], "PR #123 ready for review") {
-		t.Errorf("closed-with-PR body missing PR result title: %s", bodies[0])
+	// The compact line (issue #784): bold outcome label, inline name/kind,
+	// and the parenthesized ready-for-review suffix with the live PR link.
+	text := lastBodyText(t, bodies[0])
+	if !strings.HasPrefix(text, "*Session closed:*") {
+		t.Errorf("closed-with-PR body missing outcome label: %s", text)
 	}
-	if text := lastBodyText(t, bodies[0]); !strings.Contains(text, "<https://github.com/owner/name/pull/123|PR #123>") {
-		t.Errorf("closed-with-PR body missing unescaped PR link: %s", text)
-	} else if !strings.Contains(text, "*Session:* fix the flake") || !strings.Contains(text, "*Kind:* solve") {
+	if !strings.Contains(text, "<https://github.com/owner/name/pull/123|PR #123> ready for review") {
+		t.Errorf("closed-with-PR body missing unescaped PR link suffix: %s", text)
+	}
+	if !strings.Contains(text, "fix the flake solve") {
 		t.Errorf("closed-with-PR body missing name/kind context: %s", text)
 	}
 }
@@ -1052,15 +1055,15 @@ func TestClosedContextLinesRender(t *testing.T) {
 	bodies := rec.waitForPosts(t, 1)
 	text := lastBodyText(t, bodies[0])
 	for _, want := range []string{
-		"*Session:* planner run",
-		"*Branch:* feat/x",
-		"*Issue:* #510",
+		"planner run",
+		"feat/x",
+		"(#510)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("closed body missing %q: %s", want, text)
 		}
 	}
-	if strings.Contains(text, "*Kind:*") {
+	if strings.Contains(text, "interactive") {
 		t.Errorf("interactive kind must be omitted: %s", text)
 	}
 }
@@ -1096,10 +1099,11 @@ func TestNeedsAttentionTitleShowsEndReason(t *testing.T) {
 	}
 }
 
-func TestNeedsAttentionTitleFitsSlackHeaderLimit(t *testing.T) {
-	// Slack rejects header blocks whose plain_text exceeds 150 chars, which
-	// would silently drop the needs-attention alert. A long end_reason must
-	// be truncated so the title always fits.
+func TestNeedsAttentionReasonCappedInCompactLine(t *testing.T) {
+	// The compact needs-attention line (issue #784) has no header block, but
+	// the end_reason still needs the escape-then-cap treatment so a long
+	// value cannot push the section past Slack's 3000-char limit (which
+	// would silently drop the alert).
 	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
 	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
@@ -1121,23 +1125,28 @@ func TestNeedsAttentionTitleFitsSlackHeaderLimit(t *testing.T) {
 	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(p.Blocks) == 0 || p.Blocks[0].Type != "header" {
-		t.Fatalf("first block is not a header: %s", bodies[0])
+	if len(p.Blocks) == 0 || p.Blocks[0].Type != "section" {
+		t.Fatalf("first block is not the compact section: %s", bodies[0])
 	}
-	title := p.Blocks[0].Text.Text
-	if n := len([]rune(title)); n > 150 {
-		t.Errorf("header plain_text is %d runes, exceeds Slack's 150-char limit: %q", n, title)
+	line := p.Blocks[0].Text.Text
+	if strings.Contains(line, "\n") {
+		t.Errorf("compact line is multi-line: %q", line)
 	}
-	if !strings.Contains(title, "\u2026") || !strings.Contains(title, strings.Repeat("x", 123)) {
-		t.Errorf("header does not carry the truncated reason: %q", title)
+	// Label (27) + name/id (2) + separator + "— " (3) + the 124-rune capped
+	// reason keeps the whole line well under any Slack limit.
+	if n := len([]rune(line)); n > 160 {
+		t.Errorf("compact line is %d runes: %q", n, line)
+	}
+	if !strings.Contains(line, "\u2026") || !strings.Contains(line, strings.Repeat("x", 123)) {
+		t.Errorf("line does not carry the truncated reason: %q", line)
 	}
 }
 
-func TestNeedsAttentionTitleFitsSlackHeaderLimitWithEscapers(t *testing.T) {
+func TestNeedsAttentionReasonCappedInCompactLineWithEscapers(t *testing.T) {
 	// slackEscape expands &/< /> into longer entities; if escaping happens
-	// after the rune cap, escaper-dense reasons overflow the 150-char header
-	// and Slack drops the whole payload (invalid_blocks). Escaping before
-	// truncation must keep the header bounded for any content.
+	// after the rune cap, escaper-dense reasons overflow the line and Slack
+	// drops the whole payload (invalid_blocks). Escaping before truncation
+	// must keep the compact line bounded for any content.
 	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
 	n := newTestNotifier(t, evtLog, ts.URL, "needs-attention")
@@ -1159,16 +1168,16 @@ func TestNeedsAttentionTitleFitsSlackHeaderLimitWithEscapers(t *testing.T) {
 	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(p.Blocks) == 0 || p.Blocks[0].Type != "header" {
-		t.Fatalf("first block is not a header: %s", bodies[0])
+	if len(p.Blocks) == 0 || p.Blocks[0].Type != "section" {
+		t.Fatalf("first block is not the compact section: %s", bodies[0])
 	}
-	title := p.Blocks[0].Text.Text
-	if n := len([]rune(title)); n > 150 {
-		t.Errorf("header plain_text is %d runes, exceeds Slack's 150-char limit: %q", n, title)
+	line := p.Blocks[0].Text.Text
+	if n := len([]rune(line)); n > 160 {
+		t.Errorf("compact line is %d runes: %q", n, line)
 	}
 	// The reason must be escaped (not passed through raw) and truncated.
-	if !strings.Contains(title, "&amp;&amp;") || strings.Contains(title, strings.Repeat("&", 100)) {
-		t.Errorf("header does not carry the escaped, truncated reason: %q", title)
+	if !strings.Contains(line, "&amp;&amp;") || strings.Contains(line, strings.Repeat("&", 100)) {
+		t.Errorf("line does not carry the escaped, truncated reason: %q", line)
 	}
 }
 
@@ -1196,13 +1205,14 @@ func TestSessionUpdatedMrkdwnInjectionEscaped(t *testing.T) {
 		}),
 	})
 	bodies := rec.waitForPosts(t, 2)
-	headers := make([]string, len(bodies))
+	lines := make([]string, len(bodies))
 	for i, b := range bodies {
 		text := lastBodyText(t, b)
 		if strings.Contains(text, "<!channel>") || strings.Contains(text, "<@U123>") || strings.Contains(text, "<@U999>") {
 			t.Errorf("body %d contains unescaped mrkdwn injection: %s", i, text)
 		}
-		// The title (header block) carries the error flattened to one line.
+		// The compact line (issue #784) carries the flattened error inline;
+		// the whole render must stay one line.
 		var p struct {
 			Blocks []struct {
 				Type string `json:"type"`
@@ -1215,14 +1225,14 @@ func TestSessionUpdatedMrkdwnInjectionEscaped(t *testing.T) {
 			t.Fatalf("body %d: %v", i, err)
 		}
 		if len(p.Blocks) > 0 {
-			headers[i] = p.Blocks[0].Text.Text
-			if strings.Contains(headers[i], "\n") {
-				t.Errorf("body %d title is multi-line, want one line: %q", i, headers[i])
+			lines[i] = p.Blocks[0].Text.Text
+			if strings.Contains(lines[i], "\n") {
+				t.Errorf("body %d line is multi-line, want one line: %q", i, lines[i])
 			}
 		}
 	}
-	if !strings.Contains(lastBodyText(t, bodies[0]), "&lt;!channel&gt;") || !strings.Contains(headers[0], "boom &lt;@U123&gt; &amp; co") {
-		t.Errorf("needs-attention post missing escaped name/error: body=%q title=%q", lastBodyText(t, bodies[0]), headers[0])
+	if !strings.Contains(lines[0], "&lt;!channel&gt;") || !strings.Contains(lines[0], "boom &lt;@U123&gt; &amp; co") {
+		t.Errorf("needs-attention post missing escaped name/error: %q", lines[0])
 	}
 	if text := lastBodyText(t, bodies[1]); !strings.Contains(text, "<https://github.com/o/r/pull/7|PR #7>") {
 		t.Errorf("closed-with-PR body missing live PR link: %s", text)
@@ -1276,17 +1286,19 @@ func TestSessionNameCappedInSectionBody(t *testing.T) {
 	if n := len([]rune(section)); n > 3000 {
 		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
 	}
-	if !strings.Contains(section, "*Session:* &amp;&amp;") || strings.Contains(section, strings.Repeat("&", 500)) {
+	if !strings.Contains(section, "*Session needs-attention:* &amp;&amp;") || strings.Contains(section, strings.Repeat("&", 500)) {
 		t.Errorf("section does not carry the escaped, truncated session name: %q", section)
 	}
 }
 
 func TestBranchAndRepoCappedInSectionBody(t *testing.T) {
 	// branch (daemon-reported via git rev-parse) and repo (create request,
-	// unvalidated beyond the body limit) flow into the mrkdwn section with
-	// no length cap; a >3000-rune value pushes the section past Slack's
-	// limit and the alert is dropped (invalid_blocks). Both lines must get
-	// the same oneLine(slackEscape(...), 256) treatment as Session.
+	// unvalidated beyond the body limit) must not flow into the mrkdwn
+	// section unbounded: a >3000-rune value pushes the section past Slack's
+	// limit and the alert is dropped (invalid_blocks). The compact render
+	// (issue #784) keeps the branch inline with the same oneLine(
+	// slackEscape(...), 256) treatment as the session name, and drops the
+	// *Repo:* line entirely — the repo only feeds the URL gates.
 	evtLog := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
 	n := newTestNotifier(t, evtLog, ts.URL, "closed")
@@ -1325,11 +1337,11 @@ func TestBranchAndRepoCappedInSectionBody(t *testing.T) {
 	if n := len([]rune(section)); n > 3000 {
 		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
 	}
-	if !strings.Contains(section, "*Branch:* "+strings.Repeat("b", 255)+"\u2026") || strings.Contains(section, strings.Repeat("b", 300)) {
+	if !strings.Contains(section, strings.Repeat("b", 255)+"\u2026") || strings.Contains(section, strings.Repeat("b", 300)) {
 		t.Errorf("section does not carry the escaped, truncated branch: %q", section)
 	}
-	if !strings.Contains(section, "*Repo:* o/"+strings.Repeat("r", 253)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
-		t.Errorf("section does not carry the escaped, truncated repo: %q", section)
+	if strings.Contains(section, "*Repo:*") || strings.Contains(section, strings.Repeat("r", 300)) {
+		t.Errorf("section must not carry the repo field line or raw repo value: %q", section)
 	}
 }
 
@@ -1375,10 +1387,10 @@ func TestEgressDeniedHostAndReasonCappedInSectionBody(t *testing.T) {
 	if n := len([]rune(section)); n > 3000 {
 		t.Errorf("mrkdwn section is %d runes, exceeds Slack's 3000-char section limit", n)
 	}
-	if !strings.Contains(section, "*Host:* "+strings.Repeat("h", 255)+"\u2026") || strings.Contains(section, strings.Repeat("h", 300)) {
+	if !strings.HasPrefix(section, "*Egress denied:* "+strings.Repeat("h", 255)+"\u2026 ") || strings.Contains(section, strings.Repeat("h", 300)) {
 		t.Errorf("section does not carry the escaped, truncated host: %q", section)
 	}
-	if !strings.Contains(section, "*Reason:* "+strings.Repeat("r", 255)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
+	if !strings.Contains(section, strings.Repeat("r", 255)+"\u2026") || strings.Contains(section, strings.Repeat("r", 300)) {
 		t.Errorf("section does not carry the escaped, truncated reason: %q", section)
 	}
 }
@@ -1705,6 +1717,9 @@ func TestPREventFiltersGateEachType(t *testing.T) {
 // TestPREventPayloadsRender: opened/review/merged render the PR link, the
 // escaped title, the reviewer, and the diff stats; all dynamic values go
 // through slackEscape.
+// TestPREventPayloadsRender: opened/review/merged render as one compact
+// mrkdwn line (issue #784): the PR link with the escaped title, the
+// reviewer, and the diff stats; all dynamic values go through slackEscape.
 func TestPREventPayloadsRender(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -1721,32 +1736,83 @@ func TestPREventPayloadsRender(t *testing.T) {
 		Payload: prMergedPayload(52, "Fix", 3, 9, 1)})
 
 	bodies := rec.waitForPosts(t, 3)
-	texts := make([]string, 0, 6)
-	for _, b := range bodies {
+	for i, b := range bodies {
 		var p struct {
+			Text   string `json:"text"`
 			Blocks []struct {
+				Type string `json:"type"`
 				Text struct {
+					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"text"`
 			} `json:"blocks"`
 		}
-		if err := json.Unmarshal([]byte(b), &p); err != nil || len(p.Blocks) < 2 {
-			t.Fatalf("body is not a Block Kit payload: %v (%s)", err, b)
+		if err := json.Unmarshal([]byte(b), &p); err != nil || len(p.Blocks) != 1 {
+			t.Fatalf("body %d is not a single-section Block Kit payload: %v (%s)", i, err, b)
 		}
-		texts = append(texts, p.Blocks[0].Text.Text, p.Blocks[1].Text.Text)
+		if p.Blocks[0].Type != "section" || p.Blocks[0].Text.Type != "mrkdwn" {
+			t.Fatalf("body %d first block is not the mrkdwn section: %s", i, b)
+		}
+		// The text fallback equals the compact line.
+		if p.Text != p.Blocks[0].Text.Text {
+			t.Errorf("body %d text fallback != section text: %q vs %q", i, p.Text, p.Blocks[0].Text.Text)
+		}
+		if strings.Contains(p.Text, "\n") {
+			t.Errorf("body %d compact line is multi-line: %q", i, p.Text)
+		}
 	}
-	// texts pairs: [0]=opened header, [1]=opened section, [2]=review header,
-	// [3]=review section, [4]=merged header, [5]=merged section.
-	if texts[0] != "PR opened" ||
-		!strings.Contains(texts[1], "<https://github.com/o/r/pull/52|&lt;b&gt;Fix&lt;/b&gt; &amp; ship (#52)>") ||
-		!strings.Contains(texts[1], "*Repo:* o/r") {
-		t.Errorf("pr_opened post = %q / %q", texts[0], texts[1])
+	opened, review, merged := lastBodyText(t, bodies[0]), lastBodyText(t, bodies[1]), lastBodyText(t, bodies[2])
+	if !strings.HasPrefix(opened, "*PR opened:* <https://github.com/o/r/pull/52|&lt;b&gt;Fix&lt;/b&gt; &amp; ship (#52)>") ||
+		strings.Contains(opened, "*Repo:*") {
+		t.Errorf("pr_opened line = %q", opened)
 	}
-	if texts[2] != "PR changes requested" || !strings.Contains(texts[3], "by @boss") {
-		t.Errorf("pr_review post = %q / %q", texts[2], texts[3])
+	if !strings.HasPrefix(review, "*PR changes requested:*") || !strings.Contains(review, "\u2014 by @boss") {
+		t.Errorf("pr_review line = %q", review)
 	}
-	if texts[4] != "PR merged" || !strings.Contains(texts[5], "3 files +9/\u22121") {
-		t.Errorf("pr_merged post = %q / %q", texts[4], texts[5])
+	if !strings.HasPrefix(merged, "*PR merged:*") || !strings.Contains(merged, "3 files, +9/\u22121") {
+		t.Errorf("pr_merged line = %q", merged)
+	}
+}
+
+// TestPRCompactLinesWithDiffStats pins the issue #784 target formats for the
+// PR lines: diff stats on opened (with the inline Draft \u2192 ready-for-review
+// note) and merged; reviewer-only on review.
+func TestPRCompactLinesWithDiffStats(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	openedPayload, _ := json.Marshal(map[string]any{
+		"repo":          "o/r",
+		"pr_number":     781,
+		"title":         "Compact Slack statuses",
+		"html_url":      "https://github.com/o/r/pull/781",
+		"action":        "ready_for_review",
+		"changed_files": 10,
+		"additions":     1151,
+		"deletions":     13,
+	})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: openedPayload})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prLifecyclePayload(781, "approved", "Compact Slack statuses", "alice")})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prMergedPayload(781, "Compact Slack statuses", 10, 1151, 13)})
+
+	bodies := rec.waitForPosts(t, 3)
+	wantOpened := "*PR opened:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> (Draft \u2192 ready for review) \u2014 10 files, +1151/\u221213"
+	wantReview := "*PR approved:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> \u2014 by @alice"
+	wantMerged := "*PR merged:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> \u2014 10 files, +1151/\u221213"
+	if got := lastBodyText(t, bodies[0]); got != wantOpened {
+		t.Errorf("pr_opened line = %q, want %q", got, wantOpened)
+	}
+	if got := lastBodyText(t, bodies[1]); got != wantReview {
+		t.Errorf("pr_review line = %q, want %q", got, wantReview)
+	}
+	if got := lastBodyText(t, bodies[2]); got != wantMerged {
+		t.Errorf("pr_merged line = %q, want %q", got, wantMerged)
 	}
 }
 
@@ -2363,6 +2429,57 @@ func issueCreatedPayload(number int, title, sessionID string, solve, queueSolve 
 	return b
 }
 
+// TestCompactStatusLinesGolden pins the exact one-line issue #784 target
+// formats for issue_created, solve_started, and egress_denied (with the
+// Open session deep link inline): a single mrkdwn section whose text
+// fallback equals the line.
+func TestCompactStatusLinesGolden(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created,solve_started,egress_denied", func(c *Config) {
+		c.PublicURL = "https://pub.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(780, "Planner-aware fork: preserve session kind + Slack thread", "s-780", false, true)})
+	mustPublish(t, ctx, log, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "s-779",
+		Payload: solveStartedPayload(779, "s-779")})
+	mustPublish(t, ctx, log, events.Event{Type: "egress_denied", SessionID: "s-781",
+		Payload: egressDeniedPayload("api.example.com", "fqDENY")})
+
+	bodies := rec.waitForPosts(t, 3)
+	wants := []string{
+		"*Issue created:* <https://github.com/o/r/issues/780|o/r#780> Planner-aware fork: preserve session kind + Slack thread (solve queue requested) <https://pub.example.com/#s/s-780|Open session>",
+		"*Solve started:* <https://github.com/o/r/issues/779|o/r#779> <https://pub.example.com/#s/s-779|Open session>",
+		"*Egress denied:* api.example.com fqDENY <https://pub.example.com/#s/s-781|Open session>",
+	}
+	for i, want := range wants {
+		var p struct {
+			Text   string `json:"text"`
+			Blocks []struct {
+				Type string `json:"type"`
+				Text struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"text"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(bodies[i]), &p); err != nil || len(p.Blocks) != 1 ||
+			p.Blocks[0].Type != "section" || p.Blocks[0].Text.Type != "mrkdwn" {
+			t.Fatalf("body %d is not a single-section Block Kit payload: %v (%s)", i, err, bodies[i])
+		}
+		if got := p.Blocks[0].Text.Text; got != want {
+			t.Errorf("body %d line = %q, want %q", i, got, want)
+		}
+		if p.Text != want {
+			t.Errorf("body %d text fallback = %q, want %q", i, p.Text, want)
+		}
+	}
+}
+
 // TestIssueCreatedFilterGating: issue_created posts only when the filter is
 // enabled (explicit token or the empty-filters default set).
 func TestIssueCreatedFilterGating(t *testing.T) {
@@ -2415,9 +2532,8 @@ func TestIssueCreatedDedupIsPerIssue(t *testing.T) {
 	rec.expectQuiet(t)
 }
 
-// TestIssueCreatedPayloadRender: header "Issue created", a repo#N link line,
-// the escaped title, and the solve / queue-solve notes; unparseable payloads
-// are dropped.
+// TestIssueCreatedPayloadRender: the compact "*Issue created:* <repo#N link>
+// <title> (solve note)" line (issue #784); unparseable payloads are dropped.
 func TestIssueCreatedPayloadRender(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -2434,49 +2550,40 @@ func TestIssueCreatedPayloadRender(t *testing.T) {
 
 	bodies := rec.waitForPosts(t, 2)
 	rec.expectQuiet(t) // the malformed third payload must never post
-	var p struct {
-		Blocks []struct {
-			Text struct {
-				Text string `json:"text"`
-			} `json:"text"`
-		} `json:"blocks"`
-	}
-	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) < 2 {
-		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
-	}
-	if p.Blocks[0].Text.Text != "Issue created" {
-		t.Errorf("header = %q", p.Blocks[0].Text.Text)
-	}
-	section := p.Blocks[1].Text.Text
-	if !strings.Contains(section, "<https://github.com/o/r/issues/7|o/r#7>") {
-		t.Errorf("section missing repo#N link: %q", section)
+	section := lastBodyText(t, bodies[0])
+	if !strings.HasPrefix(section, "*Issue created:* <https://github.com/o/r/issues/7|o/r#7>") {
+		t.Errorf("line missing label/repo#N link: %q", section)
 	}
 	if !strings.Contains(section, "&lt;b&gt;Fix&lt;/b&gt; &amp; ship") {
 		t.Errorf("title not escaped: %q", section)
 	}
-	if !strings.Contains(section, "solve queued") {
+	if !strings.Contains(section, "(solve queued)") {
 		t.Errorf("solve note missing: %q", section)
 	}
-	if err := json.Unmarshal([]byte(bodies[1]), &p); err != nil || len(p.Blocks) < 2 {
-		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[1])
+	other := lastBodyText(t, bodies[1])
+	if !strings.Contains(other, "(solve queue requested)") {
+		t.Errorf("queue-solve note missing: %q", other)
 	}
-	if !strings.Contains(p.Blocks[1].Text.Text, "solve queue requested") {
-		t.Errorf("queue-solve note missing: %q", p.Blocks[1].Text.Text)
+	if strings.Contains(other, "(solve queued)") {
+		t.Errorf("queue_solve must not render the solve note: %q", other)
 	}
-	if strings.Contains(p.Blocks[1].Text.Text, "solve queued\n") {
-		t.Errorf("queue_solve must not render the solve note: %q", p.Blocks[1].Text.Text)
+	if strings.Contains(section, "\n") || strings.Contains(other, "\n") {
+		t.Errorf("compact lines must stay single-line: %q / %q", section, other)
 	}
 }
 
-// TestIssueCreatedSessionIDIsCapped: the *Session:* line is fed by a
-// client-controlled session_id on issue_created events (issue #550 review),
-// so a multiline or oversized id must be flattened and length-capped like
-// the neighboring dynamic lines — otherwise it forges mrkdwn lines or trips
-// a Slack invalid_blocks rejection that silently drops the whole alert.
-func TestIssueCreatedSessionIDIsCapped(t *testing.T) {
+// TestIssueCreatedSessionIDDoesNotRender: the compact issue_created line
+// (issue #784) carries no *Session:* field line, so a client-controlled
+// session_id (issue #550 review territory) can no longer forge mrkdwn lines
+// through it at all — the id only reaches the render inside the session
+// deep link, never as section text. PublicURL is set so the deep-link path
+// (sessionLink) is actually exercised with the hostile id.
+func TestIssueCreatedSessionIDDoesNotRender(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
-	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	n := newTestNotifier(t, log, ts.URL, "issue_created", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n.Start(ctx)
@@ -2486,33 +2593,73 @@ func TestIssueCreatedSessionIDIsCapped(t *testing.T) {
 		Payload: issueCreatedPayload(7, "T", "s1\n*Session:* forged line "+long, false, false)})
 
 	body := rec.waitForPosts(t, 1)[0]
-	var p struct {
-		Blocks []struct {
-			Text struct {
-				Text string `json:"text"`
-			} `json:"text"`
-		} `json:"blocks"`
+	section := lastBodyText(t, body)
+	if strings.Contains(section, "*Session:*") || strings.Contains(section, "forged") {
+		t.Errorf("session_id leaked into the compact line: %q", section)
 	}
-	if err := json.Unmarshal([]byte(body), &p); err != nil || len(p.Blocks) < 2 {
-		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, body)
+	if strings.Contains(section, "\n") {
+		t.Errorf("session_id forged a line break into the compact line: %q", section)
 	}
-	section := p.Blocks[1].Text.Text
-	// A non-flattened session_id would inject its embedded newline, giving a
-	// second line-starting "*Session:*"; flattening keeps exactly one.
-	if n := strings.Count(section, "\n*Session:*"); n != 1 {
-		t.Errorf("session_id forged %d extra mrkdwn lines: %q", n-1, section)
+	if strings.Contains(section, strings.Repeat("x", 300)) {
+		t.Errorf("oversized session_id leaked into the compact line: %q", section)
 	}
-	if idx := strings.Index(section, "*Session:* "); idx >= 0 {
-		rest := section[idx+len("*Session:* "):]
-		line := rest
-		if strings.Contains(line, "\n") {
-			line = line[:strings.Index(line, "\n")]
-		}
-		if len(line) > 260 {
-			t.Errorf("session line not length-capped (%d bytes): %q", len(line), line)
-		}
-	} else {
-		t.Errorf("session line missing: %q", section)
+}
+
+// TestIssueCreatedMalformedSessionIDNoLink: sessionLink validates the id
+// before building the deep link, so a crafted client-supplied session_id
+// containing mrkdwn breakouts (`>`, spaces) or exceeding the 128-char cap
+// renders no <link|Open session> at all (fail-closed) — a forged link can
+// never reach the Slack channel, and the section stays under Slack's
+// 3000-char limit. A safe id on the same path still renders.
+func TestIssueCreatedMalformedSessionIDNoLink(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		session string
+	}{
+		{name: "mrkdwn breakout", session: "x> <https://evil.example/pwn|click here> <y"},
+		{name: "oversized", session: strings.Repeat("a", 129)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := events.NewMemoryEventLog(64)
+			rec, ts := newRecorder(t)
+			n := newTestNotifier(t, log, ts.URL, "issue_created", func(c *Config) {
+				c.PublicURL = "https://agents.example.com"
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+
+			mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+				Payload: issueCreatedPayload(7, "T", tc.session, false, false)})
+
+			body := rec.waitForPosts(t, 1)[0]
+			section := lastBodyText(t, body)
+			if strings.Contains(section, "Open session") || strings.Contains(section, "evil.example") {
+				t.Errorf("malformed session_id rendered a session link: %q", section)
+			}
+			if len(section) > 3000 {
+				t.Errorf("section exceeds Slack's 3000-char limit: %d chars", len(section))
+			}
+		})
+	}
+
+	// A safe id still renders the deep link on the same path.
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(8, "T", "safe.id-1_2", false, false)})
+
+	body := rec.waitForPosts(t, 1)[0]
+	section := lastBodyText(t, body)
+	if !strings.Contains(section, "<https://agents.example.com/#s/safe.id-1_2|Open session>") {
+		t.Errorf("safe session_id did not render the deep link: %q", section)
 	}
 }
 
@@ -2590,8 +2737,8 @@ func TestSolveStartedFilterGating(t *testing.T) {
 	recAll.waitForPosts(t, 1)
 }
 
-// TestSolveStartedPayloadRender: header "Solve started", a repo#N link line,
-// the session line, and no post for unparseable payloads.
+// TestSolveStartedPayloadRender: the compact "*Solve started:* <repo#N
+// link>" line (issue #784), and no post for unparseable payloads.
 func TestSolveStartedPayloadRender(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -2606,25 +2753,12 @@ func TestSolveStartedPayloadRender(t *testing.T) {
 
 	bodies := rec.waitForPosts(t, 1)
 	rec.expectQuiet(t) // the malformed payload must never post
-	var p struct {
-		Blocks []struct {
-			Text struct {
-				Text string `json:"text"`
-			} `json:"text"`
-		} `json:"blocks"`
+	section := lastBodyText(t, bodies[0])
+	if !strings.HasPrefix(section, "*Solve started:* <https://github.com/o/r/issues/7|o/r#7>") {
+		t.Errorf("line missing label/repo#N link: %q", section)
 	}
-	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) < 2 {
-		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
-	}
-	if p.Blocks[0].Text.Text != "Solve started" {
-		t.Errorf("header = %q", p.Blocks[0].Text.Text)
-	}
-	section := p.Blocks[1].Text.Text
-	if !strings.Contains(section, "<https://github.com/o/r/issues/7|o/r#7>") {
-		t.Errorf("section missing repo#N link: %q", section)
-	}
-	if !strings.Contains(section, "*Session:* s1") {
-		t.Errorf("section missing session line: %q", section)
+	if strings.Contains(section, "*Session:*") {
+		t.Errorf("compact line must not carry the session field line: %q", section)
 	}
 }
 
@@ -3845,9 +3979,10 @@ func TestReleaseCreatedDedupIsPerRepoTag(t *testing.T) {
 	rec.expectQuiet(t)
 }
 
-// TestReleaseCreatedPayloadRender: header "Release created", a live
-// repo#tag link line when the html_url matches the strict release pattern,
-// plain escaped tag text otherwise; unparseable payloads are dropped.
+// TestReleaseCreatedPayloadRender: the compact "*Release created:* <link>"
+// line (issue #784): a live repo#tag link when the html_url matches the
+// strict release pattern, plain escaped tag text otherwise; unparseable
+// payloads are dropped.
 func TestReleaseCreatedPayloadRender(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -3867,32 +4002,13 @@ func TestReleaseCreatedPayloadRender(t *testing.T) {
 
 	bodies := rec.waitForPosts(t, 2)
 	rec.expectQuiet(t) // the malformed third payload must never post
-	var p struct {
-		Blocks []struct {
-			Text struct {
-				Text string `json:"text"`
-			} `json:"text"`
-		} `json:"blocks"`
+	section := lastBodyText(t, bodies[0])
+	if section != "*Release created:* <https://github.com/o/r/releases/tag/v1.2.3|o/r#v1.2.3>" {
+		t.Errorf("line = %q", section)
 	}
-	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) < 2 {
-		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
-	}
-	if p.Blocks[0].Text.Text != "Release created" {
-		t.Errorf("header = %q", p.Blocks[0].Text.Text)
-	}
-	section := p.Blocks[1].Text.Text
-	if !strings.Contains(section, "<https://github.com/o/r/releases/tag/v1.2.3|o/r#v1.2.3>") {
-		t.Errorf("section missing repo#tag link: %q", section)
-	}
-	if !strings.Contains(section, "*Repo:* o/r") {
-		t.Errorf("section missing repo tail line: %q", section)
-	}
-	if err := json.Unmarshal([]byte(bodies[1]), &p); err != nil || len(p.Blocks) < 2 {
-		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[1])
-	}
-	fallback := p.Blocks[1].Text.Text
-	if !strings.Contains(fallback, "v9.9.9") {
-		t.Errorf("section missing plain tag: %q", fallback)
+	fallback := lastBodyText(t, bodies[1])
+	if !strings.HasPrefix(fallback, "*Release created:* o/r#v9.9.9") {
+		t.Errorf("fallback line missing plain repo#tag text: %q", fallback)
 	}
 	if strings.Contains(fallback, "evil.example.com") {
 		t.Errorf("non-matching html_url must never reach the mrkdwn unescaped: %q", fallback)
