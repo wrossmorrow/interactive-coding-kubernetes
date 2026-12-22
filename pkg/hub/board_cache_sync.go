@@ -759,14 +759,62 @@ func mergeBoardChecks(cur, incoming []CheckRunInfo) []CheckRunInfo {
 	return out
 }
 
+// runStageRank orders workflow run statuses for progression comparison:
+// queued (0) < in_progress (1) < completed (2); any other status ranks as
+// queued.
+func runStageRank(status string) int {
+	switch status {
+	case "in_progress":
+		return 1
+	case "completed":
+		return 2
+	default:
+		return 0
+	}
+}
+
+// boardRunProgresses reports whether an incoming run r should replace a
+// cached run c for the same workflow key. Beyond the plain CreatedAt stale
+// guard it allows same-run status progression along
+// queued < in_progress < completed, so a completed update (e.g. from the
+// JobStore, whose CreatedAt clock differs from GitHub's created_at) supersedes
+// a cached queued/in_progress entry instead of being dropped by an identical
+// or skewed timestamp. A completed cached run is never regressed: an
+// out-of-order queued/in_progress delivery (or a completed delivery lacking a
+// conclusion the cached run has) is discarded. Distinct runs still supersede
+// only on strictly newer CreatedAt.
+func boardRunProgresses(c, r ActionsRunInfo) bool {
+	sameRun := c.CreatedAt == r.CreatedAt || (c.HTMLURL != "" && c.HTMLURL == r.HTMLURL)
+	if !sameRun && c.CreatedAt >= r.CreatedAt {
+		// Distinct run, no newer payload: superseded/stale entry.
+		return false
+	}
+	if c.Status == "completed" && r.Status != "completed" {
+		// Out-of-order delivery: never regress a completed run.
+		return false
+	}
+	if c.Status == "completed" {
+		// Both completed: let the incoming run fill an empty cached
+		// conclusion, but never drop one it already carries.
+		return c.Conclusion == "" && r.Conclusion != ""
+	}
+	if runStageRank(r.Status) > runStageRank(c.Status) {
+		return true
+	}
+	// Equal or earlier stage: only a strictly newer distinct run replaces.
+	return r.CreatedAt > c.CreatedAt
+}
+
 // mergeBoardRuns merges a store record's runs into the current in-memory
 // list, replacing per workflow key (workflowKey: path, falling back to name):
-// an incoming run with the same workflow key replaces the cached one unless
-// the cached run is the same age or newer by CreatedAt — mirroring the
-// webhookWorkflowRun stale guard — so a peer's stale record cannot drop or
-// regress this replica's newer run state (workflow_run webhooks do not bump
-// pull.updated_at, so the envelope stale guard never fires for them). New
-// workflow keys are appended; the inputs are not mutated.
+// an incoming run with the same workflow key replaces the cached one when it
+// is not stale and progresses the run state (see boardRunProgresses) — so a
+// peer's stale record cannot drop or regress this replica's newer run state
+// (workflow_run webhooks do not bump pull.updated_at, so the envelope stale
+// guard never fires for them), while same-run status progressions (e.g.
+// cached queued/in_progress advanced to completed by a JobStore row with a
+// skewed CreatedAt) are honored. New workflow keys are appended; the inputs
+// are not mutated.
 func mergeBoardRuns(cur, incoming []ActionsRunInfo) []ActionsRunInfo {
 	out := make([]ActionsRunInfo, 0, len(cur)+len(incoming))
 	out = append(out, cur...)
@@ -780,8 +828,8 @@ func mergeBoardRuns(cur, incoming []ActionsRunInfo) []ActionsRunInfo {
 			}
 		}
 		if idx >= 0 {
-			if out[idx].CreatedAt >= r.CreatedAt {
-				// Same workflow, no newer payload: superseded/stale entry.
+			if !boardRunProgresses(out[idx], r) {
+				// Same workflow, stale or non-progressing payload: superseded.
 				continue
 			}
 			out[idx] = r
