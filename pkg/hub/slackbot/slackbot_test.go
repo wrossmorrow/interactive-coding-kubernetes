@@ -2589,6 +2589,39 @@ func TestSubmitSuffixBlockedWithQueueLabelFailure(t *testing.T) {
 	}
 }
 
+// TestSubmitSuffixBlockedQueued: a freshly-created, dependency-gated issue
+// that landed on the queued-solve queue (BlockedBy + Queued, issue #833) is
+// dispatched automatically when the blockers close — the suffix must report
+// the queued outcome and must NOT tell the user to re-run !submit.
+func TestSubmitSuffixBlockedQueued(t *testing.T) {
+	// Markup in a blocker title must stay escaped (same rule as #737 review).
+	sub := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 10, HTMLURL: "https://github.com/o/r/issues/10", BlockedBy: `task-dep ("<!channel>", submitted)`, Queued: true}
+	got := submitSuffix(sub)
+	if !strings.Contains(got, "queued") || !strings.Contains(got, "automatically") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the queued auto-dispatch wording", sub, got)
+	}
+	if !strings.Contains(got, "task-dep") || strings.Contains(got, "<!channel>") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the escaped blockers named", sub, got)
+	}
+	if strings.Contains(got, "re-run !submit") {
+		t.Fatalf("submitSuffix(%+v) = %q, a queued gated create must not ask for a manual re-run", sub, got)
+	}
+}
+
+// TestSubmitSuffixBlockedReusedNotQueued: the reuse-branch blocked
+// re-dispatch (BlockedBy + Reused, no Queued, issue #833) genuinely needs
+// manual action — keep the re-run guidance and do not claim queued.
+func TestSubmitSuffixBlockedReusedNotQueued(t *testing.T) {
+	sub := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 11, HTMLURL: "https://github.com/o/r/issues/11", Reused: true, BlockedBy: `task-dep ("Dep", submitted)`}
+	got := submitSuffix(sub)
+	if !strings.Contains(got, "re-run !submit after they close") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the manual re-run guidance", sub, got)
+	}
+	if strings.Contains(got, "automatically") {
+		t.Fatalf("submitSuffix(%+v) = %q, a blocked re-dispatch is not queued and must not claim auto-dispatch", sub, got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // in-thread !close session close (issue #632)
 // ---------------------------------------------------------------------------
