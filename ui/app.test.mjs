@@ -7892,6 +7892,66 @@ test("invalidating the task-summary cache repaints the drafts panel (issue #815 
   assert.equal(findChildrenByClass(list, "draft-ref")[0].href, "https://github.com/owner/repo/issues/42", "the submitted row links the created issue");
 });
 
+// Issue #815 review: a live planner session that creates/updates/abandons a
+// draft mid-run through its own MCP tools surfaces the change only via the
+// session flush's session_updated event. The read-only panel must repaint on
+// the bumped updated_at — and stay deduped for repeat same-timestamp events.
+test("planner draft edits mid-run repaint the panel via session_updated (issue #815 review)", async () => {
+  let rows = [{ id: "t1", title: "First", body: "b1", status: "draft" }];
+  // A live planner session (running + active, like the boot meta): firing
+  // updates must not read as a session-death/re-select path.
+  const plannerMeta = { session_id: "sess_1", session_name: "test-session", session_kind: "planner", repo: "owner/repo", running: true, status: "active" };
+  const env = await bootApp({ plannerTasks: () => rows, metaOverride: { ...plannerMeta, updated_at: "ts-1" } });
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 1, { what: "the pre-edit draft row" });
+  // The planner creates a second draft; the hub emits session_updated with a
+  // bumped updated_at — the panel must re-read and repaint without a re-select.
+  rows = rows.concat([{ id: "t2", title: "Second", body: "b2", status: "draft" }]);
+  env.fireHubEvent({ type: "session_updated", session: { ...plannerMeta, updated_at: "ts-2" } });
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 2, { what: "panel repaint after the planner's create_draft flush" });
+  // Repeat flush events with the same updated_at must not refetch the panel
+  // (the updated_at key dedupes, mirroring the topbar draft-count probe).
+  const tasksGets = () => env.calls.filter((c) => /^\/api\/sessions\/sess_1\/tasks$/.test(c.url.split("?")[0])).length;
+  const before = tasksGets();
+  env.fireHubEvent({ type: "session_updated", session: { ...plannerMeta, updated_at: "ts-2" } });
+  env.fireHubEvent({ type: "session_updated", session: { ...plannerMeta, updated_at: "ts-2" } });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(tasksGets(), before, "same updated_at events reuse the panel load");
+});
+
+// Issue #815 review: a submit landing while a tasks fetch is in flight used
+// to leave the panel with the in-flight (possibly pre-submit) rows painted
+// and no repaint trigger — the in-flight branch of invalidateTaskSummaries
+// early-returned, and the sessions view never triggers board renders (the
+// only place the dirty branch self-heals). The in-flight fetch settling must
+// now drop its stale rows and repaint the panel from a post-write read.
+test("a submit during an in-flight tasks fetch still repaints the drafts panel (issue #815 review)", async () => {
+  // Gets 1-2 serve the pre-submit rows (boot + the held fetch), gets >=3 the
+  // post-submit rows: the in-flight batch resolves with the stale snapshot
+  // even though the submit already landed server-side.
+  const draftTask = [{ id: "t1", title: "Wire the chip", body: "b1", status: "draft", external_ref: null }];
+  const submittedTask = [{ id: "t1", title: "Wire the chip", body: "b1", status: "submitted",
+    external_ref: { provider: "github", number: 42, url: "https://github.com/owner/repo/issues/42" } }];
+  const env = await bootApp({
+    plannerTasks: (gets) => (gets <= 2 ? draftTask : submittedTask),
+    metaOverride: { session_kind: "planner" },
+  });
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 1, { what: "the draft row" });
+  // Start a tasks fetch and hold it (the panel's own load path), then land
+  // the submit invalidation while it is in flight.
+  env.holdPlannerTasks();
+  vm.runInContext("void refreshDraftsPanel()", env.context);
+  vm.runInContext("invalidateTaskSummaries('sess_1')", env.context);
+  env.releasePlannerTasks();
+  // The stale in-flight batch must not settle as the final paint: the
+  // invalidation drops its rows and repaints from a fresh post-write read.
+  await waitFor(() => findChildrenByClass(list, "draft-ref").length === 1, { what: "post-submit issue link after the in-flight batch settles", timeoutMs: 3000 });
+  const chip = findChildrenByClass(list, "taskchip")[0];
+  assert.equal(chip.textContent, "submitted", "the panel settles on post-submit rows, not the stale in-flight batch");
+  assert.equal(findChildrenByClass(list, "draft-ref")[0].href, "https://github.com/owner/repo/issues/42", "the submitted row links the created issue");
+});
+
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
   const cardA = {
     ...plannerCard,

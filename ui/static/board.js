@@ -747,6 +747,23 @@ function invalidateTaskSummaries(plannerSessionId) {
     // overwritten when the batch resolves — mark the planner dirty instead,
     // and hydrateTaskChips re-drops + refetches once the batch settles.
     taskSummaryDirty.add(sid);
+    // Issue #815 review: the sessions-view drafts panel has no board render
+    // to trigger hydrateTaskChips's dirty branch (the sessions view never
+    // triggers board renders), so without a hook here a submit landing while
+    // a tasks fetch is in flight can leave the panel painted with the
+    // in-flight (possibly pre-submit) rows and no repaint trigger until the
+    // session is re-selected. Chain off the in-flight fetch: once it settles,
+    // drop its (possibly stale) rows so any later read is post-write and
+    // repaint the panel from them — the same "invalidation always wins over
+    // the stale batch" guarantee the board batch path has. The dirty entry
+    // above is left for the board path to consume.
+    const inflight = taskSummaryInflight.get(sid);
+    if (inflight && typeof inflight.then === "function") {
+      inflight.then(() => {
+        dropTaskSummaryCache(sid);
+        if (typeof refreshDraftsPanel === "function") void refreshDraftsPanel();
+      }).catch(() => {});
+    }
     return;
   }
   dropTaskSummaryCache(sid);

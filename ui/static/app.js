@@ -76,6 +76,7 @@ const H = {
   pendingDraftId: "",  // draft id staged from a "#s/<id>?draft=<task_id>" deep link
   pendingDraftSession: "",  // the session the staged draft id was staged for
   draftsReady: false,  // the current session's drafts have loaded (guards pending consumption)
+  draftsKey: "",       // session updated_at the panel last loaded against (SSE repaint dedupe)
 };
 
 const S = {
@@ -1561,7 +1562,30 @@ async function refreshDraftsPanel() {
   if (H.currentId !== id) return;
   H.drafts = Array.isArray(drafts) ? drafts : [];
   H.draftsReady = true;
+  // Key the SSE repaint hook (maybeRefreshDraftsPanel) off the session meta
+  // these rows were read against, so a session_updated event carrying the
+  // same updated_at cannot trigger a redundant panel refetch.
+  H.draftsKey = String(((H.sessions.get(id) || {}).updated_at) || "");
   applyDraftSelection();
+}
+
+// maybeRefreshDraftsPanel is the SSE hook for mid-run planner draft edits
+// (issue #815 review): the planner's create_draft / update_draft / abandon_draft
+// MCP tools change the panel's rows without going through selectSession or
+// invalidateTaskSummaries, and the hub surfaces them only via the session
+// flush's session_updated event. Keyed on the session's updated_at —
+// mirroring board.js's plannerDraftCountCache — so repeated flush events
+// with the same timestamp (and non-planner sessions, other views, or other
+// selections) never refetch the panel.
+function maybeRefreshDraftsPanel(session) {
+  const s = session || {};
+  if (String(s.session_id || "") !== String(H.currentId || "")) return;
+  if (currentView() !== VIEWS.SESSIONS) return;
+  if (String(s.session_kind || "") !== "planner") return;
+  const key = String(s.updated_at || "");
+  if (!key || key === H.draftsKey) return;
+  H.draftsKey = key;
+  void refreshDraftsPanel();
 }
 
 // terminalOutcome(s) renders a session's archive-reported terminal outcome
@@ -2286,6 +2310,12 @@ function connectHubEvents() {
           // board/metrics view owns the UI. Only the sessions view repaints.
           if (currentView() === VIEWS.SESSIONS) {
             paintTopbar(ev.session);
+            // Issue #815 review: a live planner session that creates/updates/
+            // abandons a draft mid-run through its own MCP tools surfaces the
+            // change only via this flush event — repaint the read-only drafts
+            // panel (updated_at-keyed inside, so repeat flush events and
+            // non-planner sessions never refetch).
+            maybeRefreshDraftsPanel(ev.session);
             if (isAutomatedSession(ev.session)) {
               const wasActive = prevMeta && prevMeta.status === "active";
               // Automated ARC sessions also pass through 'starting' (issue
