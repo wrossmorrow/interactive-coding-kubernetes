@@ -25,7 +25,7 @@ package hub
 // #733, pkg/hub/taskunblock.go): gated on cfg.TasksWaveWrapUp
 // (--tasks-wave-wrap-up / SESSION_PLANNER_WAVE_WRAPUP, default off = zero
 // behavior change), runs hub-side only on the actual done/abandoned
-// transitions, and is best-effort — every failure logs and returns; nothing
+// transitions (plus the turn-end HOLD-verdict re-check for audits), and is best-effort — every failure logs and returns; nothing
 // here blocks the webhook/poll path.
 //
 // State-aware delivery for the two live completion states:
@@ -65,6 +65,31 @@ package hub
 // fire the wave: waveComplete requires every task terminal, so the
 // planner surfaces such loose ends inside the wrap-up instead of the hub
 // papering over them. Abandoned tasks never block completion.
+//
+// Audit close-out (issue #779): pre-release audit sessions (session-name
+// prefix auditSessionNamePrefix) participate in the same hook, verdict-
+// gated on the hub-recorded Verdict: only a HOLD audit participates, and
+// its authored follow-up tasks must ALL be terminal for the wrap-up to fire
+// (a HOLD audit with zero tasks never fires — there is nothing to wait on;
+// READY and verdictless audits never fire). Audit sessions get the audit
+// close-out prompt variant (BuildAuditWaveWrapUpPrompt): re-run the
+// release-readiness check against the merged main (get_session_progress plus
+// the audit's own transcript, inherited through the fork), confirm or report
+// the previous blockers, and end with a fresh READY/HOLD-shaped verdict line
+// so auditVerdictFromText parses it and the ingest verdict-update path stays
+// authoritative. A closed HOLD audit still routes through the closed-fork
+// path (the fork keeps the audit name prefix and the audit root's Slack
+// thread mapping, so the issue #665 AuditRootText chat.update refresh keys
+// on the same root). Because the fresh close-out verdict lands on the fork
+// while the thread also maps the closed original, the ingest verdict-update
+// path propagates it onto the fork's ForkedFrom source (pkg/hub/ingest.go),
+// so slackbot's !release audit+READY gate never reads a stale HOLD verdict.
+// The verdict gate is otherwise only re-entered on task done/abandon
+// transitions; a HOLD verdict newly recorded at turn end (the completion-
+// before-verdict race, where every follow-up reached terminal while the
+// audit was still verdictless) also re-evaluates the gate via
+// handleInternalTurnEnd (pkg/hub/ingest.go), so the close-out is never
+// permanently forfeited.
 //
 // At-most-once: the hub stamps the hub-owned WaveWrapUpAt metadata field
 // (sessions.Metadata) under a state.Update transaction BEFORE delivery,
@@ -118,6 +143,30 @@ func waveComplete(tasks []state.Task) bool {
 	return done
 }
 
+// waveTaskListBlock renders the task-list section shared by both wrap-up
+// prompt variants: a "<heading>:" line, one "- [<status>] <ref> — <title>"
+// line per task (repo-qualified via the session's Repo when the task carries
+// none), and a trailing blank line. Empty (no tasks) renders nothing.
+func waveTaskListBlock(heading string, meta *sessions.Metadata, tasks []state.Task) string {
+	if len(tasks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s:\n", heading)
+	for _, t := range tasks {
+		ref := strings.TrimSpace(t.Repo)
+		if ref == "" && meta != nil {
+			ref = strings.TrimSpace(meta.Repo)
+		}
+		if t.ExternalRef != nil && t.ExternalRef.Number > 0 {
+			ref += "#" + strconv.Itoa(t.ExternalRef.Number)
+		}
+		fmt.Fprintf(&b, "- [%s] %s — %s\n", t.Status, ref, strings.TrimSpace(t.Title))
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
 // BuildWaveWrapUpPrompt constructs the wrap-up prompt injected into the
 // planner session when its wave completes (mirroring BuildWakeupPrompt,
 // pkg/hub/wakeup.go): it instructs the planner to verify the wave actually
@@ -127,26 +176,53 @@ func waveComplete(tasks []state.Task) bool {
 func BuildWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Every task drafted in this session's wave has reached a terminal state. Wrap the wave up:\n\n")
-	if len(tasks) > 0 {
-		b.WriteString("Wave tasks:\n")
-		for _, t := range tasks {
-			ref := strings.TrimSpace(t.Repo)
-			if ref == "" && meta != nil {
-				ref = strings.TrimSpace(meta.Repo)
-			}
-			if t.ExternalRef != nil && t.ExternalRef.Number > 0 {
-				ref += "#" + strconv.Itoa(t.ExternalRef.Number)
-			}
-			fmt.Fprintf(&b, "- [%s] %s — %s\n", t.Status, ref, strings.TrimSpace(t.Title))
-		}
-		b.WriteString("\n")
-	}
+	b.WriteString(waveTaskListBlock("Wave tasks", meta, tasks))
 	b.WriteString("Instructions:\n")
 	fmt.Fprintf(&b, "1. Call the `get_session_progress` MCP tool for this session and verify that every submitted issue's PR actually merged into main (e.g. `gh pr view <n> --json state,mergedAt,baseRefName`). Investigate and surface any task marked done whose PR did not merge.\n")
 	b.WriteString("2. Compare the merged changes against the original plan you drafted in this session's transcript: state whether the wave satisfied the plan and note any deviations.\n")
 	b.WriteString("3. Triage `[INFO]` review findings and loose ends across the wave's PRs into follow-up issue drafts using `create_draft` / `update_draft`. These drafts are for human review ONLY — do NOT submit them yourself; issue submission stays on the user's submit path.\n")
 	b.WriteString("4. End your final message with one concise wrap-up summary of what landed; the existing planner turn-end notifier delivers it to the originating thread automatically.\n")
 	return b.String()
+}
+
+// BuildAuditWaveWrapUpPrompt constructs the audit close-out variant of the
+// wrap-up prompt (issue #779), delivered to a HOLD-verdict pre-release audit
+// session once every follow-up the audit authored is terminal. It instructs
+// the auditor to re-run the release-readiness check against the merged main
+// (get_session_progress plus the audit's own findings, inherited through the
+// transcript/fork), confirm the previous blockers are resolved or report the
+// remaining ones, and end with a fresh READY/HOLD-shaped verdict line — the
+// same marker slackbot.auditPromptText pins (TestAuditPromptTextMarkers) —
+// so auditVerdictFromText parses the fresh verdict and the ingest
+// verdict-update path (pkg/hub/ingest.go, issue #638) stays authoritative.
+func BuildAuditWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "This pre-release audit ended with a `HOLD` verdict, and every follow-up the audit authored has reached a terminal state. Re-run the release-readiness check against the merged main and close out the audit. This is read-only: inspect, do not modify files, commit, push, or open PRs.\n\n")
+	b.WriteString(waveTaskListBlock("Blocking follow-ups authored by this audit", meta, tasks))
+	b.WriteString("Instructions:\n")
+	b.WriteString("1. Call the `get_session_progress` MCP tool for this session and verify that every blocking follow-up's PR actually merged into main (e.g. `gh pr view <n> --json state,mergedAt,baseRefName`). Investigate and surface any follow-up marked done whose PR did not merge.\n")
+	b.WriteString("2. Re-inspect the merged main against the findings in this session's transcript (inherited through the fork): identify every blocker behind the previous HOLD verdict.\n")
+	b.WriteString("3. Re-run the release-readiness check on the merged main: confirm the previous blockers are resolved (READY candidate), or report the remaining blockers.\n")
+	b.WriteString("4. For each remaining blocker, emit a marked issue-draft block:\n")
+	b.WriteString("<!-- BEGIN issue-draft -->\n")
+	b.WriteString("Title: <short title>\n")
+	b.WriteString("## Problem\n")
+	b.WriteString("<problem + evidence>\n")
+	b.WriteString("<!-- END issue-draft -->\n")
+	b.WriteString("These drafts are for human review ONLY — do NOT submit them yourself; issue submission stays on the user's submit path.\n")
+	b.WriteString("5. End your final message with a verdict line: `READY` or `HOLD`.\n")
+	return b.String()
+}
+
+// waveWrapUpPromptFor selects the wrap-up prompt for a session (issue #779):
+// pre-release audit sessions get the audit close-out variant (only reachable
+// for HOLD-verdict audits — maybeWaveWrapUp verdict-gates before delivery),
+// every other planner keeps the generic wave wrap-up.
+func waveWrapUpPromptFor(meta *sessions.Metadata, tasks []state.Task) string {
+	if isAuditSessionMeta(meta) {
+		return BuildAuditWaveWrapUpPrompt(meta, tasks)
+	}
+	return BuildWaveWrapUpPrompt(meta, tasks)
 }
 
 // waveWrapUpForkPromptSuffix is appended to the wrap-up prompt when it is
@@ -164,8 +240,10 @@ func waveWrapUpForkPromptSuffix(sourceID string) string {
 
 // maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
 // CAS-verified queued/solving/in_review → done transitions in
-// markTaskDoneForIssue and markTaskDoneForPR and on the draft → abandoned
-// transition in mcpAbandonDraft: when the transition completes
+// markTaskDoneForIssue and markTaskDoneForPR, on the draft → abandoned
+// transition in mcpAbandonDraft, and (for a newly recorded HOLD audit
+// verdict, issue #779 review) from the turn-end verdict path in
+// handleInternalTurnEnd: when the transition completes
 // the planner's wave (waveComplete over TaskStore.ListTasks), it stamps the
 // at-most-once WaveWrapUpAt guard and delivers BuildWaveWrapUpPrompt to the
 // planner on a request-detached goroutine. No-op with the flag off
@@ -186,12 +264,20 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	if !waveComplete(tasks) {
 		// The wave is not complete (or a stuck in_review card holds it
 		// back): the planner surfaces loose ends inside the wrap-up, so
-		// this is a deliberate no-op, not a failure.
+		// this is a deliberate no-op, not a failure. A HOLD audit that
+		// authored zero tasks lands here too — nothing to wait on.
 		return
 	}
 	meta, err := s.loadMetadata(ctx, plannerID)
 	if err != nil {
 		log.Printf("wave wrap-up: load planner session %s: %v", plannerID, err)
+		return
+	}
+	if isAuditSessionMeta(meta) && meta.Verdict != "HOLD" {
+		// Issue #779: audit sessions participate in the wrap-up only on a
+		// HOLD verdict — READY audits need no close-out, and a verdictless
+		// audit has not produced its verdict yet.
+		log.Printf("wave wrap-up: audit session %s verdict %q (not HOLD); skipping wrap-up", plannerID, meta.Verdict)
 		return
 	}
 	switch {
@@ -249,7 +335,7 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", plannerID)
 		return
 	}
-	prompt := BuildWaveWrapUpPrompt(meta, tasks)
+	prompt := waveWrapUpPromptFor(meta, tasks)
 	log.Printf("wave wrap-up: planner %s wave complete (%d tasks); delivering wrap-up prompt (status %s)", plannerID, len(tasks), meta.Status)
 	// Detach from the webhook/poll request: the daemon-wait retry loop may
 	// legitimately wait for the spawn window, and a canceled GitHub
@@ -296,7 +382,7 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", id)
 		return
 	}
-	prompt := BuildWaveWrapUpPrompt(meta, tasks)
+	prompt := waveWrapUpPromptFor(meta, tasks)
 	log.Printf("wave wrap-up: planner %s is closed (%d tasks); forking for wrap-up delivery", id, len(tasks))
 	// Detach from the webhook/poll request, same as the live-state path: the
 	// fork spawn + daemon-wait retry loop must outlive the delivery.

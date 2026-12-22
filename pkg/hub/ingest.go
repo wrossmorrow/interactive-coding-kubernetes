@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -459,6 +460,42 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 				log.Printf("WARNING: turn-end audit verdict record failed for session %s: %v", id, uerr)
 			} else if updated != nil {
 				s.broadcastSessionUpdate(updated)
+				// Wave wrap-up gate re-check (issue #779 review): the hook
+				// otherwise only re-enters on task done/abandon transitions, so
+				// an audit whose follow-ups ALL reach terminal BEFORE this HOLD
+				// verdict is recorded would forfeit its close-out forever (no
+				// later completion signal fires). Re-evaluating the gate here
+				// takes the wrap-up in that completion-before-verdict race;
+				// maybeWaveWrapUp is flag-gated and its at-most-once WaveWrapUpAt
+				// stamp keeps the re-entry idempotent (a fork's task list is
+				// empty — tasks stay keyed to the original — so this is a no-op
+				// there).
+				if verdict == "HOLD" {
+					s.maybeWaveWrapUp(r.Context(), &state.Task{PlannerSessionID: id})
+				}
+			}
+			// Fork propagation (issue #779 review): a closed audit routes its
+			// wrap-up through an in-process fork, so the fresh close-out verdict
+			// lands on the FORK while the Slack root thread also maps the closed
+			// original audit session (slackbot !release resolves either key).
+			// Propagate the parsed verdict onto the fork's ForkedFrom source so
+			// the thread's audit verdict is never stale. Best-effort: an absent
+			// source (already archived) or a failed write logs and skips.
+			if srcID := strings.TrimSpace(meta.ForkedFrom); srcID != "" {
+				var srcUpdated *sessions.Metadata
+				if _, suerr := s.state.Update(r.Context(), srcID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+					if existing == nil || existing.Verdict == verdict {
+						return nil, nil
+					}
+					existing.Verdict = verdict
+					existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+					srcUpdated = existing
+					return existing, nil
+				}); suerr != nil {
+					log.Printf("WARNING: turn-end audit verdict propagation to fork source %s failed: %v", srcID, suerr)
+				} else if srcUpdated != nil {
+					s.broadcastSessionUpdate(srcUpdated)
+				}
 			}
 		}
 	}

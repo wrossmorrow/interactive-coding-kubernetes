@@ -299,6 +299,64 @@ func TestTurnEndAuditVerdict(t *testing.T) {
 		}
 	})
 
+	t.Run("forked audit close-out propagates the verdict to the fork source", func(t *testing.T) {
+		// Issue #779 review: a closed audit's wrap-up fork records the fresh
+		// close-out verdict on the fork, but the Slack root thread also maps the
+		// closed original audit (slackbot !release resolves either key). The
+		// turn-end verdict path must propagate the parsed verdict onto the
+		// fork's ForkedFrom source so the thread's audit verdict is never stale.
+		src := audit
+		src.SessionID = "sess-turn-a1-src"
+		src.Status = sessions.StatusClosed
+		src.Verdict = "HOLD"
+		_, ts, store := newTurnEndServer(t, src)
+		fork := audit
+		fork.SessionID = "sess-turn-a1-fork"
+		fork.Status = sessions.StatusActive
+		fork.ForkedFrom = src.SessionID
+		fb, err := json.Marshal(fork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(context.Background(), sessions.MetadataKey(fork.SessionID), fb, sessions.JSONContentType); err != nil {
+			t.Fatal(err)
+		}
+		summary := "Close-out complete.\n\n## Final verdict: **READY**\n"
+		body, err := json.Marshal(map[string]string{"type": "turn_end", "summary": summary})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := postTurnEnd(t, ts.URL, fork.SessionID, "tok-turn", string(body))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fork turn-end status = %d, want 200", resp.StatusCode)
+		}
+		if got := storedMeta(t, store, fork.SessionID); got.Verdict != "READY" {
+			t.Fatalf("fork verdict = %q, want READY", got.Verdict)
+		}
+		if got := storedMeta(t, store, src.SessionID); got.Verdict != "READY" {
+			t.Fatalf("fork source verdict = %q, want READY (propagated from the fork close-out)", got.Verdict)
+		}
+	})
+
+	t.Run("audit fork with a missing source records its verdict without failing", func(t *testing.T) {
+		fork := audit
+		fork.SessionID = "sess-turn-a1-orphan"
+		fork.ForkedFrom = "sess-turn-a1-gone"
+		srv, ts, store := newTurnEndServer(t, fork)
+		body, err := json.Marshal(map[string]string{"type": "turn_end", "summary": "Verdict: READY"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := postTurnEnd(t, ts.URL, fork.SessionID, "tok-turn", string(body))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("turn-end status = %d, want 200 (fail-open)", resp.StatusCode)
+		}
+		if got := storedMeta(t, store, fork.SessionID); got.Verdict != "READY" {
+			t.Fatalf("fork verdict = %q, want READY", got.Verdict)
+		}
+		_ = listPlannerTurnEnd(t, srv)
+	})
+
 	t.Run("non-audit planner session records no verdict", func(t *testing.T) {
 		t.Parallel()
 		srv, ts, store := newTurnEndServer(t, sessions.Metadata{

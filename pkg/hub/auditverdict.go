@@ -3,6 +3,8 @@ package hub
 import (
 	"regexp"
 	"strings"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // auditSessionNamePrefix is the canonical marker of a pre-release audit
@@ -10,6 +12,13 @@ import (
 // name and that notify.auditSessionNamePrefix keys on. Kept as a
 // package-local copy because the notify-side constant is unexported.
 const auditSessionNamePrefix = "Pre-release audit"
+
+// isAuditSessionMeta reports whether a session is a pre-release audit
+// session: the same "Pre-release audit" name-prefix guard AuditReleaseTarget
+// (server.go, issue #684) and the ingest verdict-parsing path key on.
+func isAuditSessionMeta(meta *sessions.Metadata) bool {
+	return meta != nil && strings.HasPrefix(strings.TrimSpace(meta.SessionName), auditSessionNamePrefix)
+}
 
 // auditVerdictFromText ports the UI's auditVerdictFromText
 // (ui/static/audit.js) to Go so the hub can parse the pre-release audit
