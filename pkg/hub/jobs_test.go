@@ -357,7 +357,7 @@ func TestArchiveEnrichesJobRow(t *testing.T) {
 		t.Parallel()
 		jobs := state.NewMemoryJobStore()
 		seedJob(t, jobs, "987654321", 1)
-		latest := seedJob(t, jobs, "987654321", 2)
+		seedJob(t, jobs, "987654321", 2)
 		srv := hub.NewServer(hub.Config{
 			Store:            newStore(t),
 			ArchiveSinkToken: "sink-token",
@@ -374,8 +374,14 @@ func TestArchiveEnrichesJobRow(t *testing.T) {
 		if first.SessionID != "ar-review-1234" || first.Conclusion != "REQUEST_CHANGES" {
 			t.Fatalf("attempt-1 job session/conclusion = %q/%q, want ar-review-1234/REQUEST_CHANGES", first.SessionID, first.Conclusion)
 		}
-		if latest.SessionID != "" || latest.Conclusion != "" {
-			t.Fatalf("attempt-2 job stamped with session/conclusion %q/%q, want empty", latest.SessionID, latest.Conclusion)
+		// Re-fetch the attempt-2 row: the store hands out detached copies on
+		// every read, so a seed-time snapshot cannot observe a later stamp.
+		second, err := jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if second.SessionID != "" || second.Conclusion != "" {
+			t.Fatalf("attempt-2 job stamped with session/conclusion %q/%q, want empty", second.SessionID, second.Conclusion)
 		}
 	})
 	t.Run("failure derivation without verdict", func(t *testing.T) {
