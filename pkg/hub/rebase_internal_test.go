@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -151,5 +152,85 @@ func TestInternalRebaseEndpoint(t *testing.T) {
 	// The compacted base is the only rebasable object.
 	if err := hs.RebaseBase(ctx, sessions.MetadataKey(id), gzB(t, newBase2)); err == nil {
 		t.Fatal("HTTPStore.RebaseBase accepted a non-compacted key, want error")
+	}
+}
+
+// deleteRecordingStore wraps a sessions.Store, recording every Delete key and
+// injecting failures for a configured set of exact keys.
+type deleteRecordingStore struct {
+	sessions.Store
+	fail    map[string]bool
+	deleted []string
+}
+
+func (s *deleteRecordingStore) Delete(ctx context.Context, key string) error {
+	s.deleted = append(s.deleted, key)
+	if s.fail[key] {
+		return fmt.Errorf("injected delete failure for %s", key)
+	}
+	return s.Store.Delete(ctx, key)
+}
+
+// TestInternalRebaseDeleteAllThenError pins the best-effort delete-all behavior
+// of handleInternalRebase: a Delete failure on one shadowed part must not abort
+// the loop, because stranding the remaining higher-offset parts would make the
+// next ComposeSession permanently bake duplicated tail lines. The handler must
+// attempt every shadowed delete, report a combined error (500), and still have
+// removed every part whose Delete succeeded.
+func TestInternalRebaseDeleteAllThenError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	base, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newBase := strings.Repeat("a", 63) + "\n" // length 64
+	if err := base.Put(ctx, sessions.CompactedKey("sess-rebase-2"), gzB(t, "old-base\n"), sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	shadowed := []int64{64, 200, 400}
+	for _, off := range shadowed {
+		if err := base.Put(ctx, sessions.PartKey("sess-rebase-2", off), gzB(t, "p\n"), sessions.PartContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	failKey := sessions.PartKey("sess-rebase-2", 200)
+	wrapped := &deleteRecordingStore{Store: base, fail: map[string]bool{failKey: true}}
+	srv := NewServer(Config{Store: wrapped})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postRebase(ts.URL, "sess-rebase-2", srv.tokens.Issue("sess-rebase-2"), gzB(t, newBase))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("rebase status = %d, want 500 (combined delete error must surface)", resp.StatusCode)
+	}
+
+	// Every shadowed part's Delete was attempted, not just the first one.
+	attempted := map[string]bool{}
+	for _, k := range wrapped.deleted {
+		attempted[k] = true
+	}
+	for _, off := range shadowed {
+		if !attempted[sessions.PartKey("sess-rebase-2", off)] {
+			t.Fatalf("Delete was never attempted for shadowed part@%d", off)
+		}
+	}
+	// The parts whose Delete succeeded are gone; only the injected failure
+	// survives, and the base swap still landed.
+	keys, err := base.List(ctx, sessions.PartsPrefix("sess-rebase-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	survivor := map[string]bool{}
+	for _, k := range keys {
+		survivor[k] = true
+	}
+	if len(survivor) != 1 || !survivor[failKey] {
+		t.Fatalf("surviving parts = %v, want only the injected-failure part %s", keys, failKey)
+	}
+	if _, err := base.Get(ctx, sessions.CompactedKey("sess-rebase-2")); err != nil {
+		t.Fatalf("compacted base swap did not land: %v", err)
 	}
 }

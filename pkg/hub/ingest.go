@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -447,13 +448,21 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
+		// Best-effort delete-all: attempt every shadowed delete even after a
+		// failure, then report a combined error. Bailing on the first error
+		// would strand the remaining higher-offset parts, and the next
+		// ComposeSession would permanently bake their duplicated lines.
+		var delErrs []error
 		for _, k := range keys {
 			if off, ok := sessions.ParsePartOffset(k); ok && off >= baseLen {
 				if err := s.store.Delete(r.Context(), k); err != nil {
 					log.Printf("session %s: rebase delete of shadowed part %s failed: %v", id, k, err)
-					return nil, err
+					delErrs = append(delErrs, fmt.Errorf("delete shadowed part %s: %w", k, err))
 				}
 			}
+		}
+		if len(delErrs) > 0 {
+			return nil, errors.Join(delErrs...)
 		}
 		return nil, nil // object-level repair only: no metadata change
 	})
