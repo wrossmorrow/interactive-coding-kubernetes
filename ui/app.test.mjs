@@ -7862,6 +7862,36 @@ test("a staged draft deep link is dropped when a different session is selected b
   assert.equal(env.location.hash, "s/sess_1", "the hash still carries no draft param");
 });
 
+// Issue #815 review: submitting a draft from the sessions view (the topbar
+// "Issue drafts" modal runs board.js's submitTaskBatch, whose success path
+// invalidates the task-summary cache) must repaint the read-only panel —
+// otherwise the panel keeps the pre-submit status chip and no issue link
+// until the session is re-selected.
+test("invalidating the task-summary cache repaints the drafts panel (issue #815 review)", async () => {
+  const draftTask = [{ id: "t1", title: "Wire the chip", body: "b1", status: "draft", external_ref: null }];
+  const submittedTask = [{ id: "t1", title: "Wire the chip", body: "b1", status: "submitted",
+    external_ref: { provider: "github", number: 42, url: "https://github.com/owner/repo/issues/42" } }];
+  let submitted = false;
+  const env = await bootApp({
+    plannerTasks: () => (submitted ? submittedTask : draftTask),
+    metaOverride: { session_kind: "planner" },
+  });
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 1, { what: "the draft row" });
+  assert.equal(findChildrenByClass(list, "draft-ref").length, 0, "no issue link before the submit");
+  const chipBefore = findChildrenByClass(list, "taskchip")[0];
+  assert.equal(chipBefore.textContent, "draft", "pre-submit status chip");
+  // The submit success path (board.js submitTaskBatch) invalidates the
+  // planner's cached rows; the panel must re-read the just-invalidated
+  // cache instead of sitting on the pre-submit snapshot.
+  submitted = true;
+  vm.runInContext("invalidateTaskSummaries('sess_1')", env.context);
+  await waitFor(() => findChildrenByClass(list, "draft-ref").length === 1, { what: "post-submit issue link", timeoutMs: 3000 });
+  const chip = findChildrenByClass(list, "taskchip")[0];
+  assert.equal(chip.textContent, "submitted", "the status chip flips to submitted without a re-select");
+  assert.equal(findChildrenByClass(list, "draft-ref")[0].href, "https://github.com/owner/repo/issues/42", "the submitted row links the created issue");
+});
+
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
   const cardA = {
     ...plannerCard,

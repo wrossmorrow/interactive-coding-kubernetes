@@ -754,6 +754,12 @@ function invalidateTaskSummaries(plannerSessionId) {
     hydrateTaskChips(lastBoardData);
     hydrateTaskResolves(lastBoardData);
   }
+  // Issue #815 review: the sessions view's read-only drafts panel (app.js)
+  // holds its own copy of these rows, and the topbar "Issue drafts" modal
+  // submits from within that view — re-run the panel load so the just-
+  // invalidated rows flip status chip and gain the issue link without a
+  // re-select/reload. Guarded so loads outside app.js are unaffected.
+  if (typeof refreshDraftsPanel === "function") void refreshDraftsPanel();
 }
 
 // ── card-level task resolution (issue #747) ────────────────
