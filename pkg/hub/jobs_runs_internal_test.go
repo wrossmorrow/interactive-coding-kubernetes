@@ -185,3 +185,199 @@ func TestFetchActionsRunsFallsBackToRESTWithoutCoverage(t *testing.T) {
 		t.Fatalf("uncovered sha: FetchActionsRuns calls = %d, want 1", fetcher2.runsCalls)
 	}
 }
+
+// TestMergeBoardRunsProgression covers issue #834: same-run status
+// progressions (queued/in_progress → completed) must supersede a cached
+// entry even when CreatedAt is identical or clock-skewed between GitHub's
+// created_at and Postgres Job.CreatedAt, while genuinely stale or distinct
+// older runs are still discarded and completed runs never regress.
+func TestMergeBoardRunsProgression(t *testing.T) {
+	t.Parallel()
+
+	const (
+		base     = "2026-01-01T00:00:00Z"
+		urlRun   = "https://example.com/o/r/actions/runs/1"
+		urlOther = "https://example.com/o/r/actions/runs/2"
+	)
+	cachedRun := ActionsRunInfo{
+		Name: "ci", Path: ".github/workflows/ci.yml",
+		Status: "in_progress", HTMLURL: urlRun, CreatedAt: base,
+	}
+
+	// Same CreatedAt: a completed update supersedes the cached in_progress.
+	got := mergeBoardRuns(
+		[]ActionsRunInfo{cachedRun},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+	)
+	if len(got) != 1 || got[0].Status != "completed" || got[0].Conclusion != "success" {
+		t.Fatalf("same-createdAt progression dropped: %+v", got)
+	}
+
+	// Skewed clocks (same HTMLURL, 1s older Postgres CreatedAt): completed
+	// still supersedes the cached in_progress.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{cachedRun},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: "2025-12-31T23:59:59Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Status != "completed" || got[0].Conclusion != "success" {
+		t.Fatalf("skewed-createdAt progression dropped: %+v", got)
+	}
+
+	// Out-of-order delivery: a completed cached run must not regress to
+	// in_progress, even with a strictly newer CreatedAt.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "in_progress", HTMLURL: urlRun, CreatedAt: "2026-01-01T00:00:01Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Status != "completed" || got[0].Conclusion != "success" {
+		t.Fatalf("completed regressed: %+v", got)
+	}
+
+	// Strictly newer distinct run still supersedes the older run.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "in_progress", HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "queued", HTMLURL: urlOther, CreatedAt: "2026-01-01T00:00:01Z",
+		}},
+	)
+	if len(got) != 1 || got[0].HTMLURL != urlOther || got[0].Status != "queued" {
+		t.Fatalf("newer distinct run did not supersede: %+v", got)
+	}
+
+	// Genuinely older distinct run is still discarded.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "in_progress", HTMLURL: urlOther, CreatedAt: "2026-01-01T00:00:01Z",
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+	)
+	if len(got) != 1 || got[0].HTMLURL != urlOther || got[0].Status != "in_progress" {
+		t.Fatalf("older distinct run not discarded: %+v", got)
+	}
+
+	// Same-run lower-stage delivery with a strictly newer (clock-skewed)
+	// CreatedAt must not regress the cached higher-stage entry: a peer's
+	// JobStore queued row (Postgres now()) can carry a CreatedAt a second or
+	// more after GitHub's created_at while this replica already cached the
+	// run in_progress.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{cachedRun},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "queued", HTMLURL: urlRun,
+			CreatedAt: "2026-01-01T00:00:02Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Status != "in_progress" {
+		t.Fatalf("same-run lower stage regressed cache: %+v", got)
+	}
+
+	// Completed fills an empty cached conclusion, and an incoming completed
+	// lacking a conclusion never drops one the cached run carries.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: "2025-12-31T23:59:59Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Conclusion != "success" {
+		t.Fatalf("completed did not fill empty conclusion: %+v", got)
+	}
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "failure",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", HTMLURL: urlRun, CreatedAt: "2025-12-31T23:59:59Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Conclusion != "failure" {
+		t.Fatalf("empty-conclusion completed dropped existing conclusion: %+v", got)
+	}
+
+	// Re-run supersede: a cached completed/failure (e.g. attempt 1) is
+	// superseded by a strictly newer completed payload with a conclusion
+	// (e.g. the JobStore attempt-2 row, whose Postgres CreatedAt postdates
+	// the first attempt's GitHub created_at), so a successful auto-rerun
+	// repairs the board instead of staying red forever.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "failure",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: "2026-01-01T00:00:01Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Conclusion != "success" {
+		t.Fatalf("strictly newer completed did not supersede: %+v", got)
+	}
+	// An equal-age completed delivery must not flip the cached verdict.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "failure",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+	)
+	if len(got) != 1 || got[0].Conclusion != "failure" {
+		t.Fatalf("equal-age completed flipped cached verdict: %+v", got)
+	}
+
+	// Inputs are not mutated; new workflow keys still append.
+	cur := []ActionsRunInfo{cachedRun}
+	in := []ActionsRunInfo{{
+		Name: "release", Path: ".github/workflows/release.yml",
+		Status: "completed", Conclusion: "success", CreatedAt: base,
+	}}
+	curCopy := append([]ActionsRunInfo(nil), cur...)
+	inCopy := append([]ActionsRunInfo(nil), in...)
+	_ = mergeBoardRuns(cur, in)
+	if cur[0] != curCopy[0] || in[0] != inCopy[0] {
+		t.Fatal("mergeBoardRuns mutated an input")
+	}
+	got = mergeBoardRuns(cur, in)
+	if len(got) != 2 {
+		t.Fatalf("new workflow key not appended: %+v", got)
+	}
+}
