@@ -361,8 +361,10 @@ func TestModelConfigFromStateThinkingLevel(t *testing.T) {
 // must stay fresh regardless. The compacted-tail variant pins that parts
 // whose offset lands at/above the shortened rebased base length are deleted
 // by the rebase — their bytes are already inside the rebased base, and
-// ReadRawJSONL would otherwise re-append them (duplicating lines, which a
-// later ComposeSession bakes into the base permanently).
+// ReadRawJSONL would otherwise re-append them (duplicating lines) — and that
+// the final close still preserves them, because ComposeSession folds the
+// rebased base as its first compose source instead of recomposing the parts
+// alone (which would strand the tail bytes the deleted parts carried).
 func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 	const (
 		longCWD  = "/home/runner/_work/interactive-coding-kubernetes/interactive-coding-kubernetes"
@@ -500,6 +502,115 @@ func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 					t.Fatalf("tail line appears %d times in the reconstructed stream, want exactly 1", n)
 				}
 			}
+
+			// Final close: ComposeSession must fold the (rebased) compacted
+			// base as the first compose source, not re-compose the surviving
+			// parts alone — after the rebase deleted the at/above-base part,
+			// the tail line lived ONLY inside compacted.jsonl.gz, and a
+			// parts-only recompose would drop it permanently.
+			if _, err := u2.CloseSession(ctx, ref, "closed"); err != nil {
+				t.Fatal(err)
+			}
+			rawStream, err := ReadRawJSONL(ctx, store, testSessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "compacted-tail" {
+				if n := bytes.Count(rawStream, []byte(tailLine)); n != 1 {
+					t.Fatalf("after close, tail line appears %d times in the compacted stream, want exactly 1", n)
+				}
+			}
+			if mode != "no-compaction" && bytes.Contains(rawStream, []byte(longCWD)) {
+				// With a compacted base present the rebased (rewritten-header)
+				// base is folded first and the shadowed part@0 is excluded, so
+				// the stale pre-rewrite header must not resurrect.
+				t.Fatal("after close, the compacted stream resurrected the stale pre-rewrite header (old cwd)")
+			}
+			msgs, err = ReadTranscript(ctx, store, testSessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := latestAssistant(t, msgs); got != turn2Msg {
+				t.Fatalf("after close, latest assistant text = %q, want the post-resume turn %q", got, turn2Msg)
+			}
 		})
 	}
+}
+
+// TestComposeSessionBaseAwareFoldsTailAndIsIdempotent pins the compose design
+// behind the #823 rebase fix: ComposeSession folds an existing compacted base
+// as the first compose source and includes only parts at/above the base's
+// decompressed length, so (a) shadowed parts (e.g. the stale pre-rewrite
+// header kept in part@0) are never re-emitted, (b) at/above-base tail bytes
+// that were already folded into a rebased base are not duplicated, and
+// (c) repeated composes are no-ops instead of growing the stream.
+func TestComposeSessionBaseAwareFoldsTailAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := `{"type":"session","id":"` + testSessionID + `","cwd":"/work/repo"}` + "\n"
+	tailLine := `{"type":"note","n":1}` + "\n"
+
+	// Simulate the post-rebase store state: compacted.jsonl.gz holds the full
+	// rehydrated prefix (header + tail line); the tail part was already
+	// consumed into the base; a stale shadowed part@0 with the old bytes is
+	// still present.
+	if err := store.Put(ctx, CompactedKey(testSessionID), mustGz(t, header+tailLine), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, PartKey(testSessionID, 0), mustGz(t, `{"type":"session","stale":true}`+"\n"), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ComposeSession(ctx, store, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := ReadRawJSONL(ctx, store, testSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != header+tailLine {
+		t.Fatalf("composed stream = %q, want exactly %q", raw, header+tailLine)
+	}
+
+	// A re-compose after the base already covers the shadowed part must be a
+	// no-op (idempotent), not a re-emission or growth.
+	if err := ComposeSession(ctx, store, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := ReadRawJSONL(ctx, store, testSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, raw2) {
+		t.Fatalf("re-compose changed the stream:\nfirst = %q\nsecond = %q", raw, raw2)
+	}
+
+	// A post-resume part appended above the base must fold in behind the base
+	// (never replace it): compose base + new tail part.
+	newLine := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"after"}]}}` + "\n"
+	if err := store.Put(ctx, PartKey(testSessionID, int64(len(header+tailLine))), mustGz(t, newLine), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	if err := ComposeSession(ctx, store, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	raw3, err := ReadRawJSONL(ctx, store, testSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw3) != header+tailLine+newLine {
+		t.Fatalf("composed stream = %q, want %q", raw3, header+tailLine+newLine)
+	}
+}
+
+func mustGz(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := GzipBytes([]byte(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

@@ -19,29 +19,58 @@ type Store interface {
 	Compose(ctx context.Context, dstKey string, srcKeys []string, contentType string) error
 }
 
-// ComposeSession combines all ordered parts/part-*.jsonl.gz objects for
-// sessionID into sessions/<id>/compacted.jsonl.gz using Store.Compose.
-// Because parts are immutable and offset-ordered, calling ComposeSession again
-// after additional pause/rejoin cycles idempotently re-composes the full stream.
+// ComposeSession combines a session's canonical byte stream into
+// sessions/<id>/compacted.jsonl.gz using Store.Compose: an existing compacted
+// base is the first compose source, and only parts whose parsed byte offset
+// is at/above the base's decompressed length are appended (parts below the
+// base are shadowed by it — their bytes are already inside the base, and
+// ReadRawJSONL applies the same filter). Folding the base in is what keeps
+// the close/finalize path lossless when the only carriers of post-compaction
+// tail bytes were parts already folded into a rebased base (e.g. the shadowed
+// at/above-base parts RebaseResumedPrefix deletes), and makes repeated
+// composes idempotent: after one compose every included part sits below the
+// new base length, so a re-compose contributes nothing further.
 func ComposeSession(ctx context.Context, store Store, sessionID string) error {
 	if store == nil {
 		return nil
 	}
+	var baseLen int64
+	hasBase := false
+	compacted, baseErr := store.Get(ctx, CompactedKey(sessionID))
+	switch {
+	case baseErr == nil:
+		base, err := gunzipAll(compacted)
+		if err != nil {
+			return fmt.Errorf("gunzip compacted base for %s: %w", sessionID, err)
+		}
+		baseLen = int64(len(base))
+		hasBase = true
+	case !errors.Is(baseErr, ErrNotFound):
+		return fmt.Errorf("read compacted base for %s: %w", sessionID, baseErr)
+	}
+
 	keys, err := store.List(ctx, PartsPrefix(sessionID))
 	if err != nil {
 		return fmt.Errorf("list parts for %s: %w", sessionID, err)
 	}
-	parts := make([]string, 0, len(keys))
+	srcs := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if _, ok := ParsePartOffset(k); ok {
-			parts = append(parts, k)
+		off, ok := ParsePartOffset(k)
+		if !ok || off < baseLen {
+			continue
 		}
+		srcs = append(srcs, k)
 	}
-	if len(parts) == 0 {
+	if len(srcs) == 0 {
+		// The base (when present) already covers every part: the compacted
+		// object is the full stream and there is nothing to fold.
 		return nil
 	}
-	sort.Strings(parts)
-	return store.Compose(ctx, CompactedKey(sessionID), parts, PartContentType)
+	sort.Strings(srcs)
+	if hasBase {
+		srcs = append([]string{CompactedKey(sessionID)}, srcs...)
+	}
+	return store.Compose(ctx, CompactedKey(sessionID), srcs, PartContentType)
 }
 
 // unconfiguredStore is a fail-loud Store returned when a process role has no

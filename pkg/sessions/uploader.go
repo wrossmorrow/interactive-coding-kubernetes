@@ -247,15 +247,25 @@ func (u *Uploader) RebaseResumedPrefix(ctx context.Context, sessionKey string) e
 	// old base plus all at/above-base parts before the header rewrite). Parts
 	// whose offset lands at/above the rebased base length are not shadowed by
 	// ReadRawJSONL's "offset < baseLen" filter and would be appended a second
-	// time (duplicating their lines in ReadTranscript, which a later
-	// ComposeSession would bake into the base permanently), so drop them —
-	// mirroring compactClosedStream's compose-then-delete discipline. Errors
-	// are ignored: like the rest of the resume path this cleanup is
-	// best-effort.
+	// time (duplicating their lines in ReadTranscript), so drop them —
+	// mirroring compactClosedStream's compose-then-delete discipline. Deleting
+	// them cannot strand their bytes: the rebased base written above already
+	// carries them, and ComposeSession folds an existing compacted base as
+	// its first compose source, so every close/finalize recompose preserves
+	// them. The base Put above deliberately precedes this delete loop: a
+	// failure in between leaves transiently duplicated lines for concurrent
+	// readers (visible and logged), while the reverse order could strand the
+	// tail bytes inside the parts the loop deletes before the new base lands.
+	// Delete failures are logged (a leftover duplicate part would duplicate
+	// lines on every subsequent read and a later compose could bake it in),
+	// but the resume still fails open: like the rest of the resume path this
+	// cleanup is best-effort.
 	if keys, err := u.store.List(ctx, PartsPrefix(sessionKey)); err == nil {
 		for _, k := range keys {
 			if off, ok := ParsePartOffset(k); ok && off >= int64(len(data)) {
-				_ = u.store.Delete(ctx, k)
+				if err := u.store.Delete(ctx, k); err != nil {
+					log.Printf("session %s: rebase delete of shadowed part %s failed (duplicate transcript lines possible): %v", sessionKey, k, err)
+				}
 			}
 		}
 	}
