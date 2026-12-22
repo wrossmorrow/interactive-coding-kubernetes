@@ -1,0 +1,663 @@
+// jobs_test.go exercises the JobStore implementations (issue #793,
+// Phase 1.1). The parity suite runs the same behavioral assertions
+// against MemoryJobStore always and PostgresJobStore when TEST_DATABASE_URL
+// is set, mirroring how tasks_test.go exercises TaskStore. Postgres
+// integration is skipped by `just check` (CI does not set
+// TEST_DATABASE_URL); run it locally via
+// `TEST_DATABASE_URL=postgres://... go test ./pkg/hub/state/`.
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// --- Job JSON serialization ---
+
+func TestJobJSONRoundTrip(t *testing.T) {
+	// All Job fields must use snake_case json tags matching the DB column
+	// names, including the nested external_ref fields (run_id, head_sha...).
+	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	ended := started.Add(time.Hour)
+	job := &Job{
+		ID:         "j1",
+		Repo:       "org/repo",
+		TaskID:     "t1",
+		SessionID:  "s1",
+		Kind:       JobKindSolve,
+		Status:     JobStatusSucceeded,
+		Conclusion: "success",
+		Summary:    "all green",
+		ExternalRef: &JobExternalRef{
+			Provider: "github_actions", RunID: "42", Attempt: 2,
+			Workflow: "ci.yml", URL: "https://example.invalid/run/42",
+			HeadSHA: "abc123", TreeSHA: "tree456",
+		},
+		CreatedAt: time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC),
+		StartedAt: &started,
+		EndedAt:   &ended,
+		UpdatedAt: time.Date(2026, 1, 2, 4, 0, 0, 0, time.UTC),
+	}
+	blob, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"task_id":"t1"`,
+		`"session_id":"s1"`,
+		`"conclusion":"success"`,
+		`"external_ref"`,
+		`"run_id":"42"`,
+		`"head_sha":"abc123"`,
+		`"tree_sha":"tree456"`,
+		`"started_at"`,
+		`"ended_at"`,
+		`"created_at"`,
+		`"updated_at"`,
+	} {
+		if !strings.Contains(string(blob), want) {
+			t.Errorf("marshaled Job missing %q: %s", want, blob)
+		}
+	}
+	var got Job
+	if err := json.Unmarshal(blob, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ExternalRef == nil || *got.ExternalRef != *job.ExternalRef {
+		t.Fatalf("round-trip ExternalRef = %+v, want %+v", got.ExternalRef, job.ExternalRef)
+	}
+	// Nil external ref and unset timestamps are omitted.
+	job.ExternalRef, job.StartedAt, job.EndedAt = nil, nil, nil
+	blob, err = json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), "external_ref") || strings.Contains(string(blob), "started_at") {
+		t.Errorf("nil ref/timestamps should be omitted: %s", blob)
+	}
+}
+
+// --- Migration 013 integrity (zero-infra: embedded FS) ---
+
+func TestJobMigrationIntegrity(t *testing.T) {
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 13 {
+		t.Fatalf("embedded migration count = %d, want 13", len(migrations))
+	}
+	m := migrations[12]
+	if m.version != 13 || m.name != "013_jobs.sql" {
+		t.Fatalf("thirteenth migration = %d/%q, want 13/013_jobs.sql", m.version, m.name)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS jobs",
+		"provider     TEXT NOT NULL DEFAULT ''",
+		"external_id  TEXT NOT NULL DEFAULT ''",
+		"attempt      INT  NOT NULL DEFAULT 1",
+		"external_ref JSONB",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_external_ref",
+		"ON jobs (provider, repo, external_id, attempt)",
+		"WHERE provider <> '' AND external_id <> ''",
+		"CREATE INDEX IF NOT EXISTS idx_jobs_task_created",
+		"CREATE INDEX IF NOT EXISTS idx_jobs_repo_created",
+		"CREATE INDEX IF NOT EXISTS idx_jobs_session",
+	} {
+		if !strings.Contains(m.sql, want) {
+			t.Errorf("013_jobs.sql missing %q", want)
+		}
+	}
+}
+
+// --- Job status guard (pure function; both stores share it) ---
+
+func TestCheckJobStatusTransition(t *testing.T) {
+	cases := []struct {
+		from, to JobStatus
+		ok       bool
+	}{
+		{JobStatusQueued, JobStatusRunning, true},
+		{JobStatusQueued, JobStatusSucceeded, true}, // skip running: still forward
+		{JobStatusRunning, JobStatusFailed, true},
+		{JobStatusRunning, JobStatusCancelled, true},
+		{JobStatusQueued, JobStatusQueued, true}, // idempotent redelivery
+		{JobStatusSucceeded, JobStatusSucceeded, true},
+		{JobStatusRunning, JobStatusQueued, false}, // regression
+		{JobStatusSucceeded, JobStatusRunning, false},
+		{JobStatusSucceeded, JobStatusFailed, false}, // terminal is terminal
+		{JobStatusFailed, JobStatusCancelled, false}, // terminal is terminal
+		{JobStatusCancelled, JobStatusQueued, false}, // regression
+		{JobStatus("bogus"), JobStatusRunning, false},
+		{JobStatusQueued, JobStatus("bogus"), false},
+	}
+	for _, tc := range cases {
+		err := checkJobStatusTransition(tc.from, tc.to)
+		if tc.ok && err != nil {
+			t.Errorf("%s → %s: unexpected error %v", tc.from, tc.to, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("%s → %s: expected error, got nil", tc.from, tc.to)
+		}
+	}
+}
+
+// --- Parity suite: MemoryJobStore always, PostgresJobStore when
+// TEST_DATABASE_URL is set (skipped by just check). ---
+
+// jobTestStore opens the Postgres job store against TEST_DATABASE_URL,
+// skipping the test when the variable is unset (mirroring taskTestStore).
+func jobTestStore(t *testing.T) JobStore {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres job store integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(func() {
+		// Clean up this run's rows (the interface has no Delete).
+		if _, err := s.pool.Exec(ctx, `DELETE FROM jobs WHERE repo LIKE 'itest-%'`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+		s.Close()
+	})
+	return NewPostgresJobStore(s)
+}
+
+// jobStoreBackends lists the stores the parity suite runs against; each
+// open func builds a fresh store (and skips inside its own subtest when
+// its backend is unavailable).
+func jobStoreBackends() []struct {
+	name string
+	open func(t *testing.T) JobStore
+} {
+	return []struct {
+		name string
+		open func(t *testing.T) JobStore
+	}{
+		{"memory", func(t *testing.T) JobStore {
+			s := NewMemoryJobStore()
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}},
+		{"postgres", func(t *testing.T) JobStore {
+			return jobTestStore(t)
+		}},
+	}
+}
+
+// runJobStoreParity runs fn against every backend as its own subtest.
+func runJobStoreParity(t *testing.T, fn func(t *testing.T, st JobStore)) {
+	t.Helper()
+	for _, be := range jobStoreBackends() {
+		t.Run(be.name, func(t *testing.T) {
+			fn(t, be.open(t))
+		})
+	}
+}
+
+// itestJob builds a fresh job row for the itest repo (cleaned up by
+// jobTestStore's DELETE).
+func itestJob(kind JobKind, status JobStatus) *Job {
+	return &Job{
+		Repo:      "itest/jobs",
+		TaskID:    "itest-task-" + uuid.NewString(),
+		Kind:      kind,
+		Status:    status,
+		CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+}
+
+func TestJobStoreCreateGetParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+
+		job := itestJob(JobKindSolve, JobStatusQueued)
+		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+		created, err := st.CreateJob(ctx, job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := uuid.Parse(created.ID); err != nil {
+			t.Fatalf("assigned id %q is not a UUIDv7: %v", created.ID, err)
+		}
+		if created.CreatedAt.IsZero() || created.UpdatedAt.IsZero() {
+			t.Fatalf("timestamps not stamped: %+v", created)
+		}
+
+		if _, err := st.GetJob(ctx, uuid.NewString()); !errors.Is(err, ErrJobNotFound) {
+			t.Fatalf("GetJob(missing) = %v, want ErrJobNotFound", err)
+		}
+		got, err := st.GetJob(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Repo != job.Repo || got.Kind != job.Kind || got.Status != job.Status ||
+			got.TaskID != job.TaskID || !got.CreatedAt.Equal(job.CreatedAt) {
+			t.Fatalf("round trip mismatch: %+v", got)
+		}
+		if got.ExternalRef == nil || got.ExternalRef.RunID != job.ExternalRef.RunID || got.ExternalRef.Attempt != 1 {
+			t.Fatalf("external_ref round trip = %+v", got.ExternalRef)
+		}
+
+		// Handing out a copy: mutating the returned job must not touch the store.
+		got.ExternalRef.Provider = "tampered"
+		again, err := st.GetJob(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again.ExternalRef.Provider != "github_actions" {
+			t.Fatalf("store aliased a handed-out copy: %+v", again.ExternalRef)
+		}
+
+		// Duplicate id is rejected.
+		dup := itestJob(JobKindCI, JobStatusQueued)
+		dup.ID = created.ID
+		if _, err := st.CreateJob(ctx, dup); err == nil {
+			t.Fatal("duplicate id must fail")
+		}
+
+		// Duplicate natural key is ErrJobConflict.
+		conflict := itestJob(JobKindCI, JobStatusQueued)
+		conflict.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: job.ExternalRef.RunID, Attempt: 1}
+		if _, err := st.CreateJob(ctx, conflict); !errors.Is(err, ErrJobConflict) {
+			t.Fatalf("duplicate external ref = %v, want ErrJobConflict", err)
+		}
+
+		// Unknown status is rejected at create.
+		bad := itestJob(JobKindCI, JobStatus("bogus"))
+		if _, err := st.CreateJob(ctx, bad); err == nil {
+			t.Fatal("unknown status must fail at create")
+		}
+
+		// Attempt is clamped to >= 1 on create.
+		clamped := itestJob(JobKindCI, JobStatusQueued)
+		clamped.ExternalRef = &JobExternalRef{Provider: "tekton", RunID: uuid.NewString(), Attempt: 0}
+		created, err = st.CreateJob(ctx, clamped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created.ExternalRef.Attempt != 1 {
+			t.Fatalf("attempt not clamped: %+v", created.ExternalRef)
+		}
+	})
+}
+
+func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		runID := uuid.NewString()
+
+		// Absent key: insert.
+		job := itestJob(JobKindSolve, JobStatusQueued)
+		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1}
+		first, err := st.UpsertByExternalRef(ctx, job, func(existing, _ *Job) (*Job, error) {
+			t.Fatal("merge must not run on the insert path")
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := uuid.Parse(first.ID); err != nil {
+			t.Fatalf("assigned id %q is not a UUID: %v", first.ID, err)
+		}
+
+		// Idempotent re-delivery of the same key: merge runs, one row.
+		var sawExisting, sawIncoming bool
+		second, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:        job.Repo,
+			Kind:        JobKindSolve,
+			Status:      JobStatusRunning,
+			ExternalRef: &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1},
+		}, func(existing, incoming *Job) (*Job, error) {
+			sawExisting, sawIncoming = existing.ID == first.ID, incoming.Status == JobStatusRunning
+			merged := copyJob(*existing)
+			merged.Status = JobStatusRunning
+			merged.StartedAt = incoming.StartedAt
+			return &merged, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sawExisting || !sawIncoming {
+			t.Fatalf("merge args wrong: sawExisting=%v sawIncoming=%v", sawExisting, sawIncoming)
+		}
+		if second.ID != first.ID || second.Status != JobStatusRunning ||
+			!second.CreatedAt.Equal(first.CreatedAt) {
+			t.Fatalf("upsert merge result wrong: %+v (first %+v)", second, first)
+		}
+		list, err := st.ListJobsByRepo(ctx, job.Repo, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := countJobsWithRef(list, runID); n != 1 {
+			t.Fatalf("idempotent upsert left %d rows for run %s, want 1", n, runID)
+		}
+
+		// Distinct attempts are distinct rows (immutable row per attempt).
+		third, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:        job.Repo,
+			Kind:        JobKindSolve,
+			Status:      JobStatusQueued,
+			ExternalRef: &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 2},
+		}, func(existing, _ *Job) (*Job, error) {
+			t.Fatal("attempt 2 is a new row; merge must not run")
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if third.ID == first.ID {
+			t.Fatal("attempt 2 must be a distinct row")
+		}
+
+		// Merge status regression is rejected (ErrJobStatusRegression).
+		if _, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:        job.Repo,
+			Status:      JobStatusQueued,
+			ExternalRef: &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1},
+		}, func(existing, _ *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = JobStatusQueued // running → queued: regression
+			return &merged, nil
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("merge regression = %v, want ErrJobStatusRegression", err)
+		}
+
+		// Missing external ref is an error.
+		if _, err := st.UpsertByExternalRef(ctx, itestJob(JobKindCI, JobStatusQueued),
+			func(existing, _ *Job) (*Job, error) { return existing, nil }); err == nil {
+			t.Fatal("upsert without external_ref must fail")
+		}
+
+		// Merge error propagates without persisting.
+		boom := errors.New("boom")
+		if _, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:        job.Repo,
+			Status:      JobStatusQueued,
+			ExternalRef: &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1},
+		}, func(existing, _ *Job) (*Job, error) { return nil, boom }); !errors.Is(err, boom) {
+			t.Fatalf("merge error = %v, want boom", err)
+		}
+	})
+}
+
+func TestJobStoreLookupByExternalRefParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		runID := uuid.NewString()
+		seed := func(attempt int, status JobStatus) *Job {
+			t.Helper()
+			job := itestJob(JobKindCI, status)
+			job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: attempt}
+			created, err := st.CreateJob(ctx, job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return created
+		}
+		a1 := seed(1, JobStatusFailed)
+		a2 := seed(2, JobStatusRunning)
+
+		// Exact attempt match.
+		got, err := st.LookupByExternalRef(ctx, "github_actions", "itest/jobs", runID, 1)
+		if err != nil || got.ID != a1.ID {
+			t.Fatalf("exact attempt lookup = (%+v, %v), want attempt 1 job", got, err)
+		}
+		// attempt <= 0 falls back to the latest attempt.
+		got, err = st.LookupByExternalRef(ctx, "github_actions", "itest/jobs", runID, 0)
+		if err != nil || got.ID != a2.ID {
+			t.Fatalf("latest-attempt lookup = (%+v, %v), want attempt 2 job", got, err)
+		}
+		got, err = st.LookupByExternalRef(ctx, "github_actions", "itest/jobs", runID, -3)
+		if err != nil || got.ID != a2.ID {
+			t.Fatalf("negative-attempt lookup = (%+v, %v), want latest job", got, err)
+		}
+		// Mismatches are ErrJobNotFound.
+		for _, miss := range []struct {
+			provider, repo, runID string
+			attempt               int
+		}{
+			{"tekton", "itest/jobs", runID, 1},
+			{"github_actions", "other/repo", runID, 1},
+			{"github_actions", "itest/jobs", "no-such-run", 1},
+			{"github_actions", "itest/jobs", runID, 3},
+		} {
+			if _, err := st.LookupByExternalRef(ctx, miss.provider, miss.repo, miss.runID, miss.attempt); !errors.Is(err, ErrJobNotFound) {
+				t.Fatalf("LookupByExternalRef(%+v) = %v, want ErrJobNotFound", miss, err)
+			}
+		}
+	})
+}
+
+func TestJobStoreUpdateJobParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		job := itestJob(JobKindReview, JobStatusQueued)
+		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+		created, err := st.CreateJob(ctx, job)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Absent job: ErrJobNotFound, fn never called.
+		if _, err := st.UpdateJob(ctx, uuid.NewString(), func(*Job) (*Job, error) {
+			t.Fatal("fn must not run for an absent job")
+			return nil, nil
+		}); !errors.Is(err, ErrJobNotFound) {
+			t.Fatalf("UpdateJob(missing) = %v, want ErrJobNotFound", err)
+		}
+
+		// Transition queued → running with timestamps.
+		started := time.Now().UTC().Truncate(time.Millisecond)
+		out, err := st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+			cur.Status = JobStatusRunning
+			cur.StartedAt = &started
+			return cur, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Status != JobStatusRunning || out.StartedAt == nil ||
+			!out.CreatedAt.Equal(created.CreatedAt) {
+			t.Fatalf("update result wrong: %+v", out)
+		}
+
+		// Monotonic guard: running → queued is rejected.
+		if _, err := st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+			cur.Status = JobStatusQueued
+			return cur, nil
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("regressing update = %v, want ErrJobStatusRegression", err)
+		}
+		// ... and nothing was persisted.
+		got, err := st.GetJob(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != JobStatusRunning {
+			t.Fatalf("rejected update persisted: %+v", got)
+		}
+
+		// Terminal → different terminal is rejected; identical status is an
+		// allowed idempotent write.
+		finish := func(status JobStatus) {
+			if _, err := st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+				cur.Status = status
+				return cur, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		finish(JobStatusSucceeded)
+		if _, err := st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+			cur.Status = JobStatusFailed
+			return cur, nil
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("succeeded → failed = %v, want ErrJobStatusRegression", err)
+		}
+		// Idempotent same-status write with a new conclusion.
+		out, err = st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+			cur.Conclusion = "flaky"
+			return cur, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Status != JobStatusSucceeded || out.Conclusion != "flaky" {
+			t.Fatalf("idempotent update wrong: %+v", out)
+		}
+
+		// fn error aborts with no write; (nil, nil) is a no-op.
+		boom := errors.New("boom")
+		if _, err := st.UpdateJob(ctx, created.ID, func(*Job) (*Job, error) { return nil, boom }); !errors.Is(err, boom) {
+			t.Fatalf("fn error = %v, want boom", err)
+		}
+		drop, err := st.UpdateJob(ctx, created.ID, func(*Job) (*Job, error) { return nil, nil })
+		if drop != nil || err != nil {
+			t.Fatalf("drop update = (%v, %v)", drop, err)
+		}
+
+		// fn returning a mismatched id is an error.
+		if _, err := st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+			cur.ID = uuid.NewString()
+			return cur, nil
+		}); err == nil {
+			t.Fatal("mismatched id must fail")
+		}
+	})
+}
+
+func TestJobStoreListParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		taskID := "itest-task-" + uuid.NewString()
+		// ListJobsByTask ordering: created_at ASC regardless of insert order.
+		newest := itestJob(JobKindCI, JobStatusQueued)
+		newest.TaskID, newest.CreatedAt = taskID, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+		middle := itestJob(JobKindCI, JobStatusQueued)
+		middle.TaskID, middle.CreatedAt = taskID, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		oldest := itestJob(JobKindCI, JobStatusQueued)
+		oldest.TaskID, oldest.CreatedAt = taskID, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		other := itestJob(JobKindCI, JobStatusQueued)
+		other.CreatedAt = time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		for _, j := range []*Job{newest, other, oldest, middle} {
+			if _, err := st.CreateJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err := st.ListJobsByTask(ctx, taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 3 || list[0].ID != oldest.ID || list[1].ID != middle.ID || list[2].ID != newest.ID {
+			t.Fatalf("ListJobsByTask order = %v, want oldest/middle/newest", jobIDs(list))
+		}
+		if empty, err := st.ListJobsByTask(ctx, "itest-no-such-task"); err != nil || len(empty) != 0 {
+			t.Fatalf("ListJobsByTask(unknown) = (%v, %v)", empty, err)
+		}
+
+		// ListJobsByRepo ordering: created_at DESC, bounded limit.
+		repo := "itest/jobs-" + uuid.NewString()
+		a := itestJob(JobKindCI, JobStatusQueued)
+		b := itestJob(JobKindCI, JobStatusQueued)
+		c := itestJob(JobKindCI, JobStatusQueued)
+		a.Repo, b.Repo, c.Repo = repo, repo, repo
+		a.CreatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.CreatedAt = time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+		c.CreatedAt = time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+		for _, j := range []*Job{a, b, c} {
+			if _, err := st.CreateJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err = st.ListJobsByRepo(ctx, repo, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 2 || list[0].ID != c.ID || list[1].ID != b.ID {
+			t.Fatalf("ListJobsByRepo(limit=2) = %v, want newest two DESC", jobIDs(list))
+		}
+		if _, err := st.ListJobsByRepo(ctx, repo, 0); err == nil {
+			t.Fatal("limit 0 must fail")
+		}
+		if _, err := st.ListJobsByRepo(ctx, repo, -1); err == nil {
+			t.Fatal("negative limit must fail")
+		}
+	})
+}
+
+func countJobsWithRef(jobs []Job, runID string) int {
+	n := 0
+	for _, j := range jobs {
+		if j.ExternalRef != nil && j.ExternalRef.RunID == runID {
+			n++
+		}
+	}
+	return n
+}
+
+func jobIDs(jobs []Job) []string {
+	out := make([]string, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, j.ID)
+	}
+	return out
+}
+
+// TestJobStoreConcurrentUpsertSmoke hammers one natural key from
+// concurrent goroutines: every delivery either inserts the row or merges
+// into it, and exactly one row exists at the end (memory: mutex;
+// Postgres: advisory lock + unique index backstop).
+func TestJobStoreConcurrentUpsertSmoke(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		runID := uuid.NewString()
+		const n = 8
+		errs := make(chan error, n)
+		for i := 0; i < n; i++ {
+			go func() {
+				_, err := st.UpsertByExternalRef(ctx, &Job{
+					Repo:   "itest/jobs",
+					Kind:   JobKindCI,
+					Status: JobStatusQueued,
+					ExternalRef: &JobExternalRef{
+						Provider: "github_actions", RunID: runID, Attempt: 1,
+					},
+				}, func(existing, incoming *Job) (*Job, error) {
+					// Only ever move queued → running: monotonic for every
+					// interleaving of the concurrent deliveries.
+					merged := copyJob(*existing)
+					if existing.Status == JobStatusQueued {
+						merged.Status = JobStatusRunning
+					}
+					return &merged, nil
+				})
+				errs <- err
+			}()
+		}
+		for i := 0; i < n; i++ {
+			if err := <-errs; err != nil {
+				t.Errorf("concurrent upsert: %v", err)
+			}
+		}
+		list, err := st.ListJobsByRepo(ctx, "itest/jobs", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := countJobsWithRef(list, runID); n != 1 {
+			t.Fatalf("concurrent upserts left %d rows for run %s, want 1", n, runID)
+		}
+	})
+}
