@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -82,14 +83,23 @@ type waveWrapSpawner struct {
 	endpoint string
 	running  map[string]bool
 	spawns   int
+	specs    []SpawnSpec
 }
 
 func (s *waveWrapSpawner) Spawn(_ context.Context, spec SpawnSpec) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.spawns++
+	s.specs = append(s.specs, spec)
 	s.running[spec.SessionID] = true
 	return s.endpoint, nil
+}
+
+// spawnSpecs returns the recorded SpawnSpecs in call order.
+func (s *waveWrapSpawner) spawnSpecs() []SpawnSpec {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]SpawnSpec(nil), s.specs...)
 }
 
 func (s *waveWrapSpawner) Endpoint(id string) (string, bool) {
@@ -353,9 +363,11 @@ func (s *waveWrapSpawnFailSpawner) Stop(context.Context, string) error {
 }
 func (s *waveWrapSpawnFailSpawner) CloseAll() error { return nil }
 
-// TestWaveWrapClosedSessionSkipped: a closed planner is terminal in this
-// draft — the wrap-up is skipped, the session untouched, no stamp.
-func TestWaveWrapClosedSessionSkipped(t *testing.T) {
+// TestWaveWrapClosedSessionForksAndDelivers: closed is terminal for direct
+// delivery, so the hook stamps WaveWrapUpAt on the ORIGINAL session, forks
+// it in-process (kind + ForkedFrom preserved), and delivers the wrap-up
+// prompt to the fork through the active-state path (issue #780).
+func TestWaveWrapClosedSessionForksAndDelivers(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
@@ -363,14 +375,102 @@ func TestWaveWrapClosedSessionSkipped(t *testing.T) {
 
 	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
 	waitWaveWrapUps(t, srv)
-	if n := daemon.promptCount(); n != 0 {
-		t.Fatalf("daemon prompts = %d, want 0 for a closed planner", n)
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want 1 (the wrap-up fork)", n)
 	}
-	if n := sp.spawnCount(); n != 0 {
-		t.Fatalf("spawner spawns = %d, want 0 for a closed planner", n)
+	spec := sp.spawnSpecs()[0]
+	if spec.SessionID == "sess-wave" {
+		t.Fatal("wrap-up must spawn a fresh fork session, not re-spawn the closed planner")
 	}
-	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" || meta.Status != sessions.StatusClosed {
-		t.Fatalf("closed planner mutated: WaveWrapUpAt=%q status=%q", meta.WaveWrapUpAt, meta.Status)
+	if spec.SessionKind != sessions.KindPlanner {
+		t.Fatalf("fork spawn spec kind = %q, want planner", spec.SessionKind)
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, "get_session_progress") || !strings.Contains(p, "create_draft") {
+		t.Fatalf("fork wrap-up prompt missing required instructions: %q", p)
+	}
+	// The fork's linkage/tasks are empty, so the fork prompt must point the
+	// verification step at the ORIGINAL session's ID (issue #780 review).
+	if p := daemon.lastPrompt(); !strings.Contains(p, waveWrapUpForkPromptSuffix("sess-wave")) {
+		t.Fatalf("fork wrap-up prompt missing the original-session get_session_progress pointer (sess-wave): %q", p)
+	}
+	orig := loadWaveMeta(t, srv)
+	if orig.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty on the original session")
+	}
+	if orig.Status != sessions.StatusClosed {
+		t.Fatalf("original status = %q, want closed (untouched)", orig.Status)
+	}
+	fork, err := srv.state.Get(ctx, spec.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fork.ForkedFrom != "sess-wave" {
+		t.Fatalf("fork forked_from = %q, want sess-wave", fork.ForkedFrom)
+	}
+	if fork.SessionKind != sessions.KindPlanner {
+		t.Fatalf("fork session kind = %q, want planner", fork.SessionKind)
+	}
+	if fork.Status != sessions.StatusActive {
+		t.Fatalf("fork status = %q, want active", fork.Status)
+	}
+}
+
+// TestWaveWrapClosedForkInheritsThreadMapping: the fork copies the closed
+// planner's Slack thread mapping so the fork's events thread onto the
+// original root (issue #780).
+func TestWaveWrapClosedForkInheritsThreadMapping(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
+	threads := notify.NewMemoryThreadStore(time.Hour)
+	srv.notifyThreadStore = threads
+	if err := threads.Put(ctx, "sess-wave", "C-wave", "111.222"); err != nil {
+		t.Fatal(err)
+	}
+	seedWaveTask(t, tasks, "task-cf-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+	}
+	ch, tsRef, ok, err := threads.Lookup(ctx, sp.spawnSpecs()[0].SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || ch != "C-wave" || tsRef != "111.222" {
+		t.Fatalf("fork thread mapping = (%q, %q, ok=%v), want (C-wave, 111.222, true)", ch, tsRef, ok)
+	}
+}
+
+// TestWaveWrapClosedRepeatSignalForksOnce: the WaveWrapUpAt guard on the
+// ORIGINAL session (stamped before the fork) blocks a second fork/prompt
+// when a later completion signal for the same wave arrives (issue #780).
+func TestWaveWrapClosedRepeatSignalForksOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
+	seedWaveTask(t, tasks, "task-c2-1", 1, state.TaskStatusSolving)
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := sp.spawnCount(); n != 1 || daemon.promptCount() != 1 {
+		t.Fatalf("after first signal: spawns=%d prompts=%d, want 1/1", sp.spawnCount(), daemon.promptCount())
+	}
+
+	// Late/overlapping completion signal: direct hook re-entry with the
+	// already-done task must not fork again.
+	done := getTaskPtr(t, tasks, "task-c2-1")
+	srv.maybeWaveWrapUp(ctx, done)
+	waitWaveWrapUps(t, srv)
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want still 1 (WaveWrapUpAt must block a second fork)", n)
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want still 1", n)
 	}
 }
 
@@ -400,6 +500,77 @@ func TestWaveWrapAtMostOnceUnderDuplicateSignals(t *testing.T) {
 	waitWaveWrapUps(t, srv)
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want still 1 (WaveWrapUpAt must block re-delivery)", n)
+	}
+}
+
+// closeRaceStateStore simulates the close race (issue #780 review): the
+// first Update on the target session flips it to closed in the store
+// BEFORE delegating, so the guarded stamp fn observes a planner that was
+// closed in the window between maybeWaveWrapUp's snapshot load and its
+// guarded Update.
+type closeRaceStateStore struct {
+	state.SessionStateStore
+	once sync.Once
+	id   string
+}
+
+func (s *closeRaceStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	s.once.Do(func() {
+		if id != s.id {
+			return
+		}
+		m, err := s.SessionStateStore.Get(ctx, id)
+		if err != nil {
+			return
+		}
+		m.Status = sessions.StatusClosed
+		_ = s.SessionStateStore.Save(ctx, m)
+	})
+	return s.SessionStateStore.Update(ctx, id, fn)
+}
+
+// TestWaveWrapCloseRaceRoutesThroughFork: a planner closed in the window
+// between the snapshot load and the guarded stamp Update must NOT have its
+// wrap-up silently dropped — the hook routes it through the same closed-fork
+// path (stamp on the original, fork, deliver to the fork), because the done
+// transition already fired and no later completion signal will arrive.
+func TestWaveWrapCloseRaceRoutesThroughFork(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-crace-1", 1, state.TaskStatusSolving)
+	// The planner closes between the snapshot load and the guarded stamp.
+	srv.state = &closeRaceStateStore{SessionStateStore: srv.state, id: "sess-wave"}
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want 1 (close race must fork, not drop the wrap-up)", n)
+	}
+	spec := sp.spawnSpecs()[0]
+	if spec.SessionID == "sess-wave" {
+		t.Fatal("close race must spawn a fresh fork session, not re-spawn the closed planner")
+	}
+	if spec.SessionKind != sessions.KindPlanner {
+		t.Fatalf("fork spawn spec kind = %q, want planner", spec.SessionKind)
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+	}
+	orig := loadWaveMeta(t, srv)
+	if orig.Status != sessions.StatusClosed {
+		t.Fatalf("original status = %q, want closed (untouched)", orig.Status)
+	}
+	if orig.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty on the original session after the close-race fork")
+	}
+	fork, err := srv.state.Get(ctx, spec.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fork.ForkedFrom != "sess-wave" || fork.SessionKind != sessions.KindPlanner || fork.Status != sessions.StatusActive {
+		t.Fatalf("fork meta = (forked_from=%q, kind=%q, status=%q), want (sess-wave, planner, active)", fork.ForkedFrom, fork.SessionKind, fork.Status)
 	}
 }
 
@@ -565,6 +736,97 @@ func TestWaveWrapPauseDuringDeliveryResumesAndDelivers(t *testing.T) {
 	}
 }
 
+// TestWaveWrapCloseDuringDeliveryForksAndDelivers: a planner closed AFTER
+// the WaveWrapUpAt stamp but before/during the dispatch (issue #780 review)
+// answers 409 session_inactive/closed; the delivery must take the
+// closed-fork path (fork, deliver to the fork) instead of fail-fasting and
+// permanently forfeiting the already-stamped wrap-up.
+func TestWaveWrapCloseDuringDeliveryForksAndDelivers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-cd-1", 1, state.TaskStatusSolving)
+
+	// Snapshot as maybeWaveWrapUp would take it: active planner + tasks.
+	snapshot, err := srv.loadMetadata(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasksList, err := srv.tasks.ListTasks(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := BuildWaveWrapUpPrompt(snapshot, tasksList)
+
+	// The planner closes between the stamp/snapshot and the dispatch.
+	if _, err := srv.state.Update(ctx, "sess-wave", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+		m.Status = sessions.StatusClosed
+		return m, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sp.Stop(ctx, "sess-wave")
+
+	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt)
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want 1 (close-during-delivery must fork, not forfeit the wrap-up)", n)
+	}
+	spec := sp.spawnSpecs()[0]
+	if spec.SessionID == "sess-wave" {
+		t.Fatal("close-during-delivery must spawn a fresh fork session, not re-spawn the closed planner")
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+	}
+	// The fork prompt must point the verification step at the ORIGINAL
+	// session's ID (issue #780 review).
+	if p := daemon.lastPrompt(); !strings.Contains(p, waveWrapUpForkPromptSuffix("sess-wave")) {
+		t.Fatalf("close-during-delivery fork prompt missing the original-session get_session_progress pointer (sess-wave): %q", p)
+	}
+	orig := loadWaveMeta(t, srv)
+	if orig.Status != sessions.StatusClosed {
+		t.Fatalf("original status = %q, want closed (untouched)", orig.Status)
+	}
+	fork, err := srv.state.Get(ctx, spec.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fork.ForkedFrom != "sess-wave" || fork.SessionKind != sessions.KindPlanner || fork.Status != sessions.StatusActive {
+		t.Fatalf("fork meta = (forked_from=%q, kind=%q, status=%q), want (sess-wave, planner, active)", fork.ForkedFrom, fork.SessionKind, fork.Status)
+	}
+}
+
+// TestWaveWrapForkClosedDuringDeliveryDoesNotRefork: a close landing while
+// the closed-fork path is delivering to its OWN fork fails fast with no
+// second fork — the fork's meta carries ForkedFrom, and re-forking would
+// risk a fork chain (issue #780 review: the recovery is bounded to one
+// level).
+func TestWaveWrapForkClosedDuringDeliveryDoesNotRefork(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, _, daemon, sp := waveWrapFixture(t, true, sessions.StatusActive)
+	// A wave-wrap-up fork (as waveWrapUpClosedFork would create) closed
+	// while its delivery is in flight.
+	fork := sessions.Metadata{
+		SessionID:   "sess-fork",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/r",
+		ForkedFrom:  "sess-wave",
+	}
+	if err := srv.state.Save(ctx, &fork); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.deliverWaveWrapUp(ctx, "sess-fork", &fork, "wrap up the wave")
+	if n := sp.spawnCount(); n != 0 {
+		t.Fatalf("spawner spawns = %d, want 0 (a fork is never re-forked)", n)
+	}
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 (the close is terminal for the fork)", n)
+	}
+}
+
 // TestWaveCompleteTable pins the waveComplete predicate directly.
 func TestWaveCompleteTable(t *testing.T) {
 	t.Parallel()
@@ -607,6 +869,20 @@ func TestBuildWaveWrapUpPromptContent(t *testing.T) {
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("wrap-up prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+// TestWaveWrapUpForkPromptSuffixContent pins the fork-path prompt pointer
+// (issue #780 review): the suffix must name the ORIGINAL session's ID for
+// get_session_progress, so the fork's verification step is not vacuous on
+// the closed-fork path (the fork's own linkage/tasks are empty).
+func TestWaveWrapUpForkPromptSuffixContent(t *testing.T) {
+	t.Parallel()
+	suffix := waveWrapUpForkPromptSuffix("sess-original")
+	for _, want := range []string{"fork", "sess-original", `get_session_progress`, `session_id "sess-original"`} {
+		if !strings.Contains(suffix, want) {
+			t.Errorf("fork prompt suffix missing %q:\n%s", want, suffix)
 		}
 	}
 }

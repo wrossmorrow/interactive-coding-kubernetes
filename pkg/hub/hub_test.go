@@ -788,3 +788,179 @@ func TestPlannerWaveWrapUpE2E(t *testing.T) {
 	}
 	t.Fatalf("timed out waiting for planner_turn_end (wrap-up turn) for session %s", id)
 }
+
+// TestPlannerWaveWrapUpClosedForkE2E is the spawner-parity E2E for the
+// closed-session wave wrap-up (issue #780): the planner is closed before
+// its wave completes, so the wave hook stamps WaveWrapUpAt on the original
+// session, forks it in-process through the LocalSpawner (the k8s proxy), and
+// delivers the wrap-up prompt to the fork — the fork's turn runs to
+// completion (planner_turn_end on the FORK's session id) with the planner
+// kind preserved.
+func TestPlannerWaveWrapUpClosedForkE2E(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	sessiondBin := buildSessiondBin(t)
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workRoot := t.TempDir()
+	fakePi := filepath.Join(repoRoot(t), "testdata", "fake-pi.mjs")
+
+	var hubSrv *hub.Server
+	spawner := hub.NewLocalSpawner(hub.LocalSpawnerConfig{
+		SessiondBin:      sessiondBin,
+		WorkRoot:         workRoot,
+		PiBin:            "node",
+		PiArgs:           fakePi,
+		FlushIntervalSec: 60,
+		OnExit: func(id string) {
+			if hubSrv != nil {
+				hubSrv.NotifyExit(id)
+			}
+		},
+	})
+	defer func() { _ = spawner.CloseAll() }()
+
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	hubSrv = hub.NewServer(hub.Config{
+		Store:               store,
+		Spawner:             spawner,
+		Catalog:             piconfig.DefaultCatalog(),
+		UIFS:                ui.FS(),
+		Tasks:               tasks,
+		TasksWaveWrapUp:     true,
+		GitHubWebhookSecret: "e2e-wave-fork-secret",
+	})
+	ts := httptest.NewServer(hubSrv.Routes())
+	defer ts.Close()
+	hubSrv.SetHubBaseURL(ts.URL)
+
+	watcher := hub.NewTaskWatcher(hubSrv, nil, 0)
+	hubSrv.SetGitHubWebhookHandler(watcher.HandleGitHubWebhookEvent)
+
+	// 1. CREATE the planner session and wait for its live sandbox.
+	resp := postJSON(t, ts.URL+"/api/sessions", map[string]any{
+		"kind":      "planner",
+		"name":      "wave-plan-closed-e2e",
+		"repo":      "o/r",
+		"toolchain": "golang",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create status = %d: %s", resp.StatusCode, string(b))
+	}
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	id := created.SessionID
+	waitForActive(t, ts.URL, id)
+
+	// 2. CLOSE the planner: closed is terminal for direct delivery, so the
+	// wrap-up must route through a fork (issue #780).
+	closeResp := postJSON(t, ts.URL+"/api/sessions/"+id+"/close", map[string]any{})
+	if closeResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(closeResp.Body)
+		t.Fatalf("close status = %d: %s", closeResp.StatusCode, string(b))
+	}
+	_ = closeResp.Body.Close()
+
+	// 3. Seed the planner's single-task wave (issue #1, in flight).
+	task := &state.Task{
+		ID:               "task-wave-fork-e2e",
+		Repo:             "o/r",
+		Title:            "Wave task",
+		Body:             "body",
+		Status:           state.TaskStatusSolving,
+		PlannerSessionID: id,
+		ExternalRef: &state.TaskExternalRef{
+			Provider: "github",
+			Number:   1,
+			URL:      "https://github.com/o/r/issues/1",
+		},
+	}
+	if err := tasks.CreateTask(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. POST a signed "issues closed" webhook for the wave's issue.
+	body := []byte(`{"action":"closed","issue":{"number":1,"state":"closed","state_reason":"completed","title":"Wave task","repository":{"full_name":"o/r"},"html_url":"https://github.com/o/r/issues/1"}}`)
+	mac := hmac.New(sha256.New, []byte("e2e-wave-fork-secret"))
+	mac.Write(body)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/webhooks/github", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Event", "issues")
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	webhookResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = webhookResp.Body.Close()
+	if webhookResp.StatusCode != http.StatusOK {
+		t.Fatalf("webhook status = %d, want 200", webhookResp.StatusCode)
+	}
+
+	// 5. The wrap-up lands on a FORK of the closed planner: wait for a
+	// planner_turn_end event on a session other than the closed original.
+	deadline := time.Now().Add(30 * time.Second)
+	forkID := ""
+	for time.Now().Before(deadline) && forkID == "" {
+		evs, err := hubSrv.EventLog().List(context.Background(), events.EventFilter{
+			Type: "planner_turn_end", Limit: 50,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range evs {
+			if ev.SessionID != "" && ev.SessionID != id {
+				forkID = ev.SessionID
+				break
+			}
+		}
+		if forkID == "" {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if forkID == "" {
+		t.Fatalf("timed out waiting for planner_turn_end on the wrap-up fork of %s", id)
+	}
+
+	// 6. The fork is a live planner session forked from the closed original,
+	// and the original carries the at-most-once stamp (unchanged closed).
+	getResp, err := http.Get(ts.URL + "/api/sessions/" + forkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fork sessions.Metadata
+	_ = json.NewDecoder(getResp.Body).Decode(&fork)
+	_ = getResp.Body.Close()
+	if fork.SessionKind != sessions.KindPlanner {
+		t.Fatalf("fork kind = %q, want planner", fork.SessionKind)
+	}
+	if fork.ForkedFrom != id {
+		t.Fatalf("fork forked_from = %q, want %q", fork.ForkedFrom, id)
+	}
+
+	origResp, err := http.Get(ts.URL + "/api/sessions/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var orig sessions.Metadata
+	_ = json.NewDecoder(origResp.Body).Decode(&orig)
+	_ = origResp.Body.Close()
+	if orig.WaveWrapUpAt == "" {
+		t.Fatalf("original session %s has no WaveWrapUpAt stamp", id)
+	}
+	if orig.Status != sessions.StatusClosed {
+		t.Fatalf("original status = %q, want closed (untouched)", orig.Status)
+	}
+}

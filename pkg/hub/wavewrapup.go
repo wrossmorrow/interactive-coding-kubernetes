@@ -46,9 +46,20 @@ package hub
 //     dispatch: delivery reloads the row and takes the same resume-once-
 //     then-deliver path, so a resumable session doesn't forfeit the
 //     already-stamped wrap-up;
-//   - closed: terminal in this draft — the skipped wrap-up is logged and
-//     the session is left untouched (fork-based delivery is a follow-up
-//     draft).
+//   - closed (issue #780): closed is terminal for direct delivery (prompt/
+//     rejoin routes 409), so the hook stamps the at-most-once WaveWrapUpAt
+//     guard on the ORIGINAL session, forks it in-process through the
+//     forkSessionCore (the fork keeps the planner kind, transcript, workspace
+//     bundle, and Slack thread mapping), and delivers the wrap-up prompt to
+//     the fork through the active-state path. The stamp lives on the
+//     original session BEFORE the fork, so a later completion signal for the
+//     same wave never forks again; a fork/spawn failure degrades to a logged
+//     skip. A close that lands DURING delivery (after the stamp, before or
+//     during the dispatch retry loop — on the live path or the closed-fork
+//     path) takes the same fork-and-deliver recovery on the 409
+//     session_inactive/closed, so the already-stamped wrap-up is never
+//     forfeited to a mid-delivery close; a close of the fork itself fails
+//     fast with an operator-visible log (no fork-of-fork).
 //
 // A stuck in_review card (PR closed unmerged / issue left open) does NOT
 // fire the wave: waveComplete requires every task terminal, so the
@@ -138,6 +149,19 @@ func BuildWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
 	return b.String()
 }
 
+// waveWrapUpForkPromptSuffix is appended to the wrap-up prompt when it is
+// delivered to a FORK (the closed-session path, issue #780): the fork
+// inherits the source's transcript but none of the hub-owned linkage
+// (IssueRefs/IssueNumbers/SubmittedDrafts) and the wave's Tasks are keyed by
+// the ORIGINAL planner's session ID, so get_session_progress / list_linked_*
+// called on the fork return empty. Pointing the prompt at the original
+// session's ID keeps the merge-verification step meaningful on the fork path
+// (the fork's repo-scoped MCP token authorizes reads of the original
+// session in the same repo).
+func waveWrapUpForkPromptSuffix(sourceID string) string {
+	return fmt.Sprintf("\n\nNote: this session is a fork of the original planner session %s, which is closed. The wave's tasks, linked issues/PRs, and drafts are keyed to the original session (not this fork), so call `get_session_progress` with session_id %q — the original session — for the step-1 verification.", sourceID, sourceID)
+}
+
 // maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
 // CAS-verified queued/solving/in_review → done transitions in
 // markTaskDoneForIssue and markTaskDoneForPR and on the draft → abandoned
@@ -172,10 +196,9 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	}
 	switch {
 	case meta.Status == sessions.StatusClosed:
-		// Terminal in this draft: leave the session untouched; the
-		// skipped wrap-up is logged, and fork-based delivery is a
-		// follow-up draft.
-		log.Printf("wave wrap-up: planner %s is closed; skipping wrap-up delivery (fork-based delivery is a follow-up draft)", plannerID)
+		// Closed is terminal for direct delivery: route the wrap-up
+		// through a fork (issue #780) instead of skipping it.
+		s.waveWrapUpClosedFork(ctx, plannerID, meta, tasks)
 		return
 	case meta.SessionKind.IsAutomated():
 		log.Printf("wave wrap-up: skipping automated session %s", plannerID)
@@ -189,10 +212,22 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	// At-most-once guard: stamp WaveWrapUpAt BEFORE delivery under the
 	// guarded read-modify-write Update, so concurrent duplicate completion
 	// signals (webhook + poll overlap, late close signals) and any later
-	// transition find the stamp already set and skip. A closed or automated
-	// row that raced in since the snapshot is refused here too.
+	// transition find the stamp already set and skip. An automated row that
+	// raced in since the snapshot is refused here too; a planner CLOSED in
+	// the window between the snapshot load and this guarded Update is
+	// recorded (racedClosed) so the caller can route the wrap-up through
+	// the closed-fork path instead of silently dropping it — the done
+	// transition already fired, so no later completion signal will arrive.
+	var racedClosed bool
 	stamped, err := s.state.Update(ctx, plannerID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status == sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+		if existing == nil {
+			return nil, nil
+		}
+		if existing.WaveWrapUpAt != "" || existing.SessionKind.IsAutomated() {
+			return nil, nil
+		}
+		if existing.Status == sessions.StatusClosed {
+			racedClosed = true
 			return nil, nil
 		}
 		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
@@ -203,6 +238,14 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 		return
 	}
 	if stamped == nil {
+		if racedClosed {
+			// Closed between the snapshot and the stamp: take the same
+			// closed-fork path the snapshot-time closed case uses (its own
+			// guarded stamp keeps this at-most-once under repeats).
+			log.Printf("wave wrap-up: planner %s closed between snapshot and stamp; routing wrap-up through the closed-fork path", plannerID)
+			s.waveWrapUpClosedFork(ctx, plannerID, meta, tasks)
+			return
+		}
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", plannerID)
 		return
 	}
@@ -220,6 +263,62 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	}()
 }
 
+// waveWrapUpClosedFork is the closed-session delivery path (issue #780):
+// closed is terminal for direct prompt/rejoin (the routes 409), so the hook
+// forks the closed planner through forkSessionCore — bearer-free, in-process,
+// same discipline as the internal dispatch in-process path — and delivers the
+// wrap-up prompt to the fork through the active-state path. The fork inherits
+// the transcript, so the prompt can reference the original plan without
+// replay.
+//
+// At-most-once: the WaveWrapUpAt guard is stamped on the ORIGINAL session
+// before forking (a fork is a fresh session; the guard on the source keeps a
+// later completion signal for the same wave from forking again). A replica
+// without a spawner (--role=web) or a fork/spawn failure degrades to a
+// logged skip: the guard stays stamped, and the operator can fork manually.
+func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sessions.Metadata, tasks []state.Task) {
+	if s.spawner == nil {
+		log.Printf("wave wrap-up: planner %s is closed but this replica has no spawner wired; skipping fork-based wrap-up delivery", id)
+		return
+	}
+	stamped, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status != sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+			return nil, nil
+		}
+		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
+		return existing, nil
+	})
+	if err != nil {
+		log.Printf("wave wrap-up: stamp closed planner %s: %v", id, err)
+		return
+	}
+	if stamped == nil {
+		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", id)
+		return
+	}
+	prompt := BuildWaveWrapUpPrompt(meta, tasks)
+	log.Printf("wave wrap-up: planner %s is closed (%d tasks); forking for wrap-up delivery", id, len(tasks))
+	// Detach from the webhook/poll request, same as the live-state path: the
+	// fork spawn + daemon-wait retry loop must outlive the delivery.
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.waveWrapUpWaitTimeout)
+	s.waveWrapUpWG.Add(1)
+	go func() {
+		defer s.waveWrapUpWG.Done()
+		defer cancel()
+		fork, ferr := s.forkSessionCore(wctx, id, forkOptions{}, "wave-wrap-up")
+		if ferr != nil {
+			log.Printf("wave wrap-up: fork of closed planner %s failed: %v (wrap-up undelivered; WaveWrapUpAt stays stamped on the source)", id, ferr)
+			return
+		}
+		log.Printf("wave wrap-up: created fork %s of closed planner %s; delivering wrap-up prompt to the fork", fork.SessionID, id)
+		// The fork is active with a live sandbox: the active-state delivery
+		// path (internal dispatch + daemon-wait retry loop) applies as-is.
+		// The fork prompt points get_session_progress at the ORIGINAL session
+		// (the fork's linkage/tasks are empty; see waveWrapUpForkPromptSuffix).
+		s.deliverWaveWrapUp(wctx, fork.SessionID, fork, prompt+waveWrapUpForkPromptSuffix(id))
+	}()
+}
+
 // deliverWaveWrapUp delivers the wrap-up prompt with the
 // slackbot.Listener.waitForDaemonAndPrompt discipline: a paused planner is
 // resumed exactly once through the rejoin core (issue #631 auto-resume
@@ -232,7 +331,11 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 // else fails fast so a delivered prompt is never duplicated and a terminal
 // session never burns the wait window. A pause that lands mid-delivery
 // (session_inactive/paused on dispatch) takes the same resume-once path so
-// the already-stamped wrap-up isn't forfeited on a resumable session.
+// the already-stamped wrap-up isn't forfeited on a resumable session, and a
+// close that lands mid-delivery (session_inactive/closed on dispatch) takes
+// the closed-fork path (issue #780 review) so it isn't forfeited either —
+// except on a fork, which is never re-forked (the fork's close fails fast
+// with an operator-visible log).
 func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *sessions.Metadata, prompt string) {
 	// resumed records that this delivery has already gone through the
 	// resume path (the paused-snapshot resume above, or the
@@ -283,6 +386,44 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 				log.Printf("wave wrap-up: planner %s paused during delivery; resumed and retrying", id)
 				continue
 			}
+		}
+		if errors.As(err, &de) && de.Status == http.StatusConflict &&
+			de.Code == DispatchCodeSessionInactive && de.SessionStatus == string(sessions.StatusClosed) &&
+			time.Now().Before(deadline) {
+			// Closed during delivery: a close landing after the WaveWrapUpAt
+			// stamp but before/during this dispatch (on the live path, or on
+			// the closed-fork path while the fork's daemon is still spawning)
+			// would fail fast and permanently forfeit the already-stamped
+			// wrap-up — the same defect class issue #780 closes at the
+			// snapshot seam. Recover the way the snapshot-time closed case
+			// does: fork the session and deliver to the fork. A close of the
+			// fork ITSELF fails fast (a fork is never re-forked — that would
+			// risk a fork chain), and a replica without a spawner cannot fork
+			// either; both degrade to an operator-visible log line with the
+			// stamp left standing.
+			if strings.TrimSpace(meta.ForkedFrom) != "" {
+				log.Printf("wave wrap-up: fork %s of closed planner %s closed during delivery; wrap-up undelivered (WaveWrapUpAt stays stamped on the source; the fork is not re-forked)", id, meta.ForkedFrom)
+				return
+			}
+			if s.spawner == nil {
+				log.Printf("wave wrap-up: planner %s closed during delivery and this replica has no spawner wired; wrap-up undelivered (WaveWrapUpAt stays stamped; fork manually to retry)", id)
+				return
+			}
+			log.Printf("wave wrap-up: planner %s closed during delivery; routing wrap-up through the closed-fork path", id)
+			fork, ferr := s.forkSessionCore(ctx, id, forkOptions{}, "wave-wrap-up")
+			if ferr != nil {
+				log.Printf("wave wrap-up: fork of %s after close-during-delivery failed: %v (wrap-up undelivered; WaveWrapUpAt stays stamped on the source)", id, ferr)
+				return
+			}
+			log.Printf("wave wrap-up: created fork %s of %s; delivering wrap-up prompt to the fork", fork.SessionID, id)
+			// The fork is active with a live sandbox: the active-state
+			// delivery path applies. The fork's meta carries ForkedFrom, so a
+			// close of the fork itself lands in the no-refork branch above —
+			// the recursion here is bounded to one level. The prompt points
+			// get_session_progress at the ORIGINAL session (the fork's linkage
+			// and tasks are empty; see waveWrapUpForkPromptSuffix).
+			s.deliverWaveWrapUp(ctx, fork.SessionID, fork, prompt+waveWrapUpForkPromptSuffix(id))
+			return
 		}
 		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {
 			select {
