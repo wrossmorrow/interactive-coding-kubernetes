@@ -898,6 +898,247 @@ function plannerSessionsOfCard(card) {
     .filter((o) => o && o.session_kind === "planner" && String(o.session_id || "").trim());
 }
 
+// ──────────────────────────────────────────── JobStore execution history
+
+// Issue #796 (Phase 2.2): the hub's JobStore ledger — fed by GitHub webhook
+// job ingest — is the run-history surface for the Factory card detail and
+// the Flow run counts. Read-only views over the Phase 2.1 endpoints
+// (GET /api/tasks/{id}/jobs and GET /api/jobs?repo=), cached with the same
+// TTL/backoff rules as the task-resolve surfaces. sessions remain the
+// telemetry source; JobStore rows only add execution history.
+const jobsByTask = new Map();     // task id → jobs[] (last rows for the task)
+const jobsRepoRows = new Map();   // repo → jobs[] (last /api/jobs payload)
+const jobsInflight = new Map();   // task id → in-flight fetch promise
+const jobsFetchedAt = new Map();  // task id → ms of last successful read
+const jobsRetryAt = new Map();    // task id → ms before a failed read retries
+const jobsRepoInflight = new Map();
+const jobsRepoFetchedAt = new Map();
+const jobsRepoRetryAt = new Map();
+
+function jobsNeedsFetch(taskId) {
+  const retryAt = jobsRetryAt.get(taskId);
+  if (retryAt != null && Date.now() < retryAt) return false;
+  const at = jobsFetchedAt.get(taskId);
+  return at == null || Date.now() - at >= TASK_SUMMARY_TTL_MS;
+}
+
+// fetchJobsForTask: the exact per-task history for the card detail. Failure
+// is silent-by-design (transient backoff): the detail section falls back to
+// its "loading" state rather than erroring.
+function fetchJobsForTask(taskId) {
+  const tid = String(taskId || "").trim();
+  if (!tid) return Promise.resolve([]);
+  if (jobsInflight.has(tid)) return jobsInflight.get(tid);
+  const p = fetch(`/api/tasks/${encodeURIComponent(tid)}/jobs`)
+    .then((r) => {
+      if (r.ok) return r.json();
+      throw new Error(`job history failed (HTTP ${r.status})`);
+    })
+    .then((data) => {
+      const jobs = data && Array.isArray(data.jobs) ? data.jobs : [];
+      jobsByTask.set(tid, jobs);
+      jobsFetchedAt.set(tid, Date.now());
+      jobsRetryAt.delete(tid);
+      return jobs;
+    })
+    .catch(() => {
+      jobsRetryAt.set(tid, Date.now() + TASK_SUMMARY_RETRY_MS);
+      return [];
+    })
+    .finally(() => jobsInflight.delete(tid));
+  jobsInflight.set(tid, p);
+  return p;
+}
+
+function jobsRepoNeedsFetch(repo) {
+  const retryAt = jobsRepoRetryAt.get(repo);
+  if (retryAt != null && Date.now() < retryAt) return false;
+  const at = jobsRepoFetchedAt.get(repo);
+  return at == null || Date.now() - at >= TASK_SUMMARY_TTL_MS;
+}
+
+// fetchRepoJobs: the repo-wide ledger window (GET /api/jobs?repo=) used by
+// the Flow run-count badges. The 404 repo-scope refusal is permanent (the
+// viewer gate); everything else is a transient failure that backs off.
+function fetchRepoJobs(repo) {
+  if (jobsRepoInflight.has(repo)) return jobsRepoInflight.get(repo);
+  const p = fetch(`/api/jobs?repo=${encodeURIComponent(repo)}&limit=200`)
+    .then((r) => {
+      if (r.ok) return r.json();
+      if (r.status === 404) return "refused";
+      throw new Error(`job listing failed (HTTP ${r.status})`);
+    })
+    .then((data) => {
+      if (data === "refused") {
+        jobsRepoRows.delete(repo);
+        // Permanent (the viewer gate does not change under the board TTL):
+        // back off indefinitely instead of re-polling a 404 on every paint.
+        jobsRepoRetryAt.set(repo, Number.POSITIVE_INFINITY);
+        return;
+      }
+      const jobs = data && Array.isArray(data.jobs) ? data.jobs : [];
+      jobsRepoRows.set(repo, jobs);
+      // Group by task_id so the card/Flow surfaces can key off a task. The
+      // repo window is a capped, newest-first SUBSET of the ledger: it must
+      // never clobber the complete per-task history a fetchJobsForTask read
+      // already cached (issue #804 review — otherwise the Flow run badge and
+      // card detail would undercount a task's runs). Fill only when the task
+      // has no cached rows yet, or the window is strictly larger than what is
+      // already cached.
+      const byTask = new Map();
+      for (const j of jobs) {
+        const tid = String((j && j.task_id) || "").trim();
+        if (!tid) continue;
+        if (!byTask.has(tid)) byTask.set(tid, []);
+        byTask.get(tid).push(j);
+      }
+      for (const [tid, rows] of byTask) {
+        const existing = jobsByTask.get(tid);
+        if (!Array.isArray(existing) || rows.length > existing.length) {
+          jobsByTask.set(tid, rows);
+        }
+      }
+      jobsRepoFetchedAt.set(repo, Date.now());
+      jobsRepoRetryAt.delete(repo);
+    })
+    .catch(() => {
+      jobsRepoRetryAt.set(repo, Date.now() + TASK_SUMMARY_RETRY_MS);
+    })
+    .finally(() => jobsRepoInflight.delete(repo));
+  jobsRepoInflight.set(repo, p);
+  return p;
+}
+
+// hydrateJobs: one /api/jobs call per rendered repo (TTL-gated like the
+// resolve passes), then a single repaint so the Flow run-count badges land
+// when the rows arrive. Boards with no repos never fetch.
+let jobsHydrating = false;
+function hydrateJobs(data) {
+  if (jobsHydrating) return;
+  const cards = data && Array.isArray(data.cards) ? data.cards : [];
+  const repos = new Set();
+  for (const c of cards) {
+    const repo = String((c && c.repo) || "").trim();
+    if (repo && jobsRepoNeedsFetch(repo)) repos.add(repo);
+  }
+  if (!repos.size) return;
+  jobsHydrating = true;
+  const pending = [...repos].map((repo) => fetchRepoJobs(repo));
+  Promise.all(pending).then(() => {
+    jobsHydrating = false;
+    if (lastBoardData) renderActiveBoardView(lastBoardData);
+  });
+}
+
+// cardTaskIds: the task ids a card's sessions stamp, in first-seen order.
+// The resolved task row (taskChipForCard) leads when present — its id is the
+// TaskStore row the sessions' task_id stamps agree with anyway.
+function cardTaskIds(card) {
+  const ids = [];
+  const seen = new Set();
+  const add = (id) => {
+    const tid = String(id || "").trim();
+    if (tid && !seen.has(tid)) { seen.add(tid); ids.push(tid); }
+  };
+  const chip = taskChipForCard(card);
+  if (chip) add(chip.id);
+  for (const s of (card && Array.isArray(card.sessions) ? card.sessions : [])) {
+    add(s && s.task_id);
+  }
+  return ids;
+}
+
+// jobRowStatusClass: tone class for a ledger row's lifecycle status (mirrors
+// the taskchip status tones).
+function jobRowStatusClass(status) {
+  switch (String(status || "")) {
+    case "succeeded": return "jobstatus-done";
+    case "failed": case "cancelled": return "jobstatus-bad";
+    case "running": case "queued": return "jobstatus-active";
+    default: return "jobstatus-unknown";
+  }
+}
+
+// renderJobRow: one execution-history row — status tone, kind, conclusion,
+// workflow (basename), summary, timestamp, and the run link when the ledger
+// captured one.
+function renderJobRow(j) {
+  const row = el("div", "card-detail-jobs-row");
+  const status = String((j && j.status) || "");
+  row.append(el("span", "jobstatus " + jobRowStatusClass(status), status || "unknown"));
+  const kind = String((j && j.kind) || "");
+  if (kind) row.append(el("span", "jobkind", kind));
+  const conclusion = String((j && j.conclusion) || "");
+  if (conclusion) row.append(el("span", "jobconclusion", conclusion));
+  const ref = (j && j.external_ref) || {};
+  const workflow = String(ref.workflow || "");
+  if (workflow) row.append(el("span", "jobworkflow", workflow.replace(/^.*\//, "")));
+  const summary = String((j && j.summary) || "");
+  if (summary) row.append(el("span", "jobsummary", summary));
+  const when = String((j && (j.updated_at || j.created_at)) || "");
+  if (when) row.append(el("span", "jobtime", when));
+  const url = String(ref.url || "");
+  if (url) {
+    const a = el("a", "board-link", "run");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    row.append(a);
+  }
+  return row;
+}
+
+// renderCardJobs: the card detail's JobStore execution-history section
+// (issue #796). Nothing renders while the card carries no task ids; task
+// ids whose rows are still in flight render a loading placeholder and
+// repaint the detail once the read settles (only while the detail is open).
+function renderCardJobs(card) {
+  const ids = cardTaskIds(card);
+  if (!ids.length) return null;
+  const box = el("div", "card-detail-jobs");
+  box.append(el("div", "card-detail-jobs-head", "execution history"));
+  let appended = false;
+  for (const tid of ids) {
+    const rows = jobsByTask.get(tid);
+    const list = el("div", "card-detail-jobs-list");
+    if (Array.isArray(rows)) {
+      if (!rows.length) list.append(el("div", "card-detail-jobs-empty", "no recorded runs"));
+      // Normalize the order at render: GET /api/tasks/{id}/jobs is created_at
+      // ASC while the repo-window fill (GET /api/jobs?repo=) is newest-first
+      // DESC — the winning cache fill must not flip the display. RFC3339 UTC
+      // strings sort lexicographically (issue #804 review).
+      for (const j of [...rows].sort((a, b) =>
+        String((a && a.created_at) || "").localeCompare(String((b && b.created_at) || "")))) {
+        list.append(renderJobRow(j));
+      }
+      // The cached rows may be the capped repo-window subset, not the exact
+      // per-task read: the window hydration can land before the detail is
+      // ever opened, and jobsFetchedAt stays unset until a per-task read
+      // settles. When no fresh per-task read is cached, fire the exact read
+      // and repaint on settle so a window-filled subset never masquerades as
+      // the complete history (issue #804 review).
+      if (jobsNeedsFetch(tid)) {
+        fetchJobsForTask(tid).then(() => {
+          if (boardDetailCard === card) renderCardDetail(card);
+        });
+      }
+    } else if (jobsNeedsFetch(tid)) {
+      list.append(el("div", "card-detail-jobs-empty", "loading\u2026"));
+      fetchJobsForTask(tid).then(() => {
+        // Repaint only if this detail pane is still the one open — closing
+        // the detail must not resurrect it from a late settle.
+        if (boardDetailCard === card) renderCardDetail(card);
+      });
+    } else {
+      continue; // in backoff with no rows: skip this task's list
+    }
+    box.append(list);
+    appended = true;
+  }
+  if (!appended) box.remove();
+  return appended ? box : null;
+}
+
 // plannerTaskChipFor: the single task a planner pill/node represents — the
 // task already submitted as one of the planner's linked issues, else the
 // earliest unsubmitted draft (the "still unsubmitted" signal). null while
@@ -1709,6 +1950,9 @@ function renderActiveBoardView(data) {
   // task rows the same way.
   hydrateTaskChips(data);
   hydrateTaskResolves(data);
+  // Issue #796: JobStore execution history for the Flow run-count badges
+  // (settle-driven repaint, same as the resolve passes).
+  hydrateJobs(data);
   return currentView() === VIEWS.FLOW ? renderFlow(data) : renderBoard(data);
 }
 
@@ -2688,6 +2932,9 @@ function renderCardDetail(card) {
     body.append(renderCardTelemetry(card));
     const tasksBox = renderCardPlannerTasks(card);
     if (tasksBox) body.append(tasksBox);
+    // Issue #796: JobStore execution history for the card's tasks.
+    const jobsBox = renderCardJobs(card);
+    if (jobsBox) body.append(jobsBox);
     detail.append(body);
   }
   box.append(detail);

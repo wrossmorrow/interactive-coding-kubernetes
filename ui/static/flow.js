@@ -162,7 +162,18 @@ function flowDeployBadge(d) {
 
 // Tiny secondary badge for issue/PR nodes: session activity is a dot, never a
 // separate untitled node. Automated sessions dominate; else "interactive".
+// Issue #796: when the JobStore ledger carries execution rows for the card's
+// task, its run count wins over the session-derived estimate (sessions remain
+// the telemetry source for everything else; JobStore only adds history).
 function flowRunsBadge(card) {
+  if (typeof cardTaskIds === "function" && typeof jobsByTask !== "undefined") {
+    for (const tid of cardTaskIds(card)) {
+      const rows = jobsByTask.get(tid);
+      if (Array.isArray(rows) && rows.length) {
+        return `${rows.length} run${rows.length > 1 ? "s" : ""}`;
+      }
+    }
+  }
   const list = (card && Array.isArray(card.sessions) ? card.sessions : []).filter(
     (s) => s && !s.archived && s.session_kind !== "planner");
   if (!list.length) return "";

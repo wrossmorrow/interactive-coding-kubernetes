@@ -979,6 +979,11 @@ func (s *Server) publicHandler() http.Handler {
 	// Task resolution (issue #748): browser-facing Task rows by task_id /
 	// (repo, issue-PR number); same repo-scope read gate as /api/board.
 	s.registerRoute(pub, "GET", "/api/tasks/resolve", policyRepoRead, s.handleResolveTasks)
+	// JobStore execution history (issue #796, Phase 2.2): per-task and
+	// repo-scoped reads over the hub-owned execution ledger; pure JobStore
+	// reads (no GitHub REST), repo-scope read gates inside the handlers.
+	s.registerRoute(pub, "GET", "/api/tasks/{id}/jobs", policyRepoRead, s.handleListTaskJobs)
+	s.registerRoute(pub, "GET", "/api/jobs", policyRepoRead, s.handleListJobs)
 	// Create requires PermWrite+ on the target repo (repo-less creates are
 	// allowed; the caller becomes the session's Author).
 	s.registerRoute(pub, "POST", "/api/sessions", policyRepoWrite, s.handleCreateSession)

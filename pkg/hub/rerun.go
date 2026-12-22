@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -129,30 +130,100 @@ func (s *Server) maybeAutoRerun(meta *sessions.Metadata) {
 	}()
 }
 
+// rerunRunState is the run-status view evalAutoRerun consumes, filled either
+// from the JobStore (issue #796: the hub-owned execution ledger, the hot-path
+// source when configured) or from the GitHub Actions REST lookup (the
+// fail-open fallback for unconfigured/dev hubs).
+type rerunRunState struct {
+	Status     string // "completed" once the run reached a terminal stage
+	Conclusion string // terminal verdict ("success", "failure", "cancelled", ...)
+	RunAttempt int    // 1-based current attempt of the run
+}
+
+// jobStoreRunState resolves the run's status, conclusion, and attempt count
+// from the JobStore's latest attempt of (github_actions, repo, runID), so a
+// configured hub skips the GitHub REST run lookup entirely. It reports false
+// when the JobStore is unconfigured, the row is absent, the store errors, or
+// the row is still non-terminal — every miss falls open to the REST path (the
+// dev/local behavior is unchanged).
+func (s *Server) jobStoreRunState(ctx context.Context, meta *sessions.Metadata) (rerunRunState, bool) {
+	if s.jobs == nil {
+		return rerunRunState{}, false
+	}
+	job, err := s.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), meta.Repo, meta.RunID, 0)
+	if err != nil {
+		if !errors.Is(err, state.ErrJobNotFound) {
+			log.Printf("auto-rerun: %s: JobStore lookup failed: %v; falling back to REST", meta.SessionID, err)
+		}
+		return rerunRunState{}, false
+	}
+	out := rerunRunState{RunAttempt: 1}
+	if job.ExternalRef != nil && job.ExternalRef.Attempt > 0 {
+		out.RunAttempt = job.ExternalRef.Attempt
+	}
+	switch job.Status {
+	case state.JobStatusSucceeded:
+		out.Status = "completed"
+		out.Conclusion = "success"
+	case state.JobStatusFailed:
+		out.Status = "completed"
+		out.Conclusion = "failure"
+	case state.JobStatusCancelled:
+		out.Status = "completed"
+		out.Conclusion = "cancelled"
+	default:
+		// queued / running (issue #804 review): a covered-but-non-terminal
+		// row is not authoritative evidence about the workflow's outcome.
+		// The completed workflow_run webhook that flips the row terminal is
+		// emitted strictly after the job ends — hence after this session's
+		// archive upload — so on a correctly-configured hub the ledger can
+		// legitimately read non-terminal precisely at the moment this
+		// evaluation runs, and nothing re-evaluates the session afterwards
+		// (maybeAutoRerun's sole trigger is the archive finalize). Treating
+		// that as an authoritative skip would silently forfeit the one
+		// allowed rerun, so fall open to the REST lookup, which at least
+		// returns GitHub's current state. (A provisional Conclusion stamped
+		// by enrichArchivedSessionJob is deliberately not trusted here: it
+		// is a session-derived guess the webhook supersedes.)
+		log.Printf("auto-rerun: %s: JobStore row for run %s is %q (non-terminal); falling back to REST", meta.SessionID, meta.RunID, job.Status)
+		return rerunRunState{}, false
+	}
+	return out, true
+}
+
 // evalAutoRerun runs one auto-rerun evaluation: verify the run is completed
-// and under the attempt cap (GitHub's server-side run_attempt is the
-// authoritative cross-replica budget), claim the session via the hub-owned
-// AutoRerunAt field, then fire the rerun POST. Every failure mode is logged
-// and skipped; nothing here may panic or block the caller beyond the
-// bounded GitHub calls.
+// and under the attempt cap (the JobStore's per-attempt rows are the
+// authoritative cross-replica budget when configured — issue #796 — with the
+// GitHub run_attempt read as the fail-open fallback), claim the session via
+// the hub-owned AutoRerunAt field, then fire the rerun POST. Every failure
+// mode is logged and skipped; nothing here may panic or block the caller
+// beyond the bounded GitHub calls.
 func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 	sessionID := meta.SessionID
 	runURL := s.githubPath(meta.Repo, "actions", "runs", meta.RunID)
 	ctx, cancel := context.WithTimeout(ctx, autoRerunRequestTimeout)
 	defer cancel()
-	token, err := s.githubAppTokenProvider.Token(ctx)
-	if err != nil {
-		log.Printf("auto-rerun: %s: token error: %v", sessionID, err)
-		return
-	}
-	var run struct {
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-		RunAttempt int    `json:"run_attempt"`
-	}
-	if err := s.githubRequest(ctx, token, http.MethodGet, runURL, nil, &run); err != nil {
-		log.Printf("auto-rerun: %s: run %s lookup failed: %v", sessionID, meta.RunID, err)
-		return
+	var run rerunRunState
+	if jobRun, ok := s.jobStoreRunState(ctx, meta); ok {
+		run = jobRun
+	} else {
+		// Fail-open fallback: JobStore unconfigured (dev/local mode) or the
+		// row is absent — the GitHub Actions REST lookup stays authoritative.
+		token, err := s.githubAppTokenProvider.Token(ctx)
+		if err != nil {
+			log.Printf("auto-rerun: %s: token error: %v", sessionID, err)
+			return
+		}
+		var rest struct {
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			RunAttempt int    `json:"run_attempt"`
+		}
+		if err := s.githubRequest(ctx, token, http.MethodGet, runURL, nil, &rest); err != nil {
+			log.Printf("auto-rerun: %s: run %s lookup failed: %v", sessionID, meta.RunID, err)
+			return
+		}
+		run = rerunRunState{Status: rest.Status, Conclusion: rest.Conclusion, RunAttempt: rest.RunAttempt}
 	}
 	if !strings.EqualFold(run.Status, "completed") {
 		log.Printf("auto-rerun: %s: run %s status %q is not completed; skipping", sessionID, meta.RunID, run.Status)
@@ -169,6 +240,13 @@ func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 	}
 	if run.RunAttempt >= s.autoRerunMaxAttempts {
 		log.Printf("auto-rerun: %s: run %s already at the attempt cap (%d >= %d); skipping", sessionID, meta.RunID, run.RunAttempt, s.autoRerunMaxAttempts)
+		return
+	}
+	// The rerun POST still rides the GitHub App token; mint it lazily here so
+	// the JobStore path never touches GitHub before it has decided to rerun.
+	token, err := s.githubAppTokenProvider.Token(ctx)
+	if err != nil {
+		log.Printf("auto-rerun: %s: token error: %v", sessionID, err)
 		return
 	}
 	// Idempotency claim: stamp the hub-owned AutoRerunAt field under the

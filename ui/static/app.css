@@ -690,6 +690,26 @@ button, input, select { font: inherit; color: inherit; }
 .card-task-row.abandoned { opacity: 0.5; }
 .card-task-row.abandoned .card-task-title { text-decoration: line-through; }
 
+/* Card Detail JobStore execution history (issue #796). */
+.card-detail-jobs { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.card-detail-jobs-head {
+  font-size: 11px; color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase;
+}
+.card-detail-jobs-empty { font-size: 12px; color: var(--dim); }
+.card-detail-jobs-row { display: flex; align-items: center; gap: 8px; font-size: 12px; min-width: 0; }
+.jobstatus {
+  border: 1px solid var(--borderMuted); border-radius: 5px; padding: 0 5px;
+  font-size: 10px; color: var(--muted); white-space: nowrap; flex-shrink: 0;
+}
+.jobstatus-done { color: var(--success); border-color: var(--success); }
+.jobstatus-bad { color: var(--warning); border-color: var(--warning); }
+.jobstatus-active { color: var(--accent); border-color: var(--borderAccent); }
+.jobkind { color: var(--fg); flex-shrink: 0; }
+.jobconclusion { color: var(--muted); flex-shrink: 0; }
+.jobworkflow { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.jobsummary { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.jobtime { color: var(--dim); flex-shrink: 0; }
+
 .board-line { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 .board-stats-toggle { display: none; }
 button.board-stats-toggle { cursor: pointer; background: transparent; font-family: inherit; font-weight: inherit; }
