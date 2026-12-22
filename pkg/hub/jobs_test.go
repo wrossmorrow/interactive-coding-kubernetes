@@ -361,7 +361,12 @@ func seedJob(t *testing.T, jobs state.JobStore, runID string, attempt int) *stat
 		UpdatedAt: now,
 	}
 	job, err := jobs.UpsertByExternalRef(context.Background(), seed,
-		func(existing, incoming *state.Job) (*state.Job, error) { return existing, nil })
+		func(existing, incoming *state.Job) (*state.Job, error) {
+			if existing == nil {
+				return incoming, nil
+			}
+			return existing, nil
+		})
 	if err != nil {
 		t.Fatal(err)
 	}

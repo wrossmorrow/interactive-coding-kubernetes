@@ -3,6 +3,7 @@
 package hub
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -79,5 +80,42 @@ func TestWorkflowRunJobStatus(t *testing.T) {
 			t.Errorf("workflowRunJobStatus(%q, %q, %q) = (%q, %t), want (%q, %t)",
 				c.action, c.status, c.conclusion, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+// TestMergeWorkflowRunJobCreatePath covers the create-path (existing nil)
+// branch of the webhook merge (issue #822 review): the gated-no-op terminal
+// skipped completion vetoes row creation with state.ErrJobCreateVetoed —
+// decided inside the store's upsert critical section, never via a racy
+// pre-lookup — while any other first-observation delivery inserts the
+// incoming job unchanged.
+func TestMergeWorkflowRunJobCreatePath(t *testing.T) {
+	t.Parallel()
+
+	skipped := &state.Job{
+		Status:     state.JobStatusCancelled,
+		Conclusion: "skipped",
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions", RunID: "1", Attempt: 1,
+		},
+	}
+	got, err := mergeWorkflowRunJob(nil, skipped)
+	if !errors.Is(err, state.ErrJobCreateVetoed) || got != nil {
+		t.Fatalf("mergeWorkflowRunJob(nil, skipped-completed) = (%+v, %v), want (nil, ErrJobCreateVetoed)", got, err)
+	}
+
+	// The veto is conclusion-scoped: a cancelled completion with any other
+	// conclusion is a real observation and creates its row.
+	neutral := &state.Job{Status: state.JobStatusCancelled, Conclusion: "neutral"}
+	got, err = mergeWorkflowRunJob(nil, neutral)
+	if err != nil || got != neutral {
+		t.Fatalf("mergeWorkflowRunJob(nil, completed-neutral) = (%+v, %v), want the incoming job", got, err)
+	}
+
+	// Non-terminal first observations always insert.
+	queued := &state.Job{Status: state.JobStatusQueued}
+	got, err = mergeWorkflowRunJob(nil, queued)
+	if err != nil || got != queued {
+		t.Fatalf("mergeWorkflowRunJob(nil, requested) = (%+v, %v), want the incoming job", got, err)
 	}
 }

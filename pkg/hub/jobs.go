@@ -51,18 +51,14 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	// A gated no-op run — GitHub completes an `if:`-gated workflow in under
 	// a second with conclusion "skipped" (issue #822) — never did any work:
 	// when no earlier lifecycle delivery was ingested for this natural key,
-	// drop the delivery instead of creating a noise row. When a row already
-	// exists (a queued placeholder or an earlier in_progress delivery), the
-	// skipped completion upserts as cancelled (the non-failure terminal
-	// status workflowRunJobStatus maps skipped to), never failed.
-	if status == state.JobStatusCancelled && strings.EqualFold(strings.TrimSpace(wr.Conclusion), "skipped") {
-		if _, lerr := w.hub.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), repo, strconv.FormatInt(wr.ID, 10), attempt); lerr != nil {
-			if errors.Is(lerr, state.ErrJobNotFound) {
-				return
-			}
-			log.Printf("job ingest: lookup workflow run %s run %d attempt %d: %v", repo, wr.ID, attempt, lerr)
-		}
-	}
+	// the delivery is dropped instead of creating a noise row. When a row
+	// already exists (a queued placeholder or an earlier in_progress
+	// delivery), the skipped completion upserts as cancelled (the non-
+	// failure terminal status workflowRunJobStatus maps skipped to), never
+	// failed. Both halves of that decision live in mergeWorkflowRunJob and
+	// run inside the store's upsert critical section, so a skipped
+	// completion racing its queued placeholder can never observe a missing
+	// row and lose the terminal observation to a racy lookup.
 	now := time.Now().UTC()
 	workflow := strings.TrimSpace(wr.Path)
 	if workflow == "" {
@@ -94,6 +90,9 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 		job.TaskID = id
 	}
 	if _, err := w.hub.jobs.UpsertByExternalRef(ctx, job, mergeWorkflowRunJob); err != nil {
+		if errors.Is(err, state.ErrJobCreateVetoed) {
+			return // gated no-op dropped inside the upsert's critical section (issue #822)
+		}
 		log.Printf("job ingest: upsert workflow run %s run %s attempt %d: %v", repo, job.ExternalRef.RunID, attempt, err)
 	}
 }
@@ -104,8 +103,27 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 // regression, and a repeated identical delivery is an idempotent no-op),
 // timestamps keep their first observation, and metadata fields are filled
 // from whichever payload carries them. The one field with precedence rules
-// is Conclusion: see the merge block below.
+// is Conclusion: see the merge block below. On the create path (existing
+// nil — the delivery is the first observation for the natural key) merge
+// decides whether the row is created at all: a terminal skipped completion
+// (the gated-no-op case, issue #822) vetoes creation with
+// state.ErrJobCreateVetoed, and any other delivery inserts the incoming
+// job unchanged.
 func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
+	if existing == nil {
+		// Create path, inside the store's upsert critical section (issue #822
+		// review): a completed/skipped delivery is the gated no-op that
+		// never did any work — veto the insert instead of writing a noise
+		// row. The decision is atomic with the upsert, so a skipped
+		// completion interleaved with its queued/in_progress placeholder
+		// either finds the committed row (cancelling it above) or vetoes with
+		// no row to lose the terminal observation against.
+		if incoming.Status == state.JobStatusCancelled &&
+			strings.EqualFold(strings.TrimSpace(incoming.Conclusion), "skipped") {
+			return nil, state.ErrJobCreateVetoed
+		}
+		return incoming, nil
+	}
 	out := *existing
 	// The stored status before this delivery merges in: a non-terminal stored
 	// status with a non-empty conclusion means the conclusion came from
