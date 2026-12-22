@@ -5,10 +5,13 @@ package hub
 // to merge, the planner is never re-engaged — findings and loose ends go
 // untriaged and the originator gets no close-out. This hook closes the
 // loop: on an actual CAS-verified transition to TaskStatusDone
-// (markTaskDoneForIssue / markTaskDoneForPR), if EVERY task carrying the
-// transitioned task's PlannerSessionID is terminal (done or abandoned)
-// with at least one done, the hub delivers a wrap-up prompt to the planner
-// session:
+// (markTaskDoneForIssue / markTaskDoneForPR) or to TaskStatusAbandoned
+// (mcpAbandonDraft — the only producer of abandoned; a wave whose last
+// unsubmitted draft is abandoned after its siblings merged completes
+// there, with no later done transition to fire from), if EVERY task
+// carrying the transitioned task's PlannerSessionID is terminal (done or
+// abandoned) with at least one done, the hub delivers a wrap-up prompt to
+// the planner session:
 //
 //   - it calls get_session_progress (issue #681) and verifies every
 //     submitted issue's PR actually merged into main;
@@ -21,9 +24,9 @@ package hub
 // The hook mirrors the flag-gated unblockDependentsOnDone pattern (issue
 // #733, pkg/hub/taskunblock.go): gated on cfg.TasksWaveWrapUp
 // (--tasks-wave-wrap-up / SESSION_PLANNER_WAVE_WRAPUP, default off = zero
-// behavior change), runs hub-side only on the done transition, and is
-// best-effort — every failure logs and returns; nothing here blocks the
-// webhook/poll path.
+// behavior change), runs hub-side only on the actual done/abandoned
+// transitions, and is best-effort — every failure logs and returns; nothing
+// here blocks the webhook/poll path.
 //
 // State-aware delivery for the two live completion states:
 //
@@ -37,7 +40,12 @@ package hub
 //     discipline — resume exactly once, before the retry loop, so a
 //     resumed session never receives a duplicated prompt; a resume
 //     failure degrades to a logged skip, leaving the session paused for
-//     the resume link) and then deliver;
+//     the resume link) and then deliver. A pause that lands after the
+//     snapshot (idle reaper or a human /pause between the status check
+//     and the daemon call) surfaces as a 409 session_inactive/paused on
+//     dispatch: delivery reloads the row and takes the same resume-once-
+//     then-deliver path, so a resumable session doesn't forfeit the
+//     already-stamped wrap-up;
 //   - closed: terminal in this draft — the skipped wrap-up is logged and
 //     the session is left untouched (fork-based delivery is a follow-up
 //     draft).
@@ -61,6 +69,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -130,8 +139,9 @@ func BuildWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
 }
 
 // maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
-// CAS-verified queued/solving/in_review → done transition in
-// markTaskDoneForIssue and markTaskDoneForPR: when the transition completes
+// CAS-verified queued/solving/in_review → done transitions in
+// markTaskDoneForIssue and markTaskDoneForPR and on the draft → abandoned
+// transition in mcpAbandonDraft: when the transition completes
 // the planner's wave (waveComplete over TaskStore.ListTasks), it stamps the
 // at-most-once WaveWrapUpAt guard and delivers BuildWaveWrapUpPrompt to the
 // planner on a request-detached goroutine. No-op with the flag off
@@ -220,8 +230,16 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 // for role=all parity, so the LocalSpawner E2E stays the k8s proxy). Only
 // StartupTransient errors retry, until the wait budget expires; anything
 // else fails fast so a delivered prompt is never duplicated and a terminal
-// session never burns the wait window.
+// session never burns the wait window. A pause that lands mid-delivery
+// (session_inactive/paused on dispatch) takes the same resume-once path so
+// the already-stamped wrap-up isn't forfeited on a resumable session.
 func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *sessions.Metadata, prompt string) {
+	// resumed records that this delivery has already gone through the
+	// resume path (the paused-snapshot resume above, or the
+	// pause-during-delivery resume below): the resume is at-most-once per
+	// delivery, so a session that keeps getting paused (or closes) cannot
+	// loop it.
+	resumed := false
 	if meta.Status == sessions.StatusPaused {
 		rejoined, err := s.rejoinSession(ctx, meta)
 		if err != nil {
@@ -232,6 +250,7 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 			return
 		}
 		meta = rejoined
+		resumed = true
 	}
 	deadline := time.Now().Add(s.waveWrapUpWaitTimeout)
 	for {
@@ -241,6 +260,30 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 			return
 		}
 		var de *DispatchError
+		if !resumed && errors.As(err, &de) && de.Status == http.StatusConflict &&
+			de.Code == DispatchCodeSessionInactive && de.SessionStatus == string(sessions.StatusPaused) &&
+			time.Now().Before(deadline) {
+			// Paused during delivery: the planner was active at the
+			// maybeWaveWrapUp snapshot but an idle reaper or a human /pause
+			// landed before this dispatch reached the daemon. WaveWrapUpAt
+			// was stamped before delivery, so failing fast here would
+			// forfeit the wrap-up on a resumable session. Reload the fresh
+			// row and take the same resume-once-then-deliver path as the
+			// paused-snapshot case; a session closed (or unpaused) in the
+			// interim falls through to normal classification below.
+			fresh, ferr := s.loadMetadata(ctx, id)
+			if ferr == nil && fresh != nil && fresh.Status == sessions.StatusPaused {
+				rejoined, rerr := s.rejoinSession(ctx, fresh)
+				if rerr != nil {
+					log.Printf("wave wrap-up: resume of planner %s after pause-during-delivery failed: %v (wrap-up undelivered; resume the session to retry manually)", id, rerr)
+					return
+				}
+				resumed = true
+				meta = rejoined
+				log.Printf("wave wrap-up: planner %s paused during delivery; resumed and retrying", id)
+				continue
+			}
+		}
 		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():

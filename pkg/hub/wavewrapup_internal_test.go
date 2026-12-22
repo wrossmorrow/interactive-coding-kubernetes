@@ -463,6 +463,108 @@ func TestWaveWrapPRMergeCompletionAlsoFires(t *testing.T) {
 	}
 }
 
+// TestWaveWrapAbandonDraftCompletesWave: the last unsubmitted draft is
+// abandoned via abandon_draft (the only producer of TaskStatusAbandoned)
+// after its sibling already merged — the wave becomes fully terminal on
+// that seam, and the wrap-up must fire there too (no later done transition
+// would ever run the tasklifecycle.go hook).
+func TestWaveWrapAbandonDraftCompletesWave(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-ad-done", 1, state.TaskStatusDone)
+	seedWaveTask(t, tasks, "task-ad-draft", 2, state.TaskStatusDraft)
+
+	tok := &MCPToken{ID: "test-abandon", SessionOwnerID: "sess-wave", Repos: []string{"o/r"}}
+	args, err := json.Marshal(map[string]any{"task_id": "task-ad-draft"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := srv.mcpAbandonDraft(ctx, tok, args)
+	if res.IsError {
+		t.Fatalf("abandon_draft failed: %+v", res)
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (abandon_draft completing the wave must fire the wrap-up)", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty after an abandon-completed wrap-up")
+	}
+}
+
+// TestWaveWrapAbandonDraftIncompleteWaveDoesNotFire: abandoning a draft
+// while another task is still solving leaves the wave incomplete — no
+// prompt and no stamp until the wave actually completes.
+func TestWaveWrapAbandonDraftIncompleteWaveDoesNotFire(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-ai-live", 1, state.TaskStatusSolving)
+	seedWaveTask(t, tasks, "task-ai-draft", 2, state.TaskStatusDraft)
+
+	tok := &MCPToken{ID: "test-abandon", SessionOwnerID: "sess-wave", Repos: []string{"o/r"}}
+	args, err := json.Marshal(map[string]any{"task_id": "task-ai-draft"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := srv.mcpAbandonDraft(ctx, tok, args); res.IsError {
+		t.Fatalf("abandon_draft failed: %+v", res)
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 while a task is still solving", n)
+	}
+	if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty while the wave is incomplete", meta.WaveWrapUpAt)
+	}
+}
+
+// TestWaveWrapPauseDuringDeliveryResumesAndDelivers: a planner active at
+// snapshot time but paused (idle reaper or a human /pause) before the
+// dispatch reaches the daemon answers 409 session_inactive/paused; the
+// delivery reloads the row, resumes exactly once, and delivers — the
+// already-stamped wrap-up is not forfeited on a resumable session.
+func TestWaveWrapPauseDuringDeliveryResumesAndDelivers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-pd-1", 1, state.TaskStatusSolving)
+
+	// Snapshot as maybeWaveWrapUp would take it: active planner + tasks.
+	snapshot, err := srv.loadMetadata(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasksList, err := srv.tasks.ListTasks(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := BuildWaveWrapUpPrompt(snapshot, tasksList)
+
+	// The planner pauses between the snapshot and the dispatch (status
+	// flipped and the sandbox reaped) — the pre-stamp snapshot in the
+	// caller still says active.
+	if _, err := srv.state.Update(ctx, "sess-wave", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+		m.Status = sessions.StatusPaused
+		return m, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sp.Stop(ctx, "sess-wave")
+
+	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (pause-during-delivery must resume-then-deliver)", n)
+	}
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want exactly 1 (resume exactly once)", n)
+	}
+	if m := loadWaveMeta(t, srv); m.Status != sessions.StatusActive {
+		t.Fatalf("session status = %q after mid-delivery resume, want active", m.Status)
+	}
+}
+
 // TestWaveCompleteTable pins the waveComplete predicate directly.
 func TestWaveCompleteTable(t *testing.T) {
 	t.Parallel()
