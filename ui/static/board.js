@@ -747,6 +747,26 @@ function invalidateTaskSummaries(plannerSessionId) {
     // overwritten when the batch resolves — mark the planner dirty instead,
     // and hydrateTaskChips re-drops + refetches once the batch settles.
     taskSummaryDirty.add(sid);
+    // Issue #815 review: the sessions-view drafts panel has no board render
+    // to trigger hydrateTaskChips's dirty branch (the sessions view never
+    // triggers board renders), so without a hook here a submit landing while
+    // a tasks fetch is in flight can leave the panel painted with the
+    // in-flight (possibly pre-submit) rows and no repaint trigger until the
+    // session is re-selected. Chain off the in-flight fetch: once it settles,
+    // drop its (possibly stale) rows so any later read is post-write and
+    // repaint the panel from them — the same "invalidation always wins over
+    // the stale batch" guarantee the board batch path has. The dirty entry
+    // above is left for the board path to consume.
+    const inflight = taskSummaryInflight.get(sid);
+    if (inflight && typeof inflight.then === "function") {
+      inflight.then(() => {
+        dropTaskSummaryCache(sid);
+        // Issue #815 review: only the panel for the CURRENT selection needs
+        // refreshing — submitting another planner's drafts (e.g. from the
+        // factory view) must not trigger a redundant panel fetch/repaint.
+        if (typeof refreshDraftsPanel === "function" && sid === H.currentId) void refreshDraftsPanel();
+      }).catch(() => {});
+    }
     return;
   }
   dropTaskSummaryCache(sid);
@@ -754,6 +774,14 @@ function invalidateTaskSummaries(plannerSessionId) {
     hydrateTaskChips(lastBoardData);
     hydrateTaskResolves(lastBoardData);
   }
+  // Issue #815 review: the sessions view's read-only drafts panel (app.js)
+  // holds its own copy of these rows, and the topbar "Issue drafts" modal
+  // submits from within that view — re-run the panel load so the just-
+  // invalidated rows flip status chip and gain the issue link without a
+  // re-select/reload. Guarded so loads outside app.js are unaffected, and
+  // (issue #815 review) to the current selection only — submitting another
+  // planner's drafts never repaints a panel that is not being viewed.
+  if (typeof refreshDraftsPanel === "function" && sid === H.currentId) void refreshDraftsPanel();
 }
 
 // ── card-level task resolution (issue #747) ────────────────

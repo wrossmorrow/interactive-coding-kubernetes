@@ -1122,3 +1122,30 @@ button.release-chip { cursor: pointer; background: transparent; font-family: inh
   width: 1%; min-width: 36px; text-align: right; color: var(--dim);
   border-right: 1px solid var(--borderMuted); user-select: none;
 }
+
+/* ── issue drafts panel (issue #815): read-only list of a planner session's
+   drafts above the transcript. Status chips reuse the .taskchip palette; the
+   deep-linked/selected row gets an accent edge; abandoned rows dim. ── */
+.drafts-panel {
+  margin: 8px 12px 0; border: 1px solid var(--borderMuted); border-radius: 8px;
+  padding: 8px 10px; background: var(--bgElevated);
+}
+.drafts-panel-head {
+  font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase;
+  color: var(--muted); margin-bottom: 6px;
+}
+.drafts-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.draft-row {
+  border: 1px solid var(--borderMuted); border-radius: 6px; padding: 6px 10px;
+  cursor: pointer; min-width: 0;
+}
+.draft-row.selected { border-color: var(--borderAccent); }
+.draft-row.abandoned { opacity: 0.5; }
+.draft-row.abandoned .draft-title { text-decoration: line-through; }
+.draft-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.draft-title { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.draft-row .taskchip { flex-shrink: 0; }
+.draft-ref { font-size: 12px; }
+.draft-deps { font-size: 12px; color: var(--dim); margin-top: 2px; }
+.draft-body { margin-top: 6px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.draft-body .md, .draft-body pre { overflow-x: auto; }
