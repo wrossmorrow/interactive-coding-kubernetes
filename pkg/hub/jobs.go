@@ -458,6 +458,13 @@ func jobRunsForSHA(jobs []state.Job, sha string) ([]ActionsRunInfo, bool) {
 			Conclusion: jobRunBoardConclusion(j.Status),
 			HTMLURL:    strings.TrimSpace(ref.URL),
 			CreatedAt:  j.CreatedAt.UTC().Format(time.RFC3339),
+			Attempt:    j.ExternalRef.Attempt,
+		}
+		// Thread the immutable per-attempt key (run id) so a webhook re-run
+		// delivery (same run record, incremented run_attempt) can supersede a
+		// cached completed verdict projected from this JobStore path.
+		if id, err := strconv.ParseInt(runID, 10, 64); err == nil {
+			info.RunID = id
 		}
 		if strings.Contains(workflow, "/") {
 			info.Path = workflow

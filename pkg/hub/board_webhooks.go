@@ -792,7 +792,12 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 	}
 	list := make([]CheckRunInfo, 0, len(prev)+1)
 	if idx >= 0 {
+		// Replace in place, keeping the other checks that follow idx
+		// (same semantics as mergeBoardRuns' in-place replacement) —
+		// dropping them would make aggregatePushRuns-style verdicts lose
+		// those checks' conclusions until the next poll.
 		list = append(list, prev[:idx]...)
+		list = append(list, prev[idx+1:]...)
 	} else {
 		list = append(list, prev...)
 	}
@@ -810,9 +815,18 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 }
 
 // webhookWorkflowRun applies a "workflow_run" event payload (push events
-// only) to runsData, keyed by workflowKey on the merge SHA. runsFetched is
-// deliberately NOT set: run-set definitiveness remains the poller's job, so
-// a late webhook run cannot pin a vacuous terminal. Persistence scans the
+// only) to runsData, keyed by workflowKey on the merge SHA. The stale guard
+// routes through boardRunProgresses so same-run stage progressions (queued →
+// in_progress → completed, which all carry the same immutable created_at) are
+// honored; a re-run supersedes a cached completed verdict both when GitHub
+// reports a distinct newer record (new html_url / created_at) and for the
+// canonical same-run shape — the run record is reused with an incremented
+// run_attempt, superseded ahead of the stage rules by boardRunProgresses'
+// same-RunID attempt guards, while a late/redelivered OLDER-attempt payload of
+// the same run record (GitHub's at-least-once redelivery mid-re-run) is
+// dropped by the same guards so the attempt N-1 verdict can never regress
+// the cached attempt N state. runsFetched is deliberately NOT set:
+// run-set definitiveness remains the poller's job, so a late webhook run cannot pin a vacuous terminal. Persistence scans the
 // repo's PRs whose MergeCommitSHA matches.
 func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookWorkflowRun) {
 	if wr == nil || wr.Event != "push" || strings.TrimSpace(wr.HeadSHA) == "" {
@@ -829,6 +843,8 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 		CreatedAt:  wr.CreatedAt,
 		Path:       wr.Path,
 		Name:       wr.Name,
+		RunID:      wr.ID,
+		Attempt:    wr.RunAttempt,
 	}
 	w.mu.Lock()
 	key := fmt.Sprintf("%s#%s", repo, wr.HeadSHA)
@@ -842,15 +858,33 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 		}
 	}
 	if idx >= 0 {
-		if prev[idx].CreatedAt >= run.CreatedAt {
-			// Same workflow, no newer payload: superseded/stale delivery.
+		cached := prev[idx]
+		switch {
+		case cached.Status == "completed" && run.Status != "completed" && distinctNewerWebhookRun(cached, run):
+			// A distinct superseding record (new html_url / created_at, e.g. a
+			// producer that minted a separate run instead of bumping the
+			// attempt) supersedes the cached completed verdict even while in
+			// queued/in_progress: the immutable webhook identifiers make a
+			// distinct newer run unambiguous, and boardRunProgresses'
+			// completed-never-regresses rule must not pin the stale verdict.
+		case !boardRunProgresses(cached, run):
+			// Same workflow key, superseded/stale or non-progressing delivery
+			// (boardRunProgresses honors same-run stage progressions such as the
+			// queued → in_progress → completed workflow_run deliveries, which all
+			// carry the same immutable created_at).
 			w.mu.Unlock()
 			return
 		}
 	}
 	list := make([]ActionsRunInfo, 0, len(prev)+1)
 	if idx >= 0 {
+		// Replace in place, keeping the other workflows' runs that follow
+		// idx on this merge SHA (same semantics as mergeBoardRuns' in-place
+		// replacement) — dropping them would let aggregatePushRuns decide
+		// the verdict without those workflows' conclusions until the next
+		// poll.
 		list = append(list, prev[:idx]...)
+		list = append(list, prev[idx+1:]...)
 	} else {
 		list = append(list, prev...)
 	}
@@ -865,6 +899,22 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 		}
 		w.broadcastWebhookUpdate()
 	}
+}
+
+// distinctNewerWebhookRun reports whether r is a strictly-newer distinct run
+// record against cached c (a producer that minted a separate run instead of
+// bumping the attempt — GitHub's own re-runs reuse the record and are handled
+// by boardRunProgresses' same-RunID attempt guards). The webhook path carries GitHub's immutable
+// identifiers, so this is decidable: an equal html_url is the same run record
+// (no regression, whatever the created_at skew), differing html_urls with a
+// not-older created_at mark a distinct superseding record, and without
+// comparable URLs a strictly newer created_at (immutable per run) implies a
+// distinct newer record.
+func distinctNewerWebhookRun(c, r ActionsRunInfo) bool {
+	if c.HTMLURL != "" && r.HTMLURL != "" {
+		return c.HTMLURL != r.HTMLURL && r.CreatedAt >= c.CreatedAt
+	}
+	return r.CreatedAt > c.CreatedAt
 }
 
 // webhookRefAsync handles create/delete (tag push) events off-request: the
