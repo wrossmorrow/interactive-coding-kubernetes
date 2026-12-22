@@ -286,7 +286,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
     "#view-menu", "#egress-modal", "#tb-egress",
     "#tb-events", "#k8s-events-modal", "#provision-events", "#deploy-modal",
-    "#drafts-panel",
+    "#drafts-panel", "#session-tabs",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -7748,11 +7748,15 @@ test("sessions view renders the read-only issue-drafts panel from TaskStore rows
       external_depends_on: ["Wire the chip"], depends_on_task_ids: ["t1"] },
     { id: "t3", title: "Dropped", body: "Third body.", status: "abandoned", external_ref: null },
   ];
-  const env = await bootApp({ plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  // Issue #835: the panel paints on the Drafts tab — boot via the ?draft=
+  // deep link so the tab is active from the start.
+  const env = await bootApp({ hash: "#s/sess_1?draft=t1", plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
   const panel = env.element("#drafts-panel");
   const list = env.element("#drafts-list");
   await waitFor(() => findChildrenByClass(list, "draft-row").length === 3, { what: "three draft rows" });
-  assert.equal(panel.hidden, false, "panel visible for a planner session with drafts");
+  assert.equal(panel.hidden, false, "panel visible on the Drafts tab for a planner session with drafts");
+  assert.equal(env.element("#session-tabs").hidden, false, "the tab bar shows for a session with drafts");
+  assert.equal(env.element("#tab-drafts").textContent, "Drafts (3)", "the tab counts the drafts");
   const text = textTree(list);
   assert.ok(text.includes("Wire the chip") && text.includes("First problem."), "title + full body rendered");
   assert.ok(text.includes("draft") && text.includes("submitted") && text.includes("abandoned"), "taskchip status labels");
@@ -7775,6 +7779,13 @@ test("sessions view drafts panel hides for zero-draft sessions (issue #815)", as
   const env = await bootApp({ plannerTasks: "404" });
   await waitFor(() => vm.runInContext("H.draftsReady === true", env.context), { what: "draft load to settle" });
   assert.equal(env.element("#drafts-panel").hidden, true, "panel hidden with no drafts");
+  // Issue #835: the tab switcher stays hidden too — zero-draft and
+  // non-planner sessions never see a tab bar.
+  assert.equal(env.element("#session-tabs").hidden, true, "tab bar hidden with no drafts");
+  assert.equal(env.element("#transcript").hidden, false, "the transcript is never hidden by default");
+  const plain = await bootApp();
+  assert.equal(plain.element("#session-tabs").hidden, true, "tab bar hidden for a non-planner session");
+  assert.equal(plain.element("#transcript").hidden, false, "a non-planner session keeps the plain transcript view");
 });
 
 test("#s/<id>?draft=<task_id> deep link selects the draft; an in-app click mirrors the URL (issue #815)", async () => {
@@ -8029,6 +8040,103 @@ test("clearing the ?draft= hash param via hashchange deselects (issue #815 revie
   env.fireHubEvent({ type: "session_updated", session: { session_id: "sess_1", session_name: "test-session", session_kind: "planner", running: true, status: "active", updated_at: "ts-2" } });
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(vm.runInContext("H.draftId", env.context), "", "the deselect survives background repaints");
+  // Issue #835: the bare-hash landing also restores the Transcript tab.
+  assert.equal(vm.runInContext("H.tab", env.context), "transcript", "the deselect restores the Transcript tab");
+  assert.equal(env.element("#transcript").hidden, false, "the transcript is visible again after the deselect");
+});
+
+// Issue #835: the drafts panel is a Transcript | Drafts (N) tab switcher
+// instead of a stack above the transcript — the deep link boots onto the
+// Drafts tab, live flushes never yank the user out of it, and the tab toggle
+// clears ?draft= via replaceState.
+test("a ?draft= deep link boots onto the Drafts tab; live flushes cannot yank out (issue #835)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const env = await bootApp({ hash: "#s/sess_1?draft=t2", plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  await waitFor(() => env.element("#session-tabs").hidden === false, { what: "the tab bar" });
+  assert.equal(env.element("#tab-drafts").textContent, "Drafts (2)", "the tab counts the session's drafts");
+  assert.ok(env.element("#tab-drafts").classList.contains("active"), "the Drafts tab is active");
+  assert.equal(env.element("#transcript").hidden, true, "the transcript is hidden on the Drafts tab");
+  assert.equal(env.element("#drafts-panel").hidden, false, "the drafts panel is in full view");
+  const sel = findChildrenByClass(env.element("#drafts-list"), "selected");
+  assert.equal(sel.length, 1, "the deep-linked row is selected");
+  assert.equal(sel[0].getAttribute("data-draft-id"), "t2", "the selected row is the linked draft");
+  // A live flush + auto-scroll path must not switch tabs or scroll: with
+  // stick=false the ungated afterContent() would surface the #jump pill and
+  // scroll the (hidden) transcript to the bottom.
+  vm.runInContext("stick = false", env.context);
+  vm.runInContext("afterContent()", env.context);
+  vm.runInContext("setStreaming(true)", env.context);
+  assert.equal(vm.runInContext("H.tab", env.context), "drafts", "the flush does not switch tabs");
+  assert.equal(env.element("#jump").hidden, true, "auto-scroll/#jump is gated on the active tab");
+  assert.equal(env.element("#transcript").hidden, true, "the transcript stays hidden");
+  assert.equal(env.element("#drafts-panel").hidden, false, "the drafts panel stays visible");
+  assert.equal(env.element("#working").hidden, true, "the working row stays hidden on the Drafts tab");
+  // A session_updated SSE repaint (planner draft edit) keeps the tab, panel,
+  // and selection.
+  env.fireHubEvent({ type: "session_updated", session: { session_id: "sess_1", session_name: "test-session", session_kind: "planner", running: true, status: "active", updated_at: "ts-2" } });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(vm.runInContext("H.tab", env.context), "drafts", "SSE repaints never leave the Drafts tab");
+  assert.equal(env.element("#drafts-panel").hidden, false, "the panel stays visible after the SSE repaint");
+  assert.equal(vm.runInContext("H.draftId", env.context), "t2", "the selection survives the flush");
+});
+
+test("Transcript | Drafts tab switcher swaps surfaces and clears ?draft= (issue #835)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const env = await bootApp({ hash: "#s/sess_1?draft=t1", plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  await waitFor(() => env.element("#session-tabs").hidden === false, { what: "the tab bar" });
+  assert.equal(env.element("#transcript").hidden, true, "the deep link boots onto the Drafts tab");
+  // Switch to Transcript: the transcript view returns and the URL drops
+  // ?draft= via replaceState (no history entries).
+  const pushesBefore = env.historyPushes.length;
+  env.element("#tab-transcript").click();
+  assert.equal(vm.runInContext("H.tab", env.context), "transcript", "the Transcript tab activates");
+  assert.ok(env.element("#tab-transcript").classList.contains("active"), "the Transcript tab is active");
+  assert.equal(env.element("#transcript").hidden, false, "the transcript is restored");
+  assert.equal(env.element("#working").hidden, true, "the working row follows the streaming state");
+  assert.equal(env.element("#drafts-panel").hidden, true, "the drafts panel hides on the Transcript tab");
+  assert.ok(env.historyReplaces.some((h) => h === "#s/sess_1"), `clicking Transcript clears ?draft=: ${JSON.stringify(env.historyReplaces)}`);
+  assert.equal(env.historyPushes.length, pushesBefore, "clearing ?draft= adds no history entries");
+  assert.equal(env.location.hash, "#s/sess_1", "the hash mirror drops the draft param");
+  // Switch back to Drafts: full view again with the same rows.
+  env.element("#tab-drafts").click();
+  assert.equal(vm.runInContext("H.tab", env.context), "drafts", "the Drafts tab re-activates");
+  assert.equal(env.element("#transcript").hidden, true, "the transcript hides again");
+  assert.equal(env.element("#drafts-panel").hidden, false, "the panel is in full view again");
+  assert.equal(findChildrenByClass(env.element("#drafts-list"), "draft-row").length, 2, "the rows survive the toggle");
+});
+
+test("session switch resets to the Transcript tab unless the new hash carries ?draft= (issue #835)", async () => {
+  const second = { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "planner" };
+  const tasksFor = (gets, url) => (url.includes("sess_2")
+    ? [{ id: "u1", title: "S2 draft", body: "b2", status: "draft" }]
+    : [{ id: "t1", title: "S1 draft", body: "b1", status: "draft" }]);
+  const env = await bootApp({
+    hash: "#s/sess_1?draft=t1",
+    plannerTasks: tasksFor,
+    metaOverride: { session_kind: "planner" },
+    secondMeta: second,
+    sessionsList: [{ ...baseMeta }, { ...second }],
+  });
+  await waitFor(() => vm.runInContext("H.tab", env.context) === "drafts" && env.element("#session-tabs").hidden === false, { what: "the deep-linked Drafts tab" });
+  // A plain session switch resets to the Transcript tab…
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  assert.equal(vm.runInContext("H.tab", env.context), "transcript", "a session switch resets to the Transcript tab");
+  assert.equal(env.element("#transcript").hidden, false, "the transcript is restored on switch");
+  assert.equal(env.element("#drafts-panel").hidden, true, "the panel hides while the new session's drafts load");
+  await waitFor(() => findChildrenByClass(env.element("#drafts-list"), "draft-row").length === 1, { what: "the new session's rows" });
+  assert.equal(vm.runInContext("H.tab", env.context), "transcript", "loading the new session's drafts does not switch tabs");
+  // …but a ?draft= deep link to another session activates the Drafts tab.
+  env.location.hash = "#s/sess_1?draft=t1";
+  env.fireHashChange();
+  await waitFor(() => vm.runInContext("H.tab", env.context) === "drafts", { what: "the deep link re-activates the Drafts tab" });
+  assert.equal(env.element("#drafts-panel").hidden, false, "the panel is in full view on the deep-linked session");
+  assert.equal(env.element("#tab-drafts").textContent, "Drafts (1)", "the tab counts the new session's drafts");
 });
 
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
