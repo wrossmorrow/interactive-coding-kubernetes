@@ -1348,7 +1348,7 @@ func (s *Server) AuditReleaseTarget(ctx context.Context, id string) (string, boo
 	if err != nil || meta == nil {
 		return "", false
 	}
-	if !strings.HasPrefix(strings.TrimSpace(meta.SessionName), auditSessionNamePrefix) {
+	if !isAuditSessionMeta(meta) {
 		return "", false
 	}
 	if meta.Verdict != "READY" {
