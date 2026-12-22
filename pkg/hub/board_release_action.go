@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -164,6 +165,15 @@ func (s *Server) publishReleaseCreated(repo, tag, htmlURL, sessionID, origin str
 		return
 	}
 	s.publishEvent(events.Event{Type: "release_created", Repo: repo, SessionID: sessionID, Payload: json.RawMessage(b)})
+	// Release watch (issue #850, flag-gated by cfg.ReleaseWatch): arm the
+	// post-cut verifier over the release/deploy ledger rows + deployment
+	// records for this tag. This single hook covers both origin paths (the
+	// Slack !release command through PublishReleaseCreated and the Hub UI's
+	// Cut Release with a session_id); an empty session id or a flag off is a
+	// no-op, and a repeat arming of the same (repo, tag) is ignored.
+	if s.releaseWatch && sessionID != "" {
+		s.armReleaseWatch(repo, tag, sessionID, time.Now().UTC())
+	}
 }
 
 // PublishReleaseCreated publishes the release_created hub event on behalf

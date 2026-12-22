@@ -1,0 +1,452 @@
+package hub
+
+// Release watch tests (issue #850): a release cut from an audit session arms
+// a hub-side watcher over the release/deploy ledger rows and the deployment
+// records for the tag, and the watcher wakes the audit session on settle (all
+// observations terminal + quiet window), on fast-fail (a failed/cancelled job
+// or a failed deployment record — grace never blocks it), or on timeout
+// (nothing terminal by the budget, which catches both a ghost-wedged run and
+// a silent zero-workflow miss). Delivery reuses the wave wrap-up's
+// split-topology-safe path (active → prompt, paused → resume-then-prompt,
+// closed → fork), the watch is at-most-once per (repo, tag), and the closed
+// path must not consume the wave wrap-up's WaveWrapUpAt guard.
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+const releaseWatchRepo = "o/r"
+const releaseWatchTag = "v1.2.3"
+const releaseWatchSession = "sess-audit"
+
+// releaseWatchFixture builds a server with the release watch on, shrunk
+// windows (so a test never waits a real minute), a wired JobStore, the audit
+// session at the status passed in, and the fake daemon/spawner pair the wave
+// wrap-up tests use.
+func releaseWatchFixture(t *testing.T, status sessions.Status) (*Server, *state.MemoryJobStore, *waveWrapDaemon, *waveWrapSpawner) {
+	t.Helper()
+	srv, _, _ := newTaskSubmitServer(t, nil)
+	srv.releaseWatch = true
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   10 * time.Millisecond,
+		quiet:   10 * time.Millisecond,
+		timeout: 300 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+	srv.waveWrapUpWaitTimeout = 5 * time.Second
+	srv.waveWrapUpRetryEvery = 5 * time.Millisecond
+	jobs := state.NewMemoryJobStore()
+	t.Cleanup(func() { _ = jobs.Close() })
+	srv.jobs = jobs
+
+	daemon := &waveWrapDaemon{}
+	daemonSrv := httptest.NewServer(http.HandlerFunc(daemon.handle))
+	t.Cleanup(daemonSrv.Close)
+	sp := &waveWrapSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+	if status == sessions.StatusActive || status == sessions.StatusNeedsAttention {
+		// Active sessions have a live sandbox: the prompt path resolves the
+		// endpoint directly. Paused/closed fixtures stay un-running so the
+		// resume/fork paths go through Spawn.
+		sp.running[releaseWatchSession] = true
+	}
+	srv.spawner = sp
+
+	meta := sessions.Metadata{
+		SessionID:   releaseWatchSession,
+		SessionKind: sessions.KindPlanner,
+		Status:      status,
+		Repo:        releaseWatchRepo,
+	}
+	if err := srv.state.Save(context.Background(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	return srv, jobs, daemon, sp
+}
+
+// waitReleaseWatches blocks until every armed watch (and any closed-fork
+// delivery it spawned) has finished, or the generous deadline expires.
+func waitReleaseWatches(t *testing.T, srv *Server) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		srv.releaseWatchWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for release-watch goroutines")
+	}
+}
+
+// releaseWatchCut is the fixture's cut time: a minute ago, so a ledger row
+// stamped just after it sits inside the `since` cutoff and its quiet window
+// has already elapsed for the settled path.
+func releaseWatchCut() time.Time { return time.Now().Add(-time.Minute) }
+
+// armReleaseWatchForCut arms the watch for the fixture session at the
+// fixture cut time.
+func armReleaseWatchForCut(t *testing.T, srv *Server) time.Time {
+	t.Helper()
+	cut := releaseWatchCut()
+	srv.armReleaseWatch(releaseWatchRepo, releaseWatchTag, releaseWatchSession, cut)
+	return cut
+}
+
+var releaseWatchJobRuns int
+var releaseWatchJobRunsMu sync.Mutex
+
+// seedReleaseJobAt creates one ledger row of the given kind/status for the
+// fixture repo, last updated at the given time.
+func seedReleaseJobAt(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKind, status state.JobStatus, updatedAt time.Time) {
+	t.Helper()
+	releaseWatchJobRunsMu.Lock()
+	releaseWatchJobRuns++
+	n := releaseWatchJobRuns
+	releaseWatchJobRunsMu.Unlock()
+	if _, err := jobs.CreateJob(context.Background(), &state.Job{
+		Repo:      releaseWatchRepo,
+		Kind:      kind,
+		Status:    status,
+		Summary:   "seeded " + string(status),
+		CreatedAt: updatedAt,
+		UpdatedAt: updatedAt,
+		ExternalRef: &state.JobExternalRef{
+			Provider: string(state.JobProviderGitHubActions),
+			RunID:    strconv.Itoa(n),
+			Attempt:  1,
+			Workflow: "release.yml",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedReleaseJob creates a ledger row stamped just after the fixture cut
+// time, so it is inside the watch's `since` cutoff and its quiet window has
+// already elapsed.
+func seedReleaseJob(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKind, status state.JobStatus) {
+	t.Helper()
+	seedReleaseJobAt(t, jobs, kind, status, releaseWatchCut().Add(time.Second))
+}
+
+// loadReleaseMeta reads the fixture session row.
+func loadReleaseMeta(t *testing.T, srv *Server, id string) *sessions.Metadata {
+	t.Helper()
+	meta, err := srv.state.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta
+}
+
+// TestReleaseWatchSettledDelivers: once every release/deploy observation is
+// terminal and the quiet window has passed, the audit session is woken
+// exactly once with the SETTLED verdict hint.
+func TestReleaseWatchSettledDelivers(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+	seedReleaseJob(t, jobs, state.JobKindDeploy, state.JobStatusSucceeded)
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 on settle", n)
+	}
+	p := daemon.lastPrompt()
+	for _, want := range []string{
+		releaseWatchOutcomeSettled,
+		"get_release_status",
+		".github/workflows/",
+		"RELEASE VERIFIED",
+		"RELEASE FAILED",
+		"RELEASE INCOMPLETE",
+		"create_draft",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("release-watch prompt missing %q:\n%s", want, p)
+		}
+	}
+}
+
+// TestReleaseWatchFastFailDeliversImmediately: a failed (or cancelled — a
+// skipped/gated pipeline that never produced artifacts) ledger row delivers
+// right away; with the grace and timeout windows an hour out, the FAILED
+// verdict is the only path that could have fired.
+func TestReleaseWatchFastFailDeliversImmediately(t *testing.T) {
+	t.Parallel()
+	for _, status := range []state.JobStatus{state.JobStatusFailed, state.JobStatusCancelled} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+			srv.releaseWatchTiming = releaseWatchTiming{
+				grace:   time.Hour,
+				quiet:   time.Hour,
+				timeout: time.Hour,
+				poll:    time.Millisecond,
+			}
+			seedReleaseJob(t, jobs, state.JobKindRelease, status)
+
+			armReleaseWatchForCut(t, srv)
+			waitReleaseWatches(t, srv)
+
+			if n := daemon.promptCount(); n != 1 {
+				t.Fatalf("daemon prompts = %d, want 1 (fast-fail must not wait for grace)", n)
+			}
+			if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeFailed) {
+				t.Fatalf("fast-fail prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeFailed, p)
+			}
+		})
+	}
+}
+
+// TestReleaseWatchTimeoutDeliversWithNothingObserved: a tag whose
+// workflows never fired (missed webhook, ghost-wedged run) reaches the
+// timeout with zero observations and is still woken — that miss is the whole
+// point of the watcher.
+func TestReleaseWatchTimeoutDeliversWithNothingObserved(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   time.Millisecond,
+		quiet:   time.Millisecond,
+		timeout: 20 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 TIMEOUT delivery on an empty ledger", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("timeout prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchQuiescenceDefersSettle: a row still moving (a running job
+// plus a quiet window measured from its last update) keeps the watch armed
+// instead of settling on a stale terminal row.
+func TestReleaseWatchQuiescenceDefersSettle(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   0,
+		quiet:   time.Minute,
+		timeout: 30 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+	// A row still moving: last updated now, so the one-minute quiet window
+	// never elapses inside the test budget.
+	seedReleaseJobAt(t, jobs, state.JobKindRelease, state.JobStatusSucceeded, time.Now().UTC())
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	// The quiet window never elapses, so the timeout verdict fires instead —
+	// and it is the only delivery.
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchAtMostOncePerRepoTag: a second arming for the same
+// (repo, tag) is ignored, and a duplicate settle signal for an already
+// delivered watch delivers nothing.
+func TestReleaseWatchAtMostOncePerRepoTag(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+	cut := armReleaseWatchForCut(t, srv)
+	// The duplicate arming must be a no-op (registry dedup on repo+tag).
+	srv.armReleaseWatch(releaseWatchRepo, releaseWatchTag, releaseWatchSession, cut)
+	if n := len(srv.releaseWatches); n != 1 {
+		t.Fatalf("armed watches = %d, want 1 (duplicate (repo, tag) arming must be ignored)", n)
+	}
+	waitReleaseWatches(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 after the first settle", n)
+	}
+
+	// A duplicate settle signal for the same watch is refused too.
+	w := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	if w == nil {
+		t.Fatal("release watch registry lost the armed watch")
+	}
+	if delivered := srv.deliverReleaseWatch(context.Background(), w, releaseWatchOutcomeSettled); delivered {
+		t.Fatal("deliverReleaseWatch reported a delivery for an already-delivered watch")
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want still exactly 1 after the duplicate signal", n)
+	}
+}
+
+// TestReleaseWatchFlagOffIsNoOp: with the flag off (the default), a release
+// cut from an audit session arms nothing and wakes nobody.
+func TestReleaseWatchFlagOffIsNoOp(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatch = false
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusFailed)
+
+	srv.publishReleaseCreated(releaseWatchRepo, releaseWatchTag, "https://github.com/o/r/releases/tag/v1.2.3", releaseWatchSession, "")
+	waitReleaseWatches(t, srv)
+	time.Sleep(20 * time.Millisecond)
+
+	if n := len(srv.releaseWatches); n != 0 {
+		t.Fatalf("armed watches = %d, want 0 with the flag off", n)
+	}
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 with the flag off", n)
+	}
+}
+
+// TestReleaseWatchArmedByPublishReleaseCreated: the release_created publish
+// path arms the watch for both origin shapes — an empty session id arms
+// nothing, and the session-carrying cut does.
+func TestReleaseWatchArmedByPublishReleaseCreated(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   time.Hour, // no settle path: only a fast-fail could deliver
+		quiet:   time.Hour,
+		timeout: time.Hour,
+		poll:    time.Millisecond,
+	}
+
+	// A cut with no session id (tag-only, no audit origin) arms nothing.
+	srv.publishReleaseCreated(releaseWatchRepo, "v9.9.9", "", "", "")
+	if n := len(srv.releaseWatches); n != 0 {
+		t.Fatalf("armed watches = %d, want 0 for a cut with no session id", n)
+	}
+
+	// The audit-originated cut arms the watch for (repo, tag).
+	srv.publishReleaseCreated(releaseWatchRepo, releaseWatchTag, "https://example.invalid/r", releaseWatchSession, "slack")
+	if _, ok := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]; !ok {
+		t.Fatal("publishReleaseCreated did not arm a release watch for the audit session cut")
+	}
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 before any observation lands", n)
+	}
+	// Retire the watch (the windows are an hour out, so it would otherwise
+	// outlive the test) and wait for the goroutine to unwind.
+	srv.releaseWatchMu.Lock()
+	srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag].deliverd = true
+	srv.releaseWatchMu.Unlock()
+	waitReleaseWatches(t, srv)
+}
+
+// TestReleaseWatchSplitTopologyDispatch pins the three delivery states
+// through the wave wrap-up's state-aware path: active → prompt, paused →
+// resume-then-prompt exactly once, closed → fork the closed session and
+// prompt the fork (without consuming the wave wrap-up's WaveWrapUpAt guard).
+func TestReleaseWatchSplitTopologyDispatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, sp := releaseWatchFixture(t, sessions.StatusActive)
+		seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want 1 on the active path", n)
+		}
+		if n := sp.spawnCount(); n != 0 {
+			t.Fatalf("spawner spawns = %d, want 0 (an active session needs no resume)", n)
+		}
+	})
+
+	t.Run("paused", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, sp := releaseWatchFixture(t, sessions.StatusPaused)
+		seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want exactly 1 after resume-then-prompt", n)
+		}
+		if n := sp.spawnCount(); n != 1 {
+			t.Fatalf("spawner spawns = %d, want exactly 1 (resume exactly once)", n)
+		}
+		if meta := loadReleaseMeta(t, srv, releaseWatchSession); meta.Status != sessions.StatusActive {
+			t.Fatalf("session status = %q after resume, want active", meta.Status)
+		}
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, sp := releaseWatchFixture(t, sessions.StatusClosed)
+		seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := sp.spawnCount(); n != 1 {
+			t.Fatalf("spawner spawns = %d, want 1 (the closed-session fork)", n)
+		}
+		spec := sp.spawnSpecs()[0]
+		if spec.SessionID == releaseWatchSession {
+			t.Fatal("release watch must fork a fresh session, not re-spawn the closed audit session")
+		}
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+		}
+		p := daemon.lastPrompt()
+		if !strings.Contains(p, releaseWatchForkPromptSuffix(releaseWatchSession)) {
+			t.Fatalf("fork prompt missing the original-session pointer:\n%s", p)
+		}
+		// The closed path must NOT consume the wave wrap-up guard: the
+		// release watch carries its own in-memory at-most-once.
+		if meta := loadReleaseMeta(t, srv, releaseWatchSession); meta.WaveWrapUpAt != "" {
+			t.Fatalf("WaveWrapUpAt = %q, want empty (the release watch must not consume the wave wrap-up guard)", meta.WaveWrapUpAt)
+		}
+		if fork := loadReleaseMeta(t, srv, spec.SessionID); fork.ForkedFrom != releaseWatchSession {
+			t.Fatalf("fork forked_from = %q, want %s", fork.ForkedFrom, releaseWatchSession)
+		}
+	})
+}
+
+// TestBuildReleaseVerifyPromptCarriesCutAndVerdict pins the prompt's
+// load-bearing pieces: the hub-side verdict hint, the RFC3339 cut time as the
+// get_release_status `since` value, and the three verdict lines.
+func TestBuildReleaseVerifyPromptCarriesCutAndVerdict(t *testing.T) {
+	t.Parallel()
+	cut := time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC).Format(time.RFC3339)
+	p := BuildReleaseVerifyPrompt("o/r", "v1.2.3", releaseWatchOutcomeSettled, cut)
+	for _, want := range []string{
+		releaseWatchOutcomeSettled,
+		`"o/r"`,
+		`"v1.2.3"`,
+		cut,
+		"RELEASE VERIFIED",
+		"RELEASE FAILED",
+		"RELEASE INCOMPLETE",
+		"create_draft",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt missing %q:\n%s", want, p)
+		}
+	}
+}
