@@ -812,6 +812,7 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/sessions/{id}/rejoin", s.handleInternalDispatchRejoin)
 	mux.HandleFunc("POST /internal/sessions/{id}/close", s.handleInternalDispatchClose)
 	mux.HandleFunc("POST /internal/sessions/{id}/pause", s.handleInternalDispatchPause)
+	mux.HandleFunc("POST /internal/sessions/{id}/fork", s.handleInternalDispatchFork)
 	mux.HandleFunc("GET /internal/sessions/{id}/drafts", s.handleInternalDispatchDrafts)
 	mux.HandleFunc("POST /internal/sessions/{id}/submit-drafts", s.handleInternalDispatchSubmitDrafts)
 	// Task-backed planner submit (issue #698): the session's TaskStore tasks

@@ -36,9 +36,11 @@ package hub
 //     slackbot.Listener.waitForDaemonAndPrompt (StartupTransient errors
 //     retry until the wait budget expires; anything else fails fast so an
 //     already-delivered prompt is never duplicated);
-//   - paused: resume via the rejoin core (the issue #631 auto-resume
-//     discipline — resume exactly once, before the retry loop, so a
-//     resumed session never receives a duplicated prompt; a resume
+//   - paused: resume via the dispatch surface (DispatchClient.ResumeSession
+//     — in-process for role=all, delegated to the web tier's internal
+//     listener over HTTP on the split topology, issue #787; the issue #631
+//     auto-resume discipline — resume exactly once, before the retry loop,
+//     so a resumed session never receives a duplicated prompt; a resume
 //     failure degrades to a logged skip, leaving the session paused for
 //     the resume link) and then deliver. A pause that lands after the
 //     snapshot (idle reaper or a human /pause between the status check
@@ -48,9 +50,11 @@ package hub
 //     already-stamped wrap-up;
 //   - closed (issue #780): closed is terminal for direct delivery (prompt/
 //     rejoin routes 409), so the hook stamps the at-most-once WaveWrapUpAt
-//     guard on the ORIGINAL session, forks it in-process through the
-//     forkSessionCore (the fork keeps the planner kind, transcript, workspace
-//     bundle, and Slack thread mapping), and delivers the wrap-up prompt to
+//     guard on the ORIGINAL session, forks it through the dispatch surface
+//     (DispatchClient.ForkSession — in-process for role=all, delegated to
+//     the web tier's Spawner on the split topology, issue #787; the fork
+//     keeps the planner kind, transcript, workspace bundle, and Slack
+//     thread mapping), and delivers the wrap-up prompt to
 //     the fork through the active-state path. The stamp lives on the
 //     original session BEFORE the fork, so a later completion signal for the
 //     same wave never forks again; a fork/spawn failure degrades to a logged
@@ -351,20 +355,24 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 
 // waveWrapUpClosedFork is the closed-session delivery path (issue #780):
 // closed is terminal for direct prompt/rejoin (the routes 409), so the hook
-// forks the closed planner through forkSessionCore — bearer-free, in-process,
-// same discipline as the internal dispatch in-process path — and delivers the
-// wrap-up prompt to the fork through the active-state path. The fork inherits
-// the transcript, so the prompt can reference the original plan without
-// replay.
+// forks the closed planner through the dispatch surface
+// (DispatchClient.ForkSession — in-process for role=all, delegated to the
+// web tier's Spawner on the split topology, issue #787) and delivers the
+// wrap-up prompt to the fork through the active-state path. The fork
+// inherits the transcript, so the prompt can reference the original plan
+// without replay.
 //
 // At-most-once: the WaveWrapUpAt guard is stamped on the ORIGINAL session
 // before forking (a fork is a fresh session; the guard on the source keeps a
 // later completion signal for the same wave from forking again). A replica
-// without a spawner (--role=web) or a fork/spawn failure degrades to a
-// logged skip: the guard stays stamped, and the operator can fork manually.
+// with neither a spawner nor a remote dispatch base, or a fork/spawn
+// failure, degrades to a logged skip: the guard stays stamped, and the
+// operator can fork manually.
 func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sessions.Metadata, tasks []state.Task) {
-	if s.spawner == nil {
-		log.Printf("wave wrap-up: planner %s is closed but this replica has no spawner wired; skipping fork-based wrap-up delivery", id)
+	if s.spawner == nil && strings.TrimSpace(s.webInternalURL) == "" {
+		// In-process dispatch with no Spawner: the fork cannot be spawned
+		// on this replica and there is no web tier to delegate to.
+		log.Printf("wave wrap-up: planner %s is closed but this replica has no spawner wired and no web-tier dispatch base; skipping fork-based wrap-up delivery", id)
 		return
 	}
 	stamped, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
@@ -391,7 +399,7 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 	go func() {
 		defer s.waveWrapUpWG.Done()
 		defer cancel()
-		fork, ferr := s.forkSessionCore(wctx, id, forkOptions{}, "wave-wrap-up")
+		fork, ferr := s.Dispatch().ForkSession(wctx, id)
 		if ferr != nil {
 			log.Printf("wave wrap-up: fork of closed planner %s failed: %v (wrap-up undelivered; WaveWrapUpAt stays stamped on the source)", id, ferr)
 			return
@@ -407,7 +415,9 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 
 // deliverWaveWrapUp delivers the wrap-up prompt with the
 // slackbot.Listener.waitForDaemonAndPrompt discipline: a paused planner is
-// resumed exactly once through the rejoin core (issue #631 auto-resume
+// resumed exactly once through the dispatch surface (DispatchClient.
+// ResumeSession — in-process for role=all, delegated to the web tier's
+// internal listener on the split topology, issue #787; issue #631 auto-resume
 // discipline — a resume failure degrades to a logged skip, and a resumed
 // session never receives a duplicated prompt because the resume happens
 // before the retry loop, never inside it), then the prompt goes through
@@ -430,15 +440,19 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 	// loop it.
 	resumed := false
 	if meta.Status == sessions.StatusPaused {
-		rejoined, err := s.rejoinSession(ctx, meta)
-		if err != nil {
+		if err := s.Dispatch().ResumeSession(ctx, id); err != nil {
 			// Degrade like the Slack auto-resume path (which falls back to
 			// the resume-link reply): the wave is stamped, the session is
 			// left paused, and the log line is the operator's signal.
 			log.Printf("wave wrap-up: resume of paused planner %s failed: %v (wrap-up undelivered; resume the session to retry manually)", id, err)
 			return
 		}
-		meta = rejoined
+		// Reload the resumed row for the fields downstream branches read
+		// (ForkedFrom on the close-during-delivery path); the delivery
+		// proceeds on the now-active session either way.
+		if fresh, ferr := s.loadMetadata(ctx, id); ferr == nil && fresh != nil {
+			meta = fresh
+		}
 		resumed = true
 	}
 	deadline := time.Now().Add(s.waveWrapUpWaitTimeout)
@@ -462,13 +476,12 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 			// interim falls through to normal classification below.
 			fresh, ferr := s.loadMetadata(ctx, id)
 			if ferr == nil && fresh != nil && fresh.Status == sessions.StatusPaused {
-				rejoined, rerr := s.rejoinSession(ctx, fresh)
-				if rerr != nil {
+				if rerr := s.Dispatch().ResumeSession(ctx, id); rerr != nil {
 					log.Printf("wave wrap-up: resume of planner %s after pause-during-delivery failed: %v (wrap-up undelivered; resume the session to retry manually)", id, rerr)
 					return
 				}
 				resumed = true
-				meta = rejoined
+				meta = fresh
 				log.Printf("wave wrap-up: planner %s paused during delivery; resumed and retrying", id)
 				continue
 			}
@@ -484,19 +497,22 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 			// snapshot seam. Recover the way the snapshot-time closed case
 			// does: fork the session and deliver to the fork. A close of the
 			// fork ITSELF fails fast (a fork is never re-forked — that would
-			// risk a fork chain), and a replica without a spawner cannot fork
-			// either; both degrade to an operator-visible log line with the
-			// stamp left standing.
+			// risk a fork chain), and a replica with neither a spawner nor a
+			// remote dispatch base cannot fork either; both degrade to an
+			// operator-visible log line with the stamp left standing. On the
+			// split topology the fork is dispatched to the web tier
+			// (DispatchClient.ForkSession, issue #787) and its own 404/503
+			// failures surface as logged skips here.
 			if strings.TrimSpace(meta.ForkedFrom) != "" {
 				log.Printf("wave wrap-up: fork %s of closed planner %s closed during delivery; wrap-up undelivered (WaveWrapUpAt stays stamped on the source; the fork is not re-forked)", id, meta.ForkedFrom)
 				return
 			}
-			if s.spawner == nil {
-				log.Printf("wave wrap-up: planner %s closed during delivery and this replica has no spawner wired; wrap-up undelivered (WaveWrapUpAt stays stamped; fork manually to retry)", id)
+			if s.spawner == nil && strings.TrimSpace(s.webInternalURL) == "" {
+				log.Printf("wave wrap-up: planner %s closed during delivery and this replica has no spawner wired and no web-tier dispatch base; wrap-up undelivered (WaveWrapUpAt stays stamped; fork manually to retry)", id)
 				return
 			}
 			log.Printf("wave wrap-up: planner %s closed during delivery; routing wrap-up through the closed-fork path", id)
-			fork, ferr := s.forkSessionCore(ctx, id, forkOptions{}, "wave-wrap-up")
+			fork, ferr := s.Dispatch().ForkSession(ctx, id)
 			if ferr != nil {
 				log.Printf("wave wrap-up: fork of %s after close-during-delivery failed: %v (wrap-up undelivered; WaveWrapUpAt stays stamped on the source)", id, ferr)
 				return

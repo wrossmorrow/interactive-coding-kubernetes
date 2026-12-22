@@ -827,6 +827,117 @@ func TestWaveWrapForkClosedDuringDeliveryDoesNotRefork(t *testing.T) {
 	}
 }
 
+// TestWaveWrapSplitTopologyIngestorDelegatesResumeAndFork covers the
+// --role=ingestor → --role=web split topology (issue #787): the ingestor
+// tier owns the TaskWatcher but no Spawner, so a paused planner resumes via
+// the web tier's internal /rejoin route and a closed planner forks via the
+// web tier's internal /fork route — both then receive the wrap-up prompt
+// through the remote prompt hop, instead of degrading to logged skips.
+func TestWaveWrapSplitTopologyIngestorDelegatesResumeAndFork(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	// Both tiers share the session store + task store (the split topology's
+	// shared backing); the web tier owns the Spawner, the ingestor owns none.
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	daemon := &waveWrapDaemon{}
+	daemonSrv := httptest.NewServer(http.HandlerFunc(daemon.handle))
+	t.Cleanup(daemonSrv.Close)
+	sp := &waveWrapSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+
+	webSrv := NewServer(Config{Store: store, Tasks: tasks, Spawner: sp, InternalDispatchToken: "split-secret"})
+	webListener := httptest.NewServer(webSrv.Routes())
+	t.Cleanup(webListener.Close)
+
+	ing := NewServer(Config{Store: store, Tasks: tasks, InternalDispatchToken: "split-secret", WebInternalURL: webListener.URL})
+	ing.tasksWaveWrapUp = true
+	ing.waveWrapUpWaitTimeout = 5 * time.Second
+	ing.waveWrapUpRetryEvery = 5 * time.Millisecond
+	if ing.spawner != nil {
+		t.Fatal("the ingestor tier must have no spawner wired")
+	}
+
+	seedSplitPlanner := func(id string, status sessions.Status) {
+		meta := sessions.Metadata{SessionID: id, SessionKind: sessions.KindPlanner, Status: status, Repo: "o/r"}
+		if err := ing.state.Save(ctx, &meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedSplitTask := func(plannerID, taskID string, number int) {
+		task := seedTaskRow(t, tasks, taskID, plannerID, "Task "+taskID, "body")
+		if _, err := tasks.UpdateTask(ctx, task.ID, func(cur *state.Task) (*state.Task, error) {
+			cur.Status = state.TaskStatusDone
+			cur.ExternalRef = &state.TaskExternalRef{
+				Provider: taskSubmitExternalProvider,
+				Number:   number,
+				URL:      "https://github.com/o/r/issues/" + strconv.Itoa(number),
+			}
+			return cur, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedSplitPlanner("sess-split-paused", sessions.StatusPaused)
+	seedSplitTask("sess-split-paused", "task-split-p", 1)
+	seedSplitPlanner("sess-split-closed", sessions.StatusClosed)
+	seedSplitTask("sess-split-closed", "task-split-c", 2)
+
+	// Paused planner: the ingestor stamps WaveWrapUpAt, delegates the
+	// resume to the web tier's rejoin route (bearer gate), and the wrap-up
+	// prompt reaches the daemon through the remote prompt hop.
+	ing.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-split-p"))
+	waitWaveWrapUps(t, ing)
+	if n := sp.spawnCount(); n != 1 || sp.spawnSpecs()[0].SessionID != "sess-split-paused" {
+		t.Fatalf("spawn specs = %+v, want exactly one resume spawn of sess-split-paused", sp.spawnSpecs())
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (paused wrap-up delivered via the web tier)", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, "get_session_progress") {
+		t.Fatalf("paused wrap-up prompt missing required instructions: %q", p)
+	}
+	if m, err := webSrv.state.Get(ctx, "sess-split-paused"); err != nil || m.Status != sessions.StatusActive {
+		t.Fatalf("web-tier paused planner = (%+v, %v), want status active after the delegated resume", m, err)
+	}
+
+	// Closed planner: the ingestor stamps the ORIGINAL, delegates the fork
+	// to the web tier's fork route, and the fork receives the wrap-up prompt
+	// (pointed at the original session for step-1 verification).
+	ing.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-split-c"))
+	waitWaveWrapUps(t, ing)
+	if n := sp.spawnCount(); n != 2 {
+		t.Fatalf("spawner spawns = %d, want 2 (one resume + one closed-fork spawn)", n)
+	}
+	forkSpec := sp.spawnSpecs()[1]
+	if forkSpec.SessionID == "sess-split-closed" || forkSpec.SessionKind != sessions.KindPlanner {
+		t.Fatalf("fork spawn spec = %+v, want a fresh planner-kind session", forkSpec)
+	}
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want 2 (closed wrap-up delivered to the fork)", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, waveWrapUpForkPromptSuffix("sess-split-closed")) {
+		t.Fatalf("fork wrap-up prompt missing the original-session pointer (sess-split-closed): %q", p)
+	}
+	orig, err := ing.state.Get(ctx, "sess-split-closed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orig.Status != sessions.StatusClosed || orig.WaveWrapUpAt == "" {
+		t.Fatalf("original = (status=%q, WaveWrapUpAt=%q), want (closed, stamped)", orig.Status, orig.WaveWrapUpAt)
+	}
+	fork, err := webSrv.state.Get(ctx, forkSpec.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fork.ForkedFrom != "sess-split-closed" || fork.SessionKind != sessions.KindPlanner || fork.Status != sessions.StatusActive {
+		t.Fatalf("fork meta = (forked_from=%q, kind=%q, status=%q), want (sess-split-closed, planner, active)", fork.ForkedFrom, fork.SessionKind, fork.Status)
+	}
+}
+
 // TestWaveCompleteTable pins the waveComplete predicate directly.
 func TestWaveCompleteTable(t *testing.T) {
 	t.Parallel()
