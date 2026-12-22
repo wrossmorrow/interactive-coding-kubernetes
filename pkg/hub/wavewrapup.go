@@ -103,9 +103,19 @@ package hub
 // invariant (pkg/hub/ingest.go). Delivery runs on a request-detached
 // goroutine (the webhook/poll handler must not block on the daemon-wait
 // loop); waveWrapUpWG tracks the in-flight deliveries for tests.
+//
+// Hub-owned close-out (issue #845): when the WaveWrapUpAt stamp succeeds
+// (live-state and closed-fork paths alike), the hook publishes a
+// wave_wrapup hub event carrying the stamp and the terminal task facts
+// (status + repo-qualified ref per task). The notifier renders it as one
+// deterministic tally line in the planner's /plan thread — the thread-
+// visible completion signal that does not depend on the wrap-up turn's
+// model output. Publishing is best-effort (fail-open, same discipline as
+// the rest of the hook) and never gates the wrap-up delivery.
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -114,6 +124,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
@@ -147,6 +158,22 @@ func waveComplete(tasks []state.Task) bool {
 	return done
 }
 
+// waveTaskRef renders a task's repo-qualified ref ("owner/repo#N"): the
+// task's own Repo when it carries one, else the planner session's Repo, with
+// the external-ref number appended when present. Shared by the prompt task
+// list (waveTaskListBlock) and the wave_wrapup close-out event (issue #845)
+// so the two renders cannot drift.
+func waveTaskRef(meta *sessions.Metadata, t state.Task) string {
+	ref := strings.TrimSpace(t.Repo)
+	if ref == "" && meta != nil {
+		ref = strings.TrimSpace(meta.Repo)
+	}
+	if t.ExternalRef != nil && t.ExternalRef.Number > 0 {
+		ref += "#" + strconv.Itoa(t.ExternalRef.Number)
+	}
+	return ref
+}
+
 // waveTaskListBlock renders the task-list section shared by both wrap-up
 // prompt variants: a "<heading>:" line, one "- [<status>] <ref> — <title>"
 // line per task (repo-qualified via the session's Repo when the task carries
@@ -158,14 +185,7 @@ func waveTaskListBlock(heading string, meta *sessions.Metadata, tasks []state.Ta
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s:\n", heading)
 	for _, t := range tasks {
-		ref := strings.TrimSpace(t.Repo)
-		if ref == "" && meta != nil {
-			ref = strings.TrimSpace(meta.Repo)
-		}
-		if t.ExternalRef != nil && t.ExternalRef.Number > 0 {
-			ref += "#" + strconv.Itoa(t.ExternalRef.Number)
-		}
-		fmt.Fprintf(&b, "- [%s] %s — %s\n", t.Status, ref, strings.TrimSpace(t.Title))
+		fmt.Fprintf(&b, "- [%s] %s — %s\n", t.Status, waveTaskRef(meta, t), strings.TrimSpace(t.Title))
 	}
 	b.WriteString("\n")
 	return b.String()
@@ -185,7 +205,8 @@ func BuildWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
 	fmt.Fprintf(&b, "1. Call the `get_session_progress` MCP tool for this session and verify that every submitted issue's PR actually merged into main (e.g. `gh pr view <n> --json state,mergedAt,baseRefName`). Investigate and surface any task marked done whose PR did not merge.\n")
 	b.WriteString("2. Compare the merged changes against the original plan you drafted in this session's transcript: state whether the wave satisfied the plan and note any deviations.\n")
 	b.WriteString("3. Triage `[INFO]` review findings and loose ends across the wave's PRs into follow-up issue drafts using `create_draft` / `update_draft`. These drafts are for human review ONLY — do NOT submit them yourself; issue submission stays on the user's submit path.\n")
-	b.WriteString("4. End your final message with one concise wrap-up summary of what landed; the existing planner turn-end notifier delivers it to the originating thread automatically.\n")
+	b.WriteString("4. Start your final message with an explicit terminal close-out line that distinguishes the two outcomes: `wave wrapped up — all clear` when nothing needs follow-up, or `wave wrapped up with N follow-ups` (N = the number of drafts you created) when something does — so the thread reads as finished rather than dead (issue #845).\n")
+	b.WriteString("5. End your final message with one concise wrap-up summary of what landed; the existing planner turn-end notifier delivers it to the originating thread automatically.\n")
 	return b.String()
 }
 
@@ -214,7 +235,8 @@ func BuildAuditWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) str
 	b.WriteString("<problem + evidence>\n")
 	b.WriteString("<!-- END issue-draft -->\n")
 	b.WriteString("These drafts are for human review ONLY — do NOT submit them yourself; issue submission stays on the user's submit path.\n")
-	b.WriteString("5. End your final message with a verdict line: `READY` or `HOLD`.\n")
+	b.WriteString("5. Start your final message with an explicit terminal close-out line that distinguishes the two outcomes: `wave wrapped up — all clear` when nothing remains, or `wave wrapped up with N follow-ups` (N = remaining blockers plus emitted drafts) when something does (issue #845).\n")
+	b.WriteString("6. End your final message with a verdict line: `READY` or `HOLD`.\n")
 	return b.String()
 }
 
@@ -240,6 +262,49 @@ func waveWrapUpPromptFor(meta *sessions.Metadata, tasks []state.Task) string {
 // session in the same repo).
 func waveWrapUpForkPromptSuffix(sourceID string) string {
 	return fmt.Sprintf("\n\nNote: this session is a fork of the original planner session %s, which is closed. The wave's tasks, linked issues/PRs, and drafts are keyed to the original session (not this fork), so call `get_session_progress` with session_id %q — the original session — for the step-1 verification.", sourceID, sourceID)
+}
+
+// waveWrapUpEventTask is one terminal task fact in a wave_wrapup payload
+// (issue #845): the task's terminal status and its repo-qualified ref (the
+// same ref waveTaskListBlock renders — "" when the task carries neither a
+// repo nor an external ref).
+type waveWrapUpEventTask struct {
+	Status string `json:"status"`
+	Ref    string `json:"ref"`
+}
+
+// waveWrapUpEventPayload is the wave_wrapup event body (issue #845): the
+// at-most-once WaveWrapUpAt stamp plus the terminal task facts the
+// notifier needs to render the close-out tally (counts by terminal status
+// plus repo-qualified per-task refs). The session id and repo ride the
+// event envelope.
+type waveWrapUpEventPayload struct {
+	WrappedAt string                `json:"wrapped_at"`
+	Tasks     []waveWrapUpEventTask `json:"tasks"`
+}
+
+// publishWaveWrapUpEvent emits the hub-owned wave close-out signal
+// (issue #845) after the at-most-once WaveWrapUpAt stamp succeeds, on both
+// the live-state path and the closed-fork path: the Slack-visible completion
+// signal that does not depend on the model ending its wrap-up turn with a
+// summary. Best-effort and fail-open — publishEvent logs failures and
+// nothing here gates the wrap-up delivery. Dedup/at-most-once come free
+// from the stamp: one wave per planner session, stamped once.
+func (s *Server) publishWaveWrapUpEvent(plannerID string, meta *sessions.Metadata, tasks []state.Task, stampedAt string) {
+	facts := make([]waveWrapUpEventTask, 0, len(tasks))
+	for _, t := range tasks {
+		facts = append(facts, waveWrapUpEventTask{Status: string(t.Status), Ref: waveTaskRef(meta, t)})
+	}
+	b, err := json.Marshal(waveWrapUpEventPayload{WrappedAt: stampedAt, Tasks: facts})
+	if err != nil {
+		log.Printf("wave wrap-up: marshal close-out event for planner %s: %v", plannerID, err)
+		return
+	}
+	var repo string
+	if meta != nil {
+		repo = strings.TrimSpace(meta.Repo)
+	}
+	s.publishEvent(events.Event{Type: "wave_wrapup", Repo: repo, SessionID: plannerID, Payload: json.RawMessage(b)})
 }
 
 // maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
@@ -309,6 +374,7 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	// the closed-fork path instead of silently dropping it — the done
 	// transition already fired, so no later completion signal will arrive.
 	var racedClosed bool
+	var stampAt string
 	stamped, err := s.state.Update(ctx, plannerID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
 			return nil, nil
@@ -320,7 +386,8 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 			racedClosed = true
 			return nil, nil
 		}
-		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
+		stampAt = time.Now().UTC().Format(time.RFC3339)
+		existing.WaveWrapUpAt = stampAt
 		return existing, nil
 	})
 	if err != nil {
@@ -339,6 +406,10 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", plannerID)
 		return
 	}
+	// Hub-owned close-out signal (issue #845): published on stamp success
+	// (the live and close-race paths both funnel through here), best-effort
+	// — it never gates the delivery below.
+	s.publishWaveWrapUpEvent(plannerID, meta, tasks, stampAt)
 	prompt := waveWrapUpPromptFor(meta, tasks)
 	log.Printf("wave wrap-up: planner %s wave complete (%d tasks); delivering wrap-up prompt (status %s)", plannerID, len(tasks), meta.Status)
 	// Detach from the webhook/poll request: the daemon-wait retry loop may
@@ -375,11 +446,13 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		log.Printf("wave wrap-up: planner %s is closed but this replica has no spawner wired and no web-tier dispatch base; skipping fork-based wrap-up delivery", id)
 		return
 	}
+	var stampAt string
 	stamped, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status != sessions.StatusClosed || existing.SessionKind.IsAutomated() {
 			return nil, nil
 		}
-		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
+		stampAt = time.Now().UTC().Format(time.RFC3339)
+		existing.WaveWrapUpAt = stampAt
 		return existing, nil
 	})
 	if err != nil {
@@ -390,6 +463,10 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", id)
 		return
 	}
+	// Hub-owned close-out signal (issue #845): published on stamp success,
+	// keyed to the ORIGINAL session (the fork inherits the thread mapping),
+	// best-effort — it never gates the fork/delivery below.
+	s.publishWaveWrapUpEvent(id, meta, tasks, stampAt)
 	prompt := waveWrapUpPromptFor(meta, tasks)
 	log.Printf("wave wrap-up: planner %s is closed (%d tasks); forking for wrap-up delivery", id, len(tasks))
 	// Detach from the webhook/poll request, same as the live-state path: the

@@ -156,9 +156,9 @@ recognized hub event. To narrow (or widen) the set, set `notify.filters` to a
 comma-separated allowlist (rendered as `SESSION_NOTIFY_FILTERS`); recognized
 tokens are `needs-attention`, `closed`, `egress_denied`, `deployment_updated`,
 `pr_opened`, `pr_review`, `pr_merged`, `issue_created`, `solve_started`,
-`planner_turn_end` and `release_created` — unrecognized tokens are ignored at
-startup. Empty (the default) preserves the binary's built-in default
-allowlist: the chart renders no env at all when unset.
+`planner_turn_end`, `release_created` and `wave_wrapup` — unrecognized tokens
+are ignored at startup. Empty (the default) preserves the binary's built-in
+default allowlist: the chart renders no env at all when unset.
 
 **Slack app setup.** Create one Slack app with:
 
