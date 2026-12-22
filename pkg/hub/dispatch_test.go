@@ -110,6 +110,8 @@ func TestInternalDispatchUnauthorized(t *testing.T) {
 		{"prompt wrong bearer", http.MethodPost, "/internal/sessions/x/prompt", "wrong", `{"prompt":"hi"}`},
 		{"rejoin without bearer", http.MethodPost, "/internal/sessions/x/rejoin", "", ``},
 		{"rejoin wrong bearer", http.MethodPost, "/internal/sessions/x/rejoin", "wrong", ``},
+		{"pause without bearer", http.MethodPost, "/internal/sessions/x/pause", "", ``},
+		{"pause wrong bearer", http.MethodPost, "/internal/sessions/x/pause", "wrong", ``},
 		{"drafts without bearer", http.MethodGet, "/internal/sessions/x/drafts", "", ``},
 		{"drafts wrong bearer", http.MethodGet, "/internal/sessions/x/drafts", "wrong", ``},
 		{"submit-drafts without bearer", http.MethodPost, "/internal/sessions/x/submit-drafts", "", `{}`},
@@ -1331,6 +1333,110 @@ func TestDispatchClientCloseParity(t *testing.T) {
 	}
 	if err := remote.CloseSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
 		t.Fatalf("remote unknown close err = %v, want a 404 DispatchError", err)
+	}
+}
+
+// TestDispatchClientPauseParity pins issue #776 client parity: PauseSession
+// runs in-process (role=all; the recorder path has no PathValue, so the id
+// recovery in handlePauseSession is what makes it work) and over the
+// bearer-authenticated remote hop, mapping a 404 to a DispatchError on both.
+func TestDispatchClientPauseParity(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+
+	// In-process (no web URL configured).
+	client := hub.NewDispatchClient(srv, "", "dispatch-secret")
+	seedPausedSession(t, store, "pause-inproc")
+	if err := client.PauseSession(context.Background(), "pause-inproc"); err != nil {
+		t.Fatalf("in-process pause: %v", err)
+	}
+	var de *hub.DispatchError
+	if err := client.PauseSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("in-process unknown pause err = %v, want a 404 DispatchError", err)
+	}
+
+	// Remote (web-tier internal listener with the dispatch bearer).
+	webSrv := httptest.NewServer(srv.Routes())
+	t.Cleanup(webSrv.Close)
+	remote := hub.NewDispatchClient(srv, webSrv.URL, "dispatch-secret")
+	seedPausedSession(t, store, "pause-remote")
+	if err := remote.PauseSession(context.Background(), "pause-remote"); err != nil {
+		t.Fatalf("remote pause: %v", err)
+	}
+	if err := remote.PauseSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("remote unknown pause err = %v, want a 404 DispatchError", err)
+	}
+}
+
+// TestInternalDispatchPauseHappyPath drives the authorized pause endpoint
+// (issue #776): a paused session's daemon is never contacted (the pause core
+// is idempotent with no live endpoint), a live session's daemon is POSTed
+// /api/pause for the pause-to-zero handoff, and unknown sessions answer 404.
+func TestInternalDispatchPauseHappyPath(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &fakeCmdDaemon{}
+	daemonSrv := daemon.handler(t)
+	spawner := &fakeSpawner{endpoint: daemonSrv.URL, running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	// Paused session: no live endpoint, so the pause is a hub-side no-op 200
+	// with the paused metadata echoed back.
+	seedPausedSession(t, store, "paused-pause")
+	w := dispatchPost(t, h, "/internal/sessions/paused-pause/pause", "dispatch-secret", ``)
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause paused status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Status != sessions.StatusPaused {
+		t.Fatalf("paused metadata = %+v, want status paused", meta)
+	}
+
+	// Live session: the daemon receives POST /api/pause (pause-to-zero).
+	seedPausedSession(t, store, "live-pause")
+	spawner.mu.Lock()
+	spawner.running["live-pause"] = true
+	spawner.mu.Unlock()
+	if w := dispatchPost(t, h, "/internal/sessions/live-pause/pause", "dispatch-secret", ``); w.Code != http.StatusOK {
+		t.Fatalf("pause live status = %d: %s", w.Code, w.Body.String())
+	}
+	daemon.mu.Lock()
+	paused := len(daemon.commands) > 0
+	daemon.mu.Unlock()
+	if !paused {
+		t.Fatal("live session pause did not reach the daemon")
+	}
+
+	// Unknown session: 404.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/pause", "dispatch-secret", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown session pause = %d, want 404", w.Code)
+	}
+}
+
+// TestInternalDispatchPauseNoSpawner503 pins the fail-closed contract on the
+// pause dispatch route: a server without a Spawner answers 503.
+func TestInternalDispatchPauseNoSpawner503(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{Store: store, InternalDispatchToken: "dispatch-secret"})
+	seedPausedSession(t, store, "paused-no-spawner-pause")
+	if w := dispatchPost(t, srv.Routes(), "/internal/sessions/paused-no-spawner-pause/pause", "dispatch-secret", ``); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pause without spawner = %d, want 503", w.Code)
 	}
 }
 

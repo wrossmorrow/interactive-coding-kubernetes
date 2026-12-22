@@ -2,7 +2,8 @@
 // (issue #533): /plan, /solve, /fix, /create and /audit slash commands plus
 // planner-thread reply forwarding and in-thread !solve/!fix/!create/!submit/
 // !close/!release commands (issue #570: Slack never delivers slash commands
-// typed inside a thread; #632 adds !close; #684 adds !release), layered on the
+// typed inside a thread; #632 adds !close; #684 adds !release; #776 adds
+// !pause), layered on the
 // plumbing the outbound side already built
 // (notify.ThreadStore reverse lookup, hub.DispatchClient, the GitHub App
 // installation token provider, and the board comment shapes), plus
@@ -85,6 +86,10 @@ type Dispatcher interface {
 	// CloseSession closes a session (issue #632): the in-thread !close
 	// command ends the session linked to the thread (active or paused).
 	CloseSession(ctx context.Context, id string) error
+	// PauseSession pauses a session (issue #776): the in-thread !pause
+	// command parks the session linked to the thread (pause-to-zero) so a
+	// later thread reply resumes it.
+	PauseSession(ctx context.Context, id string) error
 }
 
 // TokenProvider mints GitHub API tokens; *hub.GitHubAppTokenProvider
@@ -733,8 +738,8 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 		if !l.allowed[ev.User] {
 			return
 		}
-		// In-thread !solve/!fix/!create/!submit/!close/!release (issues
-		// #570/#594/#632/#684): Slack blocks slash commands in threads, so
+		// In-thread !solve/!fix/!create/!submit/!close/!release/!pause
+		// (issues #570/#594/#632/#684/#776): Slack blocks slash commands in threads, so
 		// these commands are typed as plain messages here. Everything else
 		// keeps forwarding as a planner prompt.
 		if action, text, ok := bangCommand(ev.Text); ok {
@@ -750,10 +755,10 @@ func (l *Listener) handleEnvelope(ctx context.Context, raw []byte, ack func(v an
 }
 
 // bangCommand extracts an in-thread "!solve"/"!fix"/"!create"/"!submit"/
-// "!close"/"!release" command from message text (issues #570/#594/#632/#684):
-// the first whitespace-delimited token must be exactly one of the six; any
-// other text (including "!createish"/"!closey"/"!releasy") is a plain planner
-// prompt.
+// "!close"/"!release"/"!pause" command from message text
+// (issues #570/#594/#632/#684/#776): the first whitespace-delimited token
+// must be exactly one of the seven; any other text (including
+// "!createish"/"!closey"/"!releasy"/"!pausey") is a plain planner prompt.
 func bangCommand(text string) (action, rest string, ok bool) {
 	text = strings.TrimSpace(text)
 	cmd, rest := text, ""
@@ -773,14 +778,17 @@ func bangCommand(text string) (action, rest string, ok bool) {
 		return "close", rest, true
 	case "!release":
 		return "release", rest, true
+	case "!pause":
+		return "pause", rest, true
 	}
 	return "", "", false
 }
 
 // runBangCommand implements the in-thread !solve/!fix/!create/!submit/
-// !close/!release message commands: the same pipelines the slash commands
-// use (!solve/!fix share runSolveFix; !create uses runCreate; !submit uses
-// runSubmit; !close uses runClose; !release uses runRelease). Message events
+// !close/!release/!pause message commands: the same pipelines the slash
+// commands use (!solve/!fix share runSolveFix; !create uses runCreate;
+// !submit uses runSubmit; !close uses runClose; !release uses runRelease;
+// !pause uses runPause). Message events
 // carry no response_url, so failure notices post into the thread via
 // postChat (mirroring forwardThreadReply's reply helper) instead of an
 // ephemeral reply.
@@ -803,6 +811,8 @@ func (l *Listener) runBangCommand(ctx context.Context, ev messageEvent, action, 
 		l.runClose(ctx, ev.User, ev.Channel, threadTS, fail)
 	case "release":
 		l.runRelease(ctx, ev.User, ev.Channel, threadTS, text, fail)
+	case "pause":
+		l.runPause(ctx, ev.User, ev.Channel, threadTS, fail)
 	default:
 		l.runSolveFix(ctx, ev.User, ev.Channel, threadTS, action, text, fail)
 	}
@@ -1315,6 +1325,72 @@ func (l *Listener) runClose(ctx context.Context, userID, channel, threadTS strin
 	}
 	if _, _, err := l.postChat(ctx, payload); err != nil {
 		l.logf("slackbot: !close confirmation reply failed: %v", err)
+	}
+}
+
+// runPause implements the in-thread !pause command (issue #776): resolve
+// the planner session from the thread mapping (only session-keyed /plan
+// threads qualify), enforce PermWrite+ on the session's repo (same gate as
+// !close), then pause the session through the dispatch surface — the pause
+// core parks active sessions (pause-to-zero) and is idempotent for
+// already-paused ones — and reply in-thread with the session deep link plus
+// the resume hint the auto-resume setting allows. Unknown sessions surface
+// the hub's not-found error in-thread.
+func (l *Listener) runPause(ctx context.Context, userID, channel, threadTS string, fail func(string)) {
+	const usage = "usage: !pause, run inside a /plan session thread"
+	if threadTS == "" || l.threads == nil {
+		fail(usage)
+		return
+	}
+	if channel == "" {
+		channel = l.channel
+	}
+	key, ok, err := l.threads.LookupByThread(ctx, channel, threadTS)
+	if err != nil {
+		fail("thread lookup failed: " + err.Error())
+		return
+	}
+	if !ok {
+		fail(usage)
+		return
+	}
+	// Only session-keyed threads qualify: pr:/issue:/repo#N keys are
+	// notification roots, not planner sessions (same filter as runClose).
+	if strings.HasPrefix(key, "pr:") || strings.HasPrefix(key, "issue:") || strings.Contains(key, "#") {
+		fail("!pause only works inside a /plan session thread")
+		return
+	}
+	// Repo-scope gate (issue #584): pausing parks the session's GitHub-facing
+	// work, so require PermWrite+ on the session's repo — fail closed when
+	// the repo cannot be resolved, exactly like runClose. With no Authorizer
+	// configured authCheck always allows (repo-scope enforcement off).
+	repo := ""
+	if l.sessionRepo != nil {
+		repo, _ = l.sessionRepo(ctx, key)
+	}
+	if _, deny := l.authCheck(ctx, userID, repo, hub.PermWrite); deny != "" {
+		l.logf("slackbot: !pause denied for session %s: %s", key, deny)
+		fail(deny)
+		return
+	}
+	if err := l.dispatch.PauseSession(ctx, key); err != nil {
+		l.logf("slackbot: !pause failed for session %s: %v", key, err)
+		fail("could not pause the session: " + err.Error())
+		return
+	}
+	l.logf("slackbot: paused session %s", key)
+	text := "\u23f8\ufe0f Paused the session: " + l.sessionLink(key)
+	if l.autoResume {
+		text += " — reply here later and I'll resume it"
+	} else {
+		text += " — reply here later for the resume link"
+	}
+	payload := map[string]any{"channel": channel, "text": text}
+	if threadTS != "" {
+		payload["thread_ts"] = threadTS
+	}
+	if _, _, err := l.postChat(ctx, payload); err != nil {
+		l.logf("slackbot: !pause confirmation reply failed: %v", err)
 	}
 }
 

@@ -774,6 +774,7 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/sessions/{id}/prompt", s.handleInternalDispatchPrompt)
 	mux.HandleFunc("POST /internal/sessions/{id}/rejoin", s.handleInternalDispatchRejoin)
 	mux.HandleFunc("POST /internal/sessions/{id}/close", s.handleInternalDispatchClose)
+	mux.HandleFunc("POST /internal/sessions/{id}/pause", s.handleInternalDispatchPause)
 	mux.HandleFunc("GET /internal/sessions/{id}/drafts", s.handleInternalDispatchDrafts)
 	mux.HandleFunc("POST /internal/sessions/{id}/submit-drafts", s.handleInternalDispatchSubmitDrafts)
 	// Task-backed planner submit (issue #698): the session's TaskStore tasks
@@ -2508,6 +2509,12 @@ func (s *Server) resetHumanTurn(sessionID string) {
 
 func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if id == "" {
+		// In-process dispatch path (issue #776): ServeMux never populated
+		// the path value (there is no mux hop), so recover the session id
+		// from the URL, exactly like handleCloseSession.
+		id = dispatchPathID(r.URL.Path)
+	}
 	if s.spawner == nil {
 		// --role=web (issue #520): fail closed instead of nil-dereferencing.
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session pause is unavailable on this replica (no spawner is wired for this role)"})
