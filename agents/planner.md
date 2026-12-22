@@ -23,12 +23,17 @@ When the session-hub MCP server is registered in this sandbox (planner sessions 
 issues an MCP bearer; legacy/default-chart and repo-less planners may not have it — only use tools
 your session actually lists, never burn turns calling tools that are not available), it exposes
 `list_sessions`, `get_session_summary`, `get_session_turns`, `get_session_patch`,
-`search_session_transcript`, `list_egress_grants`, `list_linked_issues`, `list_linked_prs`, and
-`get_session_progress`. Use it to answer in-thread questions about issue/PR progress — filter
+`search_session_transcript`, `list_egress_grants`, `list_linked_issues`, `list_linked_prs`,
+`get_session_progress`, and `get_release_status`. Use it to answer in-thread questions about issue/PR
+progress — filter
 `list_sessions` by repo, issue number, or PR number to find the relevant sessions, then pull
 `get_session_summary` (status, verdict, findings), `get_session_turns` / `get_session_patch` for the
 detail, or `list_linked_issues` / `list_linked_prs` / `get_session_progress` for the hub-authoritative
-issue/PR linkage and progress — from live hub state rather than guessing.
+issue/PR linkage and progress — from live hub state rather than guessing. For release audits,
+`get_release_status(repo, tag)` reports what the hub observed for a tag from hub-owned state only
+(zero GitHub REST calls): release/deploy/ci job rows from the JobStore (repo+kind+cutoff scoped —
+job rows carry no tag column), post-release deployment records matching the tag with their live
+workload health, and the newest known tag when the board cache has one.
 
 Some planner sessions additionally get the structured **draft write tools** `create_draft`,
 `update_draft`, `abandon_draft`, and `list_drafts` when their session lists them. They manage

@@ -874,6 +874,65 @@ func countJobsWithRef(jobs []Job, runID string) int {
 	return n
 }
 
+// TestJobStoreListByRepoKindsParity pins ListJobsByRepoKinds (review
+// feedback on #851): the kind (and optional since cutoff) filters apply
+// BEFORE the row limit, so release/deploy/ci rows in a busy repo are never
+// starved out by newer rows of other kinds.
+func TestJobStoreListByRepoKindsParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		repo := "itest/jobs-" + uuid.NewString()
+		day := func(n int) time.Time { return time.Date(2026, 1, n, 0, 0, 0, 0, time.UTC) }
+		mk := func(kind JobKind, when time.Time) *Job {
+			j := itestJob(kind, JobStatusSucceeded)
+			j.Repo, j.CreatedAt = repo, when
+			return j
+		}
+		release := mk(JobKindRelease, day(1))
+		deploy := mk(JobKindDeploy, day(2))
+		ci := mk(JobKindCI, day(3))
+		solve := mk(JobKindSolve, day(4))
+		fix := mk(JobKindFix, day(5))
+		// Newest row overall, and a release-kind row of another repo.
+		otherRepo := mk(JobKindRelease, day(6))
+		otherRepo.Repo = "itest/jobs-" + uuid.NewString()
+		for _, j := range []*Job{solve, fix, release, deploy, ci, otherRepo} {
+			if _, err := st.CreateJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Kind filter applies before the limit: with a limit of 2 and the
+		// two newest rows overall being solve/fix, the newest release/deploy
+		// rows still make it into the window (created_at DESC).
+		list, err := st.ListJobsByRepoKinds(ctx, repo, []JobKind{JobKindRelease, JobKindDeploy, JobKindCI}, time.Time{}, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 2 || list[0].ID != ci.ID || list[1].ID != deploy.ID {
+			t.Fatalf("ListJobsByRepoKinds(limit=2) = %v, want the two newest release/deploy/ci rows DESC", jobIDs(list))
+		}
+
+		// The since cutoff narrows to created_at >= since (the day-1 release
+		// row falls out; solve/fix stay excluded by kind).
+		list, err = st.ListJobsByRepoKinds(ctx, repo, []JobKind{JobKindRelease, JobKindDeploy, JobKindCI}, day(2), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 2 || list[0].ID != ci.ID || list[1].ID != deploy.ID {
+			t.Fatalf("ListJobsByRepoKinds(since=day2) = %v, want the two rows at/after the cutoff DESC", jobIDs(list))
+		}
+
+		// Input validation: empty kinds and non-positive limits are errors.
+		if _, err := st.ListJobsByRepoKinds(ctx, repo, nil, time.Time{}, 10); err == nil {
+			t.Fatal("empty kinds must fail")
+		}
+		if _, err := st.ListJobsByRepoKinds(ctx, repo, []JobKind{JobKindCI}, time.Time{}, 0); err == nil {
+			t.Fatal("limit 0 must fail")
+		}
+	})
+}
+
 func jobIDs(jobs []Job) []string {
 	out := make([]string, 0, len(jobs))
 	for _, j := range jobs {

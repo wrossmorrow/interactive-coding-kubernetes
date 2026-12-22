@@ -7,6 +7,7 @@
 package hub
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -22,7 +23,13 @@ import (
 //     out in production.
 //
 // A match on any of these (checked before the kind rules) makes the
-// workflow untracked: no Job row is ever created for it.
+// workflow untracked: no Job row is ever created for it — with one
+// carve-out (issue #849): in release-tag context (a "release" trigger, or a
+// push whose head ref is a version-style tag), a "containers*.yml" workflow
+// classifies as JobKindRelease via the tag-trigger carve-out in
+// classifyWorkflowKindOnTagRelease, so the container/image builds of a
+// release cut leave Job rows. Outside release-tag context (e.g. containers.yml
+// on main pushes) the deferral stands.
 var untrackedWorkflowSubstrings = []string{
 	"sync-prs",
 	"chain-issues",
@@ -53,6 +60,26 @@ var workflowKindRules = []workflowKindRule{
 	{"deploy", state.JobKindDeploy},
 }
 
+// normalizeWorkflowTarget reduces a workflow_run's workflow path
+// (preferred; the ".github/workflows/<file>.yml" path) or display name to
+// its normalized comparison target: lowercased, trimmed, and reduced to the
+// file name so both the path (".github/workflows/agent-solve-issue.yml")
+// and the bare name ("agent-solve-issue.yml" / "Agent Solve Issue")
+// normalize to the same target. Returns "" for empty inputs.
+func normalizeWorkflowTarget(workflowPath, workflowName string) string {
+	target := strings.ToLower(strings.TrimSpace(workflowPath))
+	if target == "" {
+		target = strings.ToLower(strings.TrimSpace(workflowName))
+	}
+	if target == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(target, `/\`); i >= 0 {
+		target = target[i+1:]
+	}
+	return target
+}
+
 // classifyWorkflowKind maps a workflow_run's workflow path (preferred; the
 // ".github/workflows/<file>.yml" path) or display name to the JobKind the
 // execution performs. ok is false for empty inputs, the excluded
@@ -60,18 +87,9 @@ var workflowKindRules = []workflowKindRule{
 // anything outside the tracked table — the caller skips ingestion (no Job
 // row) in that case.
 func classifyWorkflowKind(workflowPath, workflowName string) (state.JobKind, bool) {
-	target := strings.ToLower(strings.TrimSpace(workflowPath))
-	if target == "" {
-		target = strings.ToLower(strings.TrimSpace(workflowName))
-	}
+	target := normalizeWorkflowTarget(workflowPath, workflowName)
 	if target == "" {
 		return "", false
-	}
-	// Reduce a path form to its file name so both the path (".github/
-	// workflows/agent-solve-issue.yml") and the bare name ("agent-solve-
-	// issue.yml" / "Agent Solve Issue") normalize to the same target.
-	if i := strings.LastIndexAny(target, `/\`); i >= 0 {
-		target = target[i+1:]
 	}
 	for _, ex := range untrackedWorkflowSubstrings {
 		if strings.Contains(target, ex) {
@@ -88,6 +106,70 @@ func classifyWorkflowKind(workflowPath, workflowName string) (state.JobKind, boo
 		if strings.Contains(target, rule.match) {
 			return rule.kind, true
 		}
+	}
+	return "", false
+}
+
+// releaseTagWorkflowPrefixes are the artifact-workflow file-name prefixes
+// carved into JobKindRelease in release-tag context only (issue #849):
+// containers.yml (container/image builds) is untracked as postponed scope
+// and chart.yml (chart publishing) matches no rule at all, yet both trigger
+// on tag pushes and are the artifact half of a release cut. Outside
+// release-tag context both keep their non-classified status (containers
+// untracked, chart dropped) — existing rules and tests hold.
+var releaseTagWorkflowPrefixes = []string{"containers", "chart"}
+
+// versionTagRef matches a version-style release tag: a "v" immediately
+// followed by a digit ("v0.0.74", "v1.2.3-rc1" — not "vnext" or "release").
+var versionTagRef = regexp.MustCompile(`^v[0-9]`)
+
+// isReleaseTagContext reports whether a workflow_run delivery ran in
+// release-tag context: a "release" trigger event, or a "push" whose head
+// ref is a version-style tag (on tag-push workflow_run deliveries
+// HeadBranch carries the tag name).
+func isReleaseTagContext(triggerEvent, headRef string) bool {
+	switch strings.ToLower(strings.TrimSpace(triggerEvent)) {
+	case "release":
+		return true
+	case "push":
+		return versionTagRef.MatchString(strings.TrimSpace(headRef))
+	}
+	return false
+}
+
+// classifyWorkflowKindOnTagRelease layers the issue #849 release-tag
+// carve-out over classifyWorkflowKind for webhookJobRun: classification is
+// unchanged except that, in release-tag context (isReleaseTagContext), a
+// containers*.yml or chart*.yml workflow classifies as JobKindRelease. The
+// carve-out is checked after the untracked-substring scan (it goes through
+// classifyWorkflowKind first and only fires on its ok=false result), so it
+// is explicit: the "containers" untracked entry is the carve-out's own
+// deferral, while any other untracked substring (e.g. a hypothetical
+// "containers-automerge.yml") still vetoes the carve-out.
+func classifyWorkflowKindOnTagRelease(workflowPath, workflowName, triggerEvent, headRef string) (state.JobKind, bool) {
+	if kind, ok := classifyWorkflowKind(workflowPath, workflowName); ok {
+		return kind, true
+	}
+	if !isReleaseTagContext(triggerEvent, headRef) {
+		return "", false
+	}
+	target := normalizeWorkflowTarget(workflowPath, workflowName)
+	if target == "" {
+		return "", false
+	}
+	for _, prefix := range releaseTagWorkflowPrefixes {
+		if !strings.HasPrefix(target, prefix) {
+			continue
+		}
+		for _, ex := range untrackedWorkflowSubstrings {
+			if ex == prefix {
+				continue // the carve-out's own deferral ("containers" only)
+			}
+			if strings.Contains(target, ex) {
+				return "", false
+			}
+		}
+		return state.JobKindRelease, true
 	}
 	return "", false
 }
