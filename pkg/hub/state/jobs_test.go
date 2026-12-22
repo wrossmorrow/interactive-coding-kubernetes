@@ -930,3 +930,57 @@ func TestJobStoreConcurrentUpsertSmoke(t *testing.T) {
 		}
 	})
 }
+
+// TestJobStoreListJobsQueuedOlderThanParity covers the stale-queued reaper
+// scan (issue #831): only rows still queued and updated strictly before the
+// cutoff, ordered updated_at ASC (stalest first), bounded by the limit; a
+// non-positive limit is an error in both stores.
+func TestJobStoreListJobsQueuedOlderThanParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		now := time.Now().UTC()
+		repo := "itest/jobs-" + uuid.NewString()
+		mk := func(status JobStatus, updated time.Time) *Job {
+			j := itestJob(JobKindCI, status)
+			j.Repo = repo
+			j.CreatedAt = updated.Add(-time.Hour)
+			j.UpdatedAt = updated
+			j.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+			return j
+		}
+		// Two stale queued rows, one queued row inside the grace window, and
+		// one old row already past queued: only the first two may be listed.
+		stale1 := mk(JobStatusQueued, now.Add(-2*time.Hour))
+		stale2 := mk(JobStatusQueued, now.Add(-time.Hour))
+		fresh := mk(JobStatusQueued, now)
+		oldRunning := mk(JobStatusRunning, now.Add(-2*time.Hour))
+		for _, j := range []*Job{stale2, fresh, oldRunning, stale1} {
+			if _, err := st.CreateJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err := st.ListJobsQueuedOlderThan(ctx, now, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 2 || list[0].ID != stale1.ID || list[1].ID != stale2.ID {
+			t.Fatalf("ListJobsQueuedOlderThan = %v, want [%s %s] (stalest queued rows, updated_at ASC)",
+				jobIDs(list), stale1.ID, stale2.ID)
+		}
+		// The limit bounds the scan to the stalest rows.
+		bounded, err := st.ListJobsQueuedOlderThan(ctx, now, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(bounded) != 1 || bounded[0].ID != stale1.ID {
+			t.Fatalf("ListJobsQueuedOlderThan(limit=1) = %v, want just %s", jobIDs(bounded), stale1.ID)
+		}
+		// A non-positive limit is an error (the scan is bounded by design).
+		if _, err := st.ListJobsQueuedOlderThan(ctx, now, 0); err == nil {
+			t.Fatal("limit 0 must fail")
+		}
+		if _, err := st.ListJobsQueuedOlderThan(ctx, now, -1); err == nil {
+			t.Fatal("negative limit must fail")
+		}
+	})
+}

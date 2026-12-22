@@ -219,6 +219,16 @@ type JobStore interface {
 	// created_at DESC (ties by id DESC). limit must be positive (the list
 	// is bounded by design); a non-positive limit is an error.
 	ListJobsByRepo(ctx context.Context, repo string, limit int) ([]Job, error)
+	// ListJobsQueuedOlderThan returns copies of up to limit jobs still in
+	// JobStatusQueued whose updated_at is strictly before cutoff, ordered
+	// updated_at ASC (ties by id ASC) — stalest first. It is the scan the
+	// hub's stale-queued reaper (issue #831) uses to find rows a provider
+	// never advanced past queued (e.g. an out-of-order webhook delivery
+	// consumed the run's terminal observation before the queued placeholder
+	// landed, so no future delivery will ever terminate the row). limit
+	// must be positive (the scan is bounded by design); a non-positive
+	// limit is an error.
+	ListJobsQueuedOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]Job, error)
 	// UpdateJob atomically loads the job for id, runs fn under a
 	// single serialization lock, and persists the job fn returns when it is
 	// non-nil:
@@ -319,6 +329,17 @@ func sortJobsByCreatedDesc(jobs []Job) {
 			return jobs[i].ID > jobs[j].ID
 		}
 		return jobs[i].CreatedAt.After(jobs[j].CreatedAt)
+	})
+}
+
+// sortJobsByUpdatedAsc orders jobs by updated_at ASC, ties by id, matching
+// the ORDER BY of ListJobsQueuedOlderThan.
+func sortJobsByUpdatedAsc(jobs []Job) {
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].UpdatedAt.Equal(jobs[j].UpdatedAt) {
+			return jobs[i].ID < jobs[j].ID
+		}
+		return jobs[i].UpdatedAt.Before(jobs[j].UpdatedAt)
 	})
 }
 
@@ -552,6 +573,28 @@ func (s *MemoryJobStore) ListJobsByRepo(_ context.Context, repo string, limit in
 		}
 	}
 	sortJobsByCreatedDesc(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListJobsQueuedOlderThan implements JobStore: queued rows last touched
+// before cutoff, updated_at ASC (ties by id), bounded to the first limit
+// entries (stalest first, as the memory analogue of the reaper scan).
+func (s *MemoryJobStore) ListJobsQueuedOlderThan(_ context.Context, cutoff time.Time, limit int) ([]Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("state: ListJobsQueuedOlderThan requires a positive limit, got %d", limit)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Job, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		if j.Status == JobStatusQueued && j.UpdatedAt.Before(cutoff) {
+			out = append(out, copyJob(j))
+		}
+	}
+	sortJobsByUpdatedAsc(out)
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -1014,6 +1057,28 @@ func (s *PostgresJobStore) ListJobsByRepo(ctx context.Context, repo string, limi
 		return nil, fmt.Errorf("state: ListJobsByRepo requires a positive limit, got %d", limit)
 	}
 	rows, err := s.pool.Query(ctx, listJobsByRepoSQL, repo, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobs(rows)
+}
+
+// listJobsQueuedOlderThanSQL serves ListJobsQueuedOlderThan: queued rows
+// last touched before cutoff, stalest first, bounded by limit. No dedicated
+// index: the reaper sweep is rare (one bounded pass per interval) and the
+// queued subset of the jobs table stays small.
+const listJobsQueuedOlderThanSQL = `SELECT ` + jobSelectCols + ` FROM jobs
+WHERE status = 'queued' AND updated_at < $1
+ORDER BY updated_at ASC, id ASC
+LIMIT $2`
+
+// ListJobsQueuedOlderThan implements JobStore.
+func (s *PostgresJobStore) ListJobsQueuedOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("state: ListJobsQueuedOlderThan requires a positive limit, got %d", limit)
+	}
+	rows, err := s.pool.Query(ctx, listJobsQueuedOlderThanSQL, cutoff, limit)
 	if err != nil {
 		return nil, err
 	}

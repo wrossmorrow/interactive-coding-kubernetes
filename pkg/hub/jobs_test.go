@@ -599,3 +599,99 @@ func TestArchiveJobSummaryAndError(t *testing.T) {
 		}
 	})
 }
+
+// ---------- Stale queued-job reaper (issue #831) ----------
+
+// TestStaleQueuedJobReaper drives ReapStaleQueuedJobs: a queued Job row
+// with no lifecycle observation past the grace window (the out-of-order
+// webhook failure mode where the run's terminal observation was consumed
+// by a vetoed create) ends cancelled with the distinguishing stale_queued
+// conclusion and an end time, while rows inside the window and rows past
+// queued are untouched. A second sweep is a no-op, an existing conclusion
+// (provisional archive enrichment) survives, and a nil JobStore fails open.
+func TestStaleQueuedJobReaper(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	seed := func(runID string, status state.JobStatus, updated time.Time) *state.Job {
+		job, err := jobs.CreateJob(ctx, &state.Job{
+			Repo:   "o/r",
+			Kind:   state.JobKindReview,
+			Status: status,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: runID, Attempt: 1,
+			},
+			CreatedAt: updated.Add(-time.Hour),
+			UpdatedAt: updated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	stale := seed("777", state.JobStatusQueued, now.Add(-time.Hour))
+	fresh := seed("778", state.JobStatusQueued, now)
+	running := seed("779", state.JobStatusRunning, now.Add(-time.Hour))
+
+	srv := hub.NewServer(hub.Config{Store: newStore(t), Jobs: jobs})
+	n, err := srv.ReapStaleQueuedJobs(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	got, err := jobs.GetJob(ctx, stale.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != state.JobStatusCancelled || got.Conclusion != "stale_queued" || got.EndedAt == nil {
+		t.Fatalf("reaped job = status %q conclusion %q ended %v, want cancelled/stale_queued/stamped",
+			got.Status, got.Conclusion, got.EndedAt)
+	}
+	// Rows inside the grace window and rows past queued are untouched.
+	if freshGot, err := jobs.GetJob(ctx, fresh.ID); err != nil || freshGot.Status != state.JobStatusQueued {
+		t.Fatalf("fresh queued job = %+v (err %v), want untouched queued", freshGot, err)
+	}
+	if runGot, err := jobs.GetJob(ctx, running.ID); err != nil || runGot.Status != state.JobStatusRunning {
+		t.Fatalf("running job = %+v (err %v), want untouched running", runGot, err)
+	}
+
+	// Second sweep: nothing stale remains.
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 0 {
+		t.Fatalf("second ReapStaleQueuedJobs = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// An existing conclusion (e.g. a provisional archive enrichment that
+	// landed on the queued row) survives the reaper — only the status and
+	// end time change.
+	known, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:       "o/r",
+		Kind:       state.JobKindReview,
+		Status:     state.JobStatusQueued,
+		Conclusion: "success",
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions", RunID: "780", Attempt: 1,
+		},
+		CreatedAt: now.Add(-2 * time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("third ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	knownGot, err := jobs.GetJob(ctx, known.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if knownGot.Status != state.JobStatusCancelled || knownGot.Conclusion != "success" {
+		t.Fatalf("reaped job = status %q conclusion %q, want cancelled/success (conclusion preserved)",
+			knownGot.Status, knownGot.Conclusion)
+	}
+
+	// Fail-open: no JobStore configured, the sweep is a no-op.
+	nilSrv := hub.NewServer(hub.Config{Store: newStore(t)})
+	if n, err := nilSrv.ReapStaleQueuedJobs(ctx); err != nil || n != 0 {
+		t.Fatalf("nil-store ReapStaleQueuedJobs = (%d, %v), want (0, nil)", n, err)
+	}
+}

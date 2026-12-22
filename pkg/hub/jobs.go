@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -58,7 +59,14 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	// failed. Both halves of that decision live in mergeWorkflowRunJob and
 	// run inside the store's upsert critical section, so a skipped
 	// completion racing its queued placeholder can never observe a missing
-	// row and lose the terminal observation to a racy lookup.
+	// row and lose the terminal observation to a racy lookup. One residual
+	// window stays (issue #831, accepted): if GitHub delivers the
+	// completed/skipped delivery *before* the requested/queued delivery for
+	// the same run (out-of-order webhook delivery), the skipped completion
+	// is vetoed with no row to lose, and the later requested delivery then
+	// inserts a queued row no future delivery will ever terminate — the
+	// stale-queued reaper (ReapStaleQueuedJobs below) reclaims such rows
+	// once they outlive the grace window.
 	now := time.Now().UTC()
 	workflow := strings.TrimSpace(wr.Path)
 	if workflow == "" {
@@ -117,7 +125,12 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 		// row. The decision is atomic with the upsert, so a skipped
 		// completion interleaved with its queued/in_progress placeholder
 		// either finds the committed row (cancelling it above) or vetoes with
-		// no row to lose the terminal observation against.
+		// no row to lose the terminal observation against. Residual window
+		// (issue #831, accepted): an out-of-order webhook that delivers the
+		// skipped completion before the requested delivery vetoes it with no
+		// row, and the later requested delivery inserts a queued row that no
+		// future delivery will ever terminate — the stale-queued reaper
+		// (ReapStaleQueuedJobs below) reclaims such phantom rows.
 		if incoming.Status == state.JobStatusCancelled &&
 			strings.EqualFold(strings.TrimSpace(incoming.Conclusion), "skipped") {
 			return nil, state.ErrJobCreateVetoed
@@ -477,4 +490,133 @@ func jobRunBoardConclusion(s state.JobStatus) string {
 	default:
 		return ""
 	}
+}
+
+// ---------- Stale queued-job reaper (issue #831) ----------
+
+const (
+	// jobStaleQueuedGrace is how long a Job may stay queued without any
+	// lifecycle observation (in_progress/completed delivery or archive
+	// enrichment) before the reaper cancels it. Comfortably longer than any
+	// legitimate GitHub Actions queue delay, so a live run is never reaped.
+	jobStaleQueuedGrace = 30 * time.Minute
+	// jobStaleQueuedInterval is the reaper sweep cadence.
+	jobStaleQueuedInterval = 5 * time.Minute
+	// jobStaleQueuedLimit bounds one reaper sweep: at most this many rows
+	// are cancelled per pass (the remainder ages into the next sweep).
+	jobStaleQueuedLimit = 200
+	// jobStaleQueuedConclusion distinguishes reaper cancellations from
+	// webhook/archive-driven terminal outcomes on read surfaces.
+	jobStaleQueuedConclusion = "stale_queued"
+)
+
+// StartJobReaper launches the stale-queued job reaper loop (issue #831) and
+// returns a stop function. The reaper is pure database work — no Spawner, no
+// egress — so it is safe to run in every role and across replicas: the
+// store-side status re-check in ReapStaleQueuedJobs makes concurrent sweeps
+// idempotent (only one update per row wins; the losers no-op). Fail-open: a
+// nil JobStore, a listing error, or a per-row update error is logged (or
+// silently ignored for an unconfigured store), never fatal.
+func StartJobReaper(ctx context.Context, s *Server) func() {
+	if s == nil || s.jobs == nil {
+		return func() {} // fail-open: JobStore unconfigured (local DirStore / dev mode)
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(jobStaleQueuedInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-rctx.Done():
+				return
+			case <-t.C:
+				if _, err := s.ReapStaleQueuedJobs(rctx); err != nil {
+					log.Printf("job reaper: sweep failed: %v", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// ReapStaleQueuedJobs performs one bounded reaper sweep (issue #831): every
+// queued Job row whose updated_at is older than the grace window has
+// observed no lifecycle delivery or archive enrichment for that long — the
+// out-of-order-webhook failure mode where the run's terminal observation
+// was consumed by a vetoed create and no future delivery will ever
+// terminate the row. Such rows end cancelled (never failed — the run may
+// well have completed with its outcome simply never delivered), stamped
+// with the distinguishing stale_queued conclusion and an end time, so the
+// jobs read surfaces (GET /api/tasks/{id}/jobs, GET /api/jobs) and
+// get_session_progress stop surfacing an execution that is "running"
+// forever. Returns the number of rows cancelled by this sweep.
+//
+// Each cancellation re-checks the stored status and updated_at inside the
+// store's UpdateJob critical section, so a lifecycle delivery or enrichment
+// that lands between the listing and the update (refreshing updated_at or
+// advancing the status) drops the cancellation instead of racing it.
+// Fail-open: a nil JobStore is a no-op returning (0, nil).
+func (s *Server) ReapStaleQueuedJobs(ctx context.Context) (int, error) {
+	if s == nil || s.jobs == nil {
+		return 0, nil // fail-open: JobStore unconfigured (local DirStore / dev mode)
+	}
+	cutoff := time.Now().UTC().Add(-jobStaleQueuedGrace)
+	stale, err := s.jobs.ListJobsQueuedOlderThan(ctx, cutoff, jobStaleQueuedLimit)
+	if err != nil {
+		return 0, fmt.Errorf("list stale queued jobs: %w", err)
+	}
+	now := time.Now().UTC()
+	cancelled := 0
+	for _, job := range stale {
+		updated, uerr := s.jobs.UpdateJob(ctx, job.ID, func(j *state.Job) (*state.Job, error) {
+			// Re-check under the store lock: a delivery or enrichment that
+			// landed since the listing refreshed updated_at (within the
+			// grace window) or advanced the status out of queued, so this
+			// row is no longer stale.
+			if j.Status != state.JobStatusQueued || j.UpdatedAt.After(cutoff) {
+				return nil, nil
+			}
+			j.Status = state.JobStatusCancelled
+			if j.Conclusion == "" {
+				j.Conclusion = jobStaleQueuedConclusion
+			}
+			ended := now
+			j.EndedAt = &ended
+			return j, nil
+		})
+		if uerr != nil {
+			log.Printf("job reaper: cancel stale queued job %s (%s run %s): %v", job.ID, job.Repo, jobExternalRefRunID(job.ExternalRef), uerr)
+			continue
+		}
+		if updated != nil {
+			cancelled++
+			log.Printf("job reaper: cancelled stale queued job %s (%s run %s attempt %s): no lifecycle delivery in %s",
+				job.ID, job.Repo, jobExternalRefRunID(job.ExternalRef), jobExternalRefAttempt(job.ExternalRef), jobStaleQueuedGrace)
+		}
+	}
+	return cancelled, nil
+}
+
+// jobExternalRefRunID/…Attempt read a job's external-ref coordinates for
+// log lines, tolerating a nil ref.
+func jobExternalRefRunID(ref *state.JobExternalRef) string {
+	if ref == nil {
+		return "?"
+	}
+	if runID := strings.TrimSpace(ref.RunID); runID != "" {
+		return runID
+	}
+	return "?"
+}
+
+func jobExternalRefAttempt(ref *state.JobExternalRef) string {
+	if ref == nil || ref.Attempt < 1 {
+		return "?"
+	}
+	return strconv.Itoa(ref.Attempt)
 }
