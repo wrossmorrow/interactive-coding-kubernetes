@@ -2576,11 +2576,14 @@ func TestIssueCreatedPayloadRender(t *testing.T) {
 // (issue #784) carries no *Session:* field line, so a client-controlled
 // session_id (issue #550 review territory) can no longer forge mrkdwn lines
 // through it at all — the id only reaches the render inside the session
-// deep link, never as section text.
+// deep link, never as section text. PublicURL is set so the deep-link path
+// (sessionLink) is actually exercised with the hostile id.
 func TestIssueCreatedSessionIDDoesNotRender(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
-	n := newTestNotifier(t, log, ts.URL, "issue_created")
+	n := newTestNotifier(t, log, ts.URL, "issue_created", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n.Start(ctx)
@@ -2599,6 +2602,64 @@ func TestIssueCreatedSessionIDDoesNotRender(t *testing.T) {
 	}
 	if strings.Contains(section, strings.Repeat("x", 300)) {
 		t.Errorf("oversized session_id leaked into the compact line: %q", section)
+	}
+}
+
+// TestIssueCreatedMalformedSessionIDNoLink: sessionLink validates the id
+// before building the deep link, so a crafted client-supplied session_id
+// containing mrkdwn breakouts (`>`, spaces) or exceeding the 128-char cap
+// renders no <link|Open session> at all (fail-closed) — a forged link can
+// never reach the Slack channel, and the section stays under Slack's
+// 3000-char limit. A safe id on the same path still renders.
+func TestIssueCreatedMalformedSessionIDNoLink(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		session string
+	}{
+		{name: "mrkdwn breakout", session: "x> <https://evil.example/pwn|click here> <y"},
+		{name: "oversized", session: strings.Repeat("a", 129)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := events.NewMemoryEventLog(64)
+			rec, ts := newRecorder(t)
+			n := newTestNotifier(t, log, ts.URL, "issue_created", func(c *Config) {
+				c.PublicURL = "https://agents.example.com"
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+
+			mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+				Payload: issueCreatedPayload(7, "T", tc.session, false, false)})
+
+			body := rec.waitForPosts(t, 1)[0]
+			section := lastBodyText(t, body)
+			if strings.Contains(section, "Open session") || strings.Contains(section, "evil.example") {
+				t.Errorf("malformed session_id rendered a session link: %q", section)
+			}
+			if len(section) > 3000 {
+				t.Errorf("section exceeds Slack's 3000-char limit: %d chars", len(section))
+			}
+		})
+	}
+
+	// A safe id still renders the deep link on the same path.
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "issue_created", func(c *Config) {
+		c.PublicURL = "https://agents.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(8, "T", "safe.id-1_2", false, false)})
+
+	body := rec.waitForPosts(t, 1)[0]
+	section := lastBodyText(t, body)
+	if !strings.Contains(section, "<https://agents.example.com/#s/safe.id-1_2|Open session>") {
+		t.Errorf("safe session_id did not render the deep link: %q", section)
 	}
 }
 

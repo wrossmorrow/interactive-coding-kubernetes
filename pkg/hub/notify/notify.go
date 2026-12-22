@@ -1160,7 +1160,9 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 		}
 		// Issue #784: mirror solve_started so the compact issue_created line
 		// can end with the <link|Open session> deep link (the raw *Session:*
-		// uuid line it replaces is dropped).
+		// uuid line it replaces is dropped). The session_id here is client
+		// controlled (POST /api/board/issues, TrimSpace-only), so sessionLink
+		// validates it and renders no link for anything but safe ids.
 		f.link = n.sessionLink(f.sessionID)
 		return f, true
 	case "release_created":
@@ -1239,10 +1241,20 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 	}
 }
 
+// sessionIDPattern restricts session ids embedded in mrkdwn deep links to
+// the hub/daemon-generated shape (uuids, short slug-style ids): URL-safe
+// characters only and length-capped. Client-controlled ids (e.g. the
+// POST /api/board/issues session_id, which is only TrimSpace'd) could
+// otherwise inject mrkdwn-breaking characters (`>`, spaces) into the
+// <link|label> or push the section past Slack's 3000-char limit; an invalid
+// id fails closed to no link instead of rendering a forged/broken one.
+var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
 // sessionLink builds the hub deep link to a session view when a public URL
-// is configured (the SPA opens sessions at <publicURL>/#s/<id>).
+// is configured (the SPA opens sessions at <publicURL>/#s/<id>). The id is
+// validated first: garbage never reaches the mrkdwn URL unescaped.
 func (n *Notifier) sessionLink(sessionID string) string {
-	if n.publicURL == "" || sessionID == "" {
+	if n.publicURL == "" || !sessionIDPattern.MatchString(sessionID) {
 		return ""
 	}
 	return n.publicURL + "/#s/" + sessionID
