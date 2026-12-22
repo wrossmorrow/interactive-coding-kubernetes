@@ -85,16 +85,20 @@ func TestTurnEndSignalWiredToAgentEnd(t *testing.T) {
 	ts := newTurnEndSink(t, 0, posts)
 
 	rpc := pirpc.NewClient("/bin/sh", []string{"-c", `printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"All done."}]}]}'`}, nil, "")
-	if err := rpc.Start(); err != nil {
-		t.Skipf("cannot start stand-in pi: %v", err)
-	}
-	defer func() { _ = rpc.Stop() }()
 
+	// The turn-end hook is wired inside NewServer, so construct the server
+	// before starting the stand-in: it prints agent_end and exits immediately,
+	// and a signal arriving before the hook is registered would be lost.
 	NewServer(rpc, Config{
 		SessionID:       "sess-turn-1",
 		TurnReportURL:   ts.URL,
 		TurnReportToken: "daemon-tok",
 	})
+
+	if err := rpc.Start(); err != nil {
+		t.Skipf("cannot start stand-in pi: %v", err)
+	}
+	defer func() { _ = rpc.Stop() }()
 
 	sig := waitForSignal(t, posts, 5*time.Second)
 	if sig.path != "/internal/sessions/sess-turn-1/turn-end" {

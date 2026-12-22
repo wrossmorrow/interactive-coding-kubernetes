@@ -83,11 +83,11 @@ func TestCommandSendFailureKinds(t *testing.T) {
 	// request context is already expired when Send waits for the ack, so
 	// the command was delivered but the ack was not — 504, not 502.
 	rpc := pirpc.NewClient("/bin/sh", []string{"-c", "exec cat > /dev/null"}, nil, "")
+	s2 := NewServer(rpc, Config{SessionID: "sess-post"})
 	if err := rpc.Start(); err != nil {
 		t.Skipf("cannot start stand-in pi: %v", err)
 	}
 	defer func() { _ = rpc.Stop() }()
-	s2 := NewServer(rpc, Config{SessionID: "sess-post"})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	r2 := httptest.NewRequest("POST", "/api/cmd", strings.NewReader(`{"type":"prompt","content":"hi"}`)).WithContext(ctx)
