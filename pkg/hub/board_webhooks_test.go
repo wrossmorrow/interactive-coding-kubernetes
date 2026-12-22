@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -635,11 +636,13 @@ func TestBoardWebhookWorkflowRunProgression(t *testing.T) {
 		t.Fatalf("older distinct run replaced cached run: cached runs = %+v", runs)
 	}
 
-	// A strictly-newer DISTINCT run (re-run: new id/html_url/created_at)
-	// delivered while queued/in_progress must supersede the cached
-	// completed verdict instead of being pinned by the completed-never-
-	// regresses rule, and its own completed delivery then completes the
-	// same-run progression.
+	// A strictly-newer distinct record (new id/html_url/created_at — a
+	// producer that mints a separate run instead of bumping the attempt;
+	// GitHub's own re-runs reuse the record and are covered by
+	// TestBoardWebhookWorkflowRunRerunAttempt) delivered while
+	// queued/in_progress must supersede the cached completed verdict instead
+	// of being pinned by the completed-never-regresses rule, and its own
+	// completed delivery then completes the same-run progression.
 	e.post(t, "workflow_run", `{"workflow_run":{"id":556,"name":"CI","event":"push",`+
 		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"in_progress",`+
 		`"html_url":"http://x/run/556","created_at":"2026-01-01T02:06:00Z"},`+
@@ -656,6 +659,97 @@ func TestBoardWebhookWorkflowRunProgression(t *testing.T) {
 		`"repository":{"full_name":"o/r"}}`)
 	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "completed" || runs[0].Conclusion != "failure" {
 		t.Fatalf("re-run completed delivery did not finalize: cached runs = %+v", runs)
+	}
+
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookWorkflowRunRerunAttempt covers GitHub's canonical re-run
+// shape ("Re-run failed jobs" / "Re-run all jobs"): the run record is reused
+// — same id, same html_url, unchanged created_at — with an incremented
+// run_attempt. The higher-attempt deliveries (queued then completed) must
+// supersede and finalize over the cached completed verdict via the
+// (run id, attempt) key, while a same-attempt or older-attempt delivery
+// never supersedes it.
+func TestBoardWebhookWorkflowRunRerunAttempt(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+		`"merged":true,"merged_at":"2026-01-01T02:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+
+	const (
+		createdAt = "2026-01-01T02:05:00Z"
+		url       = "http://x/run/555"
+	)
+	// postAttempt delivers an attempt of run 555; every attempt shares the
+	// identical immutable html_url/created_at, as GitHub's re-runs do.
+	postAttempt := func(t *testing.T, attempt int, status, conclusion string) {
+		t.Helper()
+		e.post(t, "workflow_run", `{"workflow_run":{"id":555,"name":"CI","event":"push",`+
+			`"path":".github/workflows/ci.yml","head_sha":"m52","run_attempt":`+strconv.Itoa(attempt)+`,"status":"`+status+`",`+
+			`"conclusion":"`+conclusion+`","html_url":"`+url+`","created_at":"`+createdAt+`"},`+
+			`"repository":{"full_name":"o/r"}}`)
+	}
+	cachedRuns := func(t *testing.T) []hub.ActionsRunInfo {
+		t.Helper()
+		_, env := e.cachedPR(t, "o/r", 52)
+		return env.Runs
+	}
+	mainBuild := func(t *testing.T) *wbCard {
+		t.Helper()
+		b := e.board(t)
+		for i := range b.Cards {
+			if b.Cards[i].PRNumber == 52 {
+				return &b.Cards[i]
+			}
+		}
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+		return nil
+	}
+
+	// Attempt 1 completes successfully.
+	postAttempt(t, 1, "queued", "")
+	postAttempt(t, 1, "completed", "success")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "completed" || runs[0].Conclusion != "success" {
+		t.Fatalf("after attempt 1 completion: cached runs = %+v", runs)
+	}
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].RunID != 555 || runs[0].Attempt != 1 {
+		t.Fatalf("(run id, attempt) not persisted with the PR envelope: cached runs = %+v", runs)
+	}
+
+	// Re-run: attempt 2 of the SAME run record (same id/html_url/created_at)
+	// queued — must supersede the cached completed verdict rather than be
+	// pinned by the completed-never-regresses rule (before the fix this
+	// delivery was dropped: equal html_url, equal created_at).
+	postAttempt(t, 2, "queued", "")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "queued" || runs[0].Attempt != 2 || runs[0].RunID != 555 {
+		t.Fatalf("re-run queued delivery did not supersede completed verdict: cached runs = %+v", runs)
+	}
+	if pr := mainBuild(t); pr.MainBuild == nil || pr.MainBuild.Status != "in_progress" {
+		// aggregatePushRuns folds the non-completed re-run into in_progress.
+		t.Fatalf("board kept stale completed verdict during re-run: main_build = %+v", pr.MainBuild)
+	}
+
+	// Attempt 2's queued delivery is not stale-by-attempt but must not
+	// re-supersede (same attempt only progresses via boardRunProgresses);
+	// then attempt 2's completed(failure) delivery finalizes it.
+	postAttempt(t, 2, "in_progress", "")
+	postAttempt(t, 2, "completed", "failure")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "completed" || runs[0].Conclusion != "failure" || runs[0].Attempt != 2 {
+		t.Fatalf("re-run completed delivery did not finalize: cached runs = %+v", runs)
+	}
+	if pr := mainBuild(t); pr.MainBuild == nil || pr.MainBuild.Status != "completed" || pr.MainBuild.Conclusion != "failure" {
+		t.Fatalf("main_build = %+v after re-run completion", pr.MainBuild)
+	}
+
+	// A late out-of-order attempt-1 completed(success) delivery must not
+	// regress the newer attempt's verdict.
+	postAttempt(t, 1, "completed", "success")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Conclusion != "failure" || runs[0].Attempt != 2 {
+		t.Fatalf("older attempt delivery regressed the cached verdict: cached runs = %+v", runs)
 	}
 
 	e.assertNoFetcherCalls(t)

@@ -245,6 +245,18 @@ type ActionsRunInfo struct {
 	// decide its verdict.
 	Path string `json:"path,omitempty"`
 	Name string `json:"name,omitempty"`
+	// RunID is the GitHub Actions workflow run id, immutable per run record:
+	// re-runs ("Re-run failed jobs" / "Re-run all jobs") reuse the same id
+	// (and html_url/created_at) while incrementing Attempt, so (RunID, Attempt)
+	// is the immutable per-attempt key. Zero when the producer carried no run
+	// id (e.g. pre-RunID cache rows), in which case attempt supersede is
+	// undecided and CreatedAt/html_url remain the fallback signals.
+	RunID int64 `json:"run_id,omitempty"`
+	// Attempt is the 1-based re-run attempt of RunID (GitHub's run_attempt;
+	// always present on workflow_run webhooks, run id is not reused across
+	// distinct runs). A same-RunID delivery with a strictly higher Attempt is
+	// a re-run superseding the cached attempt — see sameRunHigherAttempt.
+	Attempt int `json:"attempt,omitempty"`
 }
 
 // AutomergePolicy is the subset of the repo's automerge-policy.json used for

@@ -485,12 +485,16 @@ func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, 
 		u := fmt.Sprintf("%s/repos/%s/actions/runs?head_sha=%s&event=push&per_page=%d&page=%d", g.baseURL(), repo, url.QueryEscape(sha), perPage, page)
 		var raw struct {
 			WorkflowRuns []struct {
+				ID         int64  `json:"id"`
 				Status     string `json:"status"`
 				Conclusion string `json:"conclusion"`
 				HTMLURL    string `json:"html_url"`
 				CreatedAt  string `json:"created_at"`
 				Path       string `json:"path"`
 				Name       string `json:"name"`
+				// RunAttempt is the 1-based re-run attempt; re-runs reuse the run
+				// record (same id/html_url/created_at) while incrementing it.
+				RunAttempt int `json:"run_attempt"`
 			} `json:"workflow_runs"`
 		}
 		fetched, tag, err := g.boardGet(ctx, u, etagIn, &raw)
@@ -503,7 +507,7 @@ func (g *GitHubBoardFetcher) FetchActionsRuns(ctx context.Context, repo string, 
 		}
 		newETag = tag
 		for _, r := range raw.WorkflowRuns {
-			out = append(out, ActionsRunInfo{Status: r.Status, Conclusion: r.Conclusion, HTMLURL: r.HTMLURL, CreatedAt: r.CreatedAt, Path: r.Path, Name: r.Name})
+			out = append(out, ActionsRunInfo{Status: r.Status, Conclusion: r.Conclusion, HTMLURL: r.HTMLURL, CreatedAt: r.CreatedAt, Path: r.Path, Name: r.Name, RunID: r.ID, Attempt: r.RunAttempt})
 		}
 		if len(raw.WorkflowRuns) < perPage {
 			break
