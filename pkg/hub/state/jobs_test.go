@@ -11,12 +11,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // --- Job JSON serialization ---
@@ -390,7 +392,146 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		}, func(existing, _ *Job) (*Job, error) { return nil, boom }); !errors.Is(err, boom) {
 			t.Fatalf("merge error = %v, want boom", err)
 		}
+
+		// A caller-supplied id colliding with an existing row (different
+		// natural key) is rejected on the insert path in both stores — and
+		// must not be ErrJobConflict (that error is reserved for the natural
+		// key; a duplicate id is a raw primary-key-style error).
+		victim := itestJob(JobKindCI, JobStatusQueued)
+		createdVictim, err := st.CreateJob(ctx, victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collide := itestJob(JobKindSolve, JobStatusQueued)
+		collide.ID = createdVictim.ID
+		collide.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+		if _, err := st.UpsertByExternalRef(ctx, collide, func(existing, _ *Job) (*Job, error) {
+			t.Fatal("merge must not run on the insert path")
+			return nil, nil
+		}); err == nil || errors.Is(err, ErrJobConflict) {
+			t.Fatalf("colliding upsert id = %v, want a raw (non-ErrJobConflict) error", err)
+		}
+		// The unrelated job under the colliding id is untouched.
+		untouched, err := st.GetJob(ctx, createdVictim.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if untouched.Kind != JobKindCI || untouched.ExternalRef != nil {
+			t.Fatalf("colliding upsert overwrote the existing job: %+v", untouched)
+		}
 	})
+}
+
+// TestMapJobUniqueViolation checks the 23505 mapping: only the natural-key
+// partial unique index maps to ErrJobConflict; a jobs_pkey (duplicate id)
+// violation and non-unique violations stay raw, per the JobStore contract.
+func TestMapJobUniqueViolation(t *testing.T) {
+	wrapped := func(constraint string) error {
+		return fmt.Errorf("insert: %w", &pgconn.PgError{Code: "23505", ConstraintName: constraint})
+	}
+	if err := mapJobUniqueViolation(wrapped("idx_jobs_external_ref")); !errors.Is(err, ErrJobConflict) {
+		t.Errorf("natural-key violation = %v, want ErrJobConflict", err)
+	}
+	err := wrapped("jobs_pkey")
+	if got := mapJobUniqueViolation(err); errors.Is(got, ErrJobConflict) || !errors.Is(got, err) {
+		t.Errorf("primary-key violation = %v, want the raw error", got)
+	}
+	other := errors.New("boom")
+	if got := mapJobUniqueViolation(other); !errors.Is(got, other) {
+		t.Errorf("non-unique error = %v, want it unchanged", got)
+	}
+	if err := mapJobUniqueViolation(nil); err != nil {
+		t.Errorf("mapJobUniqueViolation(nil) = %v, want nil", err)
+	}
+}
+
+// TestJobUpsertHoldsRowLockDuringMerge is a Postgres-only regression test
+// for the upsert's SELECT ... FOR UPDATE: while the upsert transaction is
+// parked inside its merge callback it must hold the row lock, so a
+// concurrent UpdateJob blocks until the upsert commits (a stale-snapshot
+// upsert merge can then never overwrite a committed terminal status).
+// Skipped unless TEST_DATABASE_URL is set.
+func TestJobUpsertHoldsRowLockDuringMerge(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres job row-lock regression test")
+	}
+	ctx := context.Background()
+	s, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := s.pool.Exec(ctx, `DELETE FROM jobs WHERE repo LIKE 'itest-%'`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	st := NewPostgresJobStore(s)
+
+	job := itestJob(JobKindCI, JobStatusRunning)
+	job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+	created, err := st.CreateJob(ctx, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The upsert parks inside merge while holding the row lock.
+	mergedStarted := make(chan struct{})
+	release := make(chan struct{})
+	upsertErrs := make(chan error, 1)
+	go func() {
+		_, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:        job.Repo,
+			Status:      JobStatusRunning,
+			ExternalRef: &JobExternalRef{Provider: "github_actions", RunID: job.ExternalRef.RunID, Attempt: 1},
+		}, func(existing, _ *Job) (*Job, error) {
+			close(mergedStarted)
+			<-release
+			return existing, nil // no-op merge; keeps the stored status
+		})
+		upsertErrs <- err
+	}()
+	<-mergedStarted
+
+	// A concurrent UpdateJob must block on the row lock while the upsert
+	// transaction is open.
+	updateDone := make(chan error, 1)
+	go func() {
+		_, err := st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
+			cur.Status = JobStatusSucceeded
+			return cur, nil
+		})
+		updateDone <- err
+	}()
+	select {
+	case err := <-updateDone:
+		t.Fatalf("UpdateJob completed while the upsert held the row lock (no FOR UPDATE?): %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Release the upsert; UpdateJob must then complete and win the row.
+	close(release)
+	if err := <-upsertErrs; err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	select {
+	case err := <-updateDone:
+		if err != nil {
+			t.Fatalf("UpdateJob after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("UpdateJob did not complete after the upsert released the row lock")
+	}
+	got, err := st.GetJob(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != JobStatusSucceeded {
+		t.Fatalf("final status = %q, want succeeded (upsert clobbered a committed terminal status)", got.Status)
+	}
 }
 
 func TestJobStoreLookupByExternalRefParity(t *testing.T) {

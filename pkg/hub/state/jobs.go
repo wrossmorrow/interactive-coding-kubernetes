@@ -121,8 +121,10 @@ var ErrJobStatusRegression = errors.New("state: job status regression")
 
 // ErrJobConflict is returned when an insert collides on the natural key
 // (provider, repo, external_id, attempt) enforced by the partial unique
-// index from migrations/013_jobs.sql: Postgres maps the 23505 unique
-// violation to this error, and MemoryJobStore enforces the same key.
+// index from migrations/013_jobs.sql: Postgres maps that index's 23505
+// violation to this error (a duplicate job id remains a raw primary-key
+// error, per the CreateJob contract), and MemoryJobStore enforces the
+// same key.
 var ErrJobConflict = errors.New("state: job external ref conflict")
 
 // jobStatusRank is the monotonic lifecycle rank of s (queued 0, running 1,
@@ -181,7 +183,9 @@ type JobStore interface {
 	// returns the job to persist (nil is an error). The merge result's ID
 	// must be empty or equal to the stored id, and its status must not
 	// regress (ErrJobStatusRegression otherwise). Concurrent upserts on the
-	// same key serialize; a lost unique-key race surfaces ErrJobConflict.
+	// same key serialize; a lost natural-key race surfaces ErrJobConflict
+	// (a caller-supplied id colliding with another row is an error, raw
+	// rather than ErrJobConflict, in both stores).
 	UpsertByExternalRef(ctx context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error)
 	// GetJob returns a copy of the job for id, or ErrJobNotFound.
 	GetJob(ctx context.Context, id string) (*Job, error)
@@ -382,6 +386,14 @@ func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge 
 		}
 	}
 	if existing == nil {
+		// A caller-supplied id that already belongs to another row is an
+		// error (the memory analogue of Postgres' primary-key violation on
+		// the insert path): never silently overwrite the unrelated job.
+		if job.ID != "" {
+			if _, ok := s.jobs[job.ID]; ok {
+				return nil, fmt.Errorf("state: job %s already exists", job.ID)
+			}
+		}
 		if err := stampJob(job); err != nil {
 			return nil, err
 		}
@@ -635,15 +647,18 @@ func scanJobs(rows pgx.Rows) ([]Job, error) {
 }
 
 // mapJobUniqueViolation maps a Postgres unique violation (SQLSTATE 23505)
-// on the jobs natural key to ErrJobConflict, so callers can use errors.Is
-// portably across the Memory and Postgres stores. Any other error is
-// returned unchanged.
+// on the jobs natural key (the idx_jobs_external_ref partial unique index)
+// to ErrJobConflict, so callers can use errors.Is portably across the
+// Memory and Postgres stores. Any other error is returned unchanged — in
+// particular, a jobs_pkey (duplicate id) violation stays a raw error, per
+// the CreateJob contract (ErrJobConflict for the natural key, the raw
+// primary-key error for the id).
 func mapJobUniqueViolation(err error) error {
 	if err == nil {
 		return nil
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "idx_jobs_external_ref" {
 		return fmt.Errorf("state: job external ref (%s): %w", pgErr.ConstraintName, ErrJobConflict)
 	}
 	return err
@@ -699,7 +714,8 @@ func jobRowArgs(job *Job) ([]any, error) {
 // jobInsertSQL is the plain insert used by CreateJob and the absent-row
 // create path of UpsertByExternalRef; the partial unique index from
 // 013_jobs.sql rejects a second row for the same natural key (mapped to
-// ErrJobConflict).
+// ErrJobConflict), while a duplicate id fails on the jobs_pkey primary key
+// and surfaces as the raw error.
 const jobInsertSQL = `INSERT INTO jobs (` + jobSelectCols + `)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
 
@@ -858,9 +874,11 @@ WHERE provider = $1 AND repo = $2 AND external_id = $3
 ORDER BY attempt DESC LIMIT 1`
 
 // lookupJobByRefTx runs the natural-key read inside the upsert
-// transaction; ErrJobNotFound when the key is absent.
+// transaction, taking the row lock (FOR UPDATE) so the upsert's merge /
+// UPDATE runs against the committed snapshot and serializes against a
+// concurrent UpdateJob; ErrJobNotFound when the key is absent.
 func lookupJobByRefTx(ctx context.Context, tx pgx.Tx, provider, repo, runID string, attempt int) (*Job, error) {
-	return scanJobRow(tx.QueryRow(ctx, lookupJobByExternalRefSQL, provider, repo, runID, attempt))
+	return scanJobRow(tx.QueryRow(ctx, lookupJobByExternalRefSQL+" FOR UPDATE", provider, repo, runID, attempt))
 }
 
 // LookupByExternalRef implements JobStore: exact attempt for attempt >= 1,
