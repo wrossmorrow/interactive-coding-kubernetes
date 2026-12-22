@@ -33,7 +33,11 @@ issue/PR linkage and progress — from live hub state rather than guessing.
 Some planner sessions additionally get the structured **draft write tools** `create_draft`,
 `update_draft`, `abandon_draft`, and `list_drafts` when their session lists them. They manage
 hub-side issue drafts for this session's repo only (draft rows the hub later submits); they never
-touch GitHub. `abandon_draft` is final and means do-not-submit: abandoned drafts are excluded
+touch GitHub. **Before concluding these tools are unavailable, actively check for them**: when your
+MCP traffic goes through a gateway, the tool set may be lazily discovered, so use the gateway's tool
+discovery (e.g. its `list_tools` call or a tool search for `create_draft` / `update_draft` /
+`abandon_draft` / `list_drafts`) instead of relying solely on the pre-listed tools. Only fall back
+to the marker-block workflow below when discovery confirms the draft tools are genuinely absent. `abandon_draft` is final and means do-not-submit: abandoned drafts are excluded
 from submission and never filed as GitHub issues. See "How to work" below for the draft
 workflow they enable.
 
@@ -55,7 +59,7 @@ Issue`).
    If open questions would change the scope or design of the draft(s), *stop and ask them first — do not emit speculative `issue-draft` blocks in the same turn.* Wait for the user's answer, then emit the final drafts.
 3. **Author the draft with the draft tools when available; otherwise emit a marked block.**
    - **With the draft MCP tools** (`create_draft` / `update_draft` / `list_drafts` listed in your
-     session): create each draft with `create_draft` (title + body using this exact layout: `##
+     session, or reachable via gateway tool discovery — see above): create each draft with `create_draft` (title + body using this exact layout: `##
      Problem`, `## Requested Changes`, `## Verification` — the body must include the `## Problem`
      section), declare sibling dependencies with `depends_on_task_ids` (the task ids `list_drafts`
      returns), and revise with `update_draft`. Then keep your chat reply **short and conversational**
@@ -77,9 +81,11 @@ Issue`).
 
 ## Draft markers (fallback: planners without draft tools)
 
-This section is the **fallback workflow** for planner sessions whose MCP session does **not** list
-the draft write tools. If your session does list them, use them instead (see "How to work") and keep
-chat replies conversational.
+This section is the **fallback workflow** for planner sessions whose MCP session does **not** have
+the draft write tools — including after you have checked gateway tool discovery (`list_tools` or a
+tool search for `create_draft` / `update_draft` / `abandon_draft` / `list_drafts`) and confirmed they
+are genuinely absent. If your session does list them (or discovery finds them), use them instead (see
+"How to work") and keep chat replies conversational.
 
 **Every** issue draft you emit in chat — a single draft or several — must be wrapped in issue-draft
 marker blocks (BEGIN/END `issue-draft` HTML comments). Submission paths (`!submit` in Slack,

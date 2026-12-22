@@ -1954,6 +1954,10 @@ func TestPlannerAgentsMDDocumentsReadOnlyHandoff(t *testing.T) {
 		// MCP availability is conditional (no bearer => no session-hub MCP
 		// server); the prompt must not claim it is always registered.
 		"When the session-hub MCP server is registered",
+		// Planners behind an MCP gateway must discover lazily-listed draft
+		// tools before falling back to marker blocks (issue #819).
+		"gateway tool discovery",
+		"genuinely absent",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("agents/planner.md missing %q; planner sandboxes are token-level read-only and issue submission happens via the Hub UI", want)
