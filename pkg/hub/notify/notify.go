@@ -1158,6 +1158,10 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			solve:       p.Solve,
 			queueSolve:  p.QueueSolve,
 		}
+		// Issue #784: mirror solve_started so the compact issue_created line
+		// can end with the <link|Open session> deep link (the raw *Session:*
+		// uuid line it replaces is dropped).
+		f.link = n.sessionLink(f.sessionID)
 		return f, true
 	case "release_created":
 		if !n.filters[FilterReleaseCreated] {
@@ -1699,8 +1703,12 @@ func slackEscape(s string) string {
 	return strings.ReplaceAll(s, ">", "&gt;")
 }
 
-// slackPayload builds the JSON Block Kit body for one event. hideDraftTitles
-// and threaded adjust ONLY the planner_turn_end render (issues #672/#647):
+// slackPayload builds the JSON Block Kit body for one event. The compact
+// status events (session_updated, egress_denied, pr_opened/pr_review/
+// pr_merged, issue_created, release_created, solve_started) render as a
+// single scannable mrkdwn line via compactStatusLine (issue #784) and never
+// reach the shared tail below. hideDraftTitles and threaded adjust ONLY the
+// planner_turn_end render (issues #672/#647):
 // hideDraftTitles (the draft fan-out is posting per-draft messages) omits the
 // overview's draft title bullets — the "*Draft i/N*" replies are the
 // canonical title rendering; threaded (the message replies into the session's
@@ -1711,79 +1719,21 @@ func slackEscape(s string) string {
 // rejects empty mrkdwn sections with invalid_blocks. Every other event type
 // and the unthreaded turn render is unchanged.
 func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) map[string]any {
+	// Compact status render (issue #784): one mrkdwn line "*Label:* <body>"
+	// with inline links — no header block, no *Session:*/*Repo:* field
+	// lines. Everything else (deployment_updated, planner_turn_end, unknown
+	// types) keeps the header-block-plus-field-list render below.
+	if line, ok := compactStatusLine(eventType, f); ok {
+		return map[string]any{
+			"text": line,
+			"blocks": []map[string]any{
+				{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": line}},
+			},
+		}
+	}
 	var title string
 	var lines []string
 	switch eventType {
-	case "session_updated":
-		// Title conveys the outcome, not just the state change (issue #510):
-		// a closed run reads as a result (with its PR when there is one), and
-		// a needs-attention run surfaces the end reason inline.
-		switch f.status {
-		case "closed":
-			if f.prNumber > 0 {
-				title = fmt.Sprintf("Session closed \u2014 PR #%d ready for review", f.prNumber)
-			} else {
-				title = "Session closed"
-			}
-		case "needs-attention":
-			title = "Session needs-attention"
-			// Slack's header block plain_text caps at 150 chars; the
-			// "Session needs-attention — " prefix is 26, so cap the
-			// escaped reason at 124 runes or Slack rejects the whole
-			// payload (invalid_blocks). Escape BEFORE truncating:
-			// slackEscape expands &/< /> after oneLine() would have capped
-			// the raw text, so escaper-heavy reasons (common in daemon
-			// errors) would otherwise push the header past the limit.
-			// Escaping first bounds the final title regardless of content
-			// (oneLine still flattens whitespace; truncation may split an
-			// entity, harmless in plain_text).
-			if why := oneLine(slackEscape(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr)), 124); why != "" {
-				title += " \u2014 " + why
-			}
-		default:
-			title = fmt.Sprintf("Session %s", slackEscape(f.status))
-		}
-		name := strings.TrimSpace(f.sessionName)
-		if name == "" && f.sessionID != "" {
-			name = shortSessionID(f.sessionID)
-		}
-		if name != "" {
-			// session_name is user-controlled (UI rename / set_session_name)
-			// and arrives uncapped from daemon state; Slack rejects mrkdwn
-			// section text over 3000 chars (invalid_blocks), silently
-			// dropping the alert. Escape BEFORE truncating (mirroring the
-			// header fix) so the section stays bounded for any content.
-			lines = append(lines, fmt.Sprintf("*Session:* %s", oneLine(slackEscape(name), 256)))
-		}
-		if f.kind != "" && f.kind != "interactive" {
-			lines = append(lines, fmt.Sprintf("*Kind:* %s", slackEscape(f.kind)))
-		}
-		if f.branch != "" {
-			// branch is daemon-reported (git rev-parse) and merged on
-			// ingest with no length cap; same treatment as Session above
-			// so a giant branch name cannot push the section past
-			// Slack's 3000-char limit (invalid_blocks).
-			lines = append(lines, fmt.Sprintf("*Branch:* %s", oneLine(slackEscape(f.branch), 256)))
-		}
-		if f.issueNumber > 0 {
-			lines = append(lines, fmt.Sprintf("*Issue:* #%d", f.issueNumber))
-		}
-		if f.prNumber > 0 {
-			lines = append(lines, prLine(f.repo, f.prNumber))
-		}
-	case "egress_denied":
-		title = "Egress denied"
-		// host and reason derive from egressdetect over the ingested
-		// transcript (sandbox-agent-controlled, unbounded regex matches);
-		// a multi-KB single token would push the section past Slack's
-		// 3000-char limit (invalid_blocks) and drop the alert, so apply
-		// the same escape-then-cap treatment as Session/Branch/Repo.
-		if f.host != "" {
-			lines = append(lines, fmt.Sprintf("*Host:* %s", oneLine(slackEscape(f.host), 256)))
-		}
-		if f.reason != "" {
-			lines = append(lines, fmt.Sprintf("*Reason:* %s", oneLine(slackEscape(f.reason), 256)))
-		}
 	case "deployment_updated":
 		// Issue #666: no header/title block — the body's first line IS the
 		// root: bold "Deployment" followed by the unbolded version and
@@ -1796,88 +1746,6 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 		}
 		if f.status != "" {
 			lines = append(lines, fmt.Sprintf("*Status:* %s", slackEscape(f.status)))
-		}
-	case "pr_opened", "pr_review", "pr_merged":
-		lines = append(lines, prEventLine(f))
-		switch eventType {
-		case "pr_opened":
-			title = "PR opened"
-			if f.status == "ready_for_review" {
-				lines = append(lines, "Draft \u2192 ready for review")
-			}
-		case "pr_review":
-			if f.status == "changes_requested" {
-				title = "PR changes requested"
-			} else {
-				title = "PR approved"
-			}
-			if f.reviewer != "" {
-				lines = append(lines, fmt.Sprintf("by @%s", slackEscape(f.reviewer)))
-			}
-		case "pr_merged":
-			title = "PR merged"
-			if f.changed > 0 || f.additions > 0 || f.deletions > 0 {
-				lines = append(lines, fmt.Sprintf("%d files +%d/\u2212%d", f.changed, f.additions, f.deletions))
-			}
-		}
-	case "issue_created":
-		title = "Issue created"
-		// repo#N identity line: a live <url|repo#N> link when the html_url
-		// matches the strict issue pattern (or is constructible from a
-		// validated repo slug), else plain text (mirrors prEventLine).
-		ref := fmt.Sprintf("Issue #%d", f.issueNumber)
-		if validRepoSlug(f.repo) {
-			ref = fmt.Sprintf("%s#%d", f.repo, f.issueNumber)
-		}
-		if issueURLPattern.MatchString(f.issueURL) {
-			lines = append(lines, fmt.Sprintf("<%s|%s>", f.issueURL, ref))
-		} else if validRepoSlug(f.repo) {
-			lines = append(lines, fmt.Sprintf("<https://github.com/%s/issues/%d|%s>", f.repo, f.issueNumber, ref))
-		} else {
-			lines = append(lines, ref)
-		}
-		if t := oneLine(slackEscape(strings.TrimSpace(f.issueTitle)), 256); t != "" {
-			lines = append(lines, t)
-		}
-		switch {
-		case f.solve:
-			lines = append(lines, "solve queued")
-		case f.queueSolve:
-			lines = append(lines, "solve queue requested")
-		}
-	case "release_created":
-		title = "Release created"
-		// repo#tag identity line: a live <html_url|repo#tag> link when the
-		// event's html_url matches the strict release-tag pattern, else plain
-		// escaped tag text (nothing dynamic reaches the mrkdwn unescaped —
-		// mirrors the issue_created fallback, without a constructed URL since
-		// tags may contain slashes and the release URL is not always
-		// constructible from repo+tag alone).
-		ref := slackEscape(strings.TrimSpace(f.releaseTag))
-		if ref != "" && validRepoSlug(f.repo) {
-			ref = slackEscape(f.repo) + "#" + ref
-		}
-		if releaseURLPattern.MatchString(f.releaseURL) {
-			if ref != "" {
-				lines = append(lines, fmt.Sprintf("<%s|%s>", f.releaseURL, ref))
-			} else {
-				lines = append(lines, fmt.Sprintf("<%s|release>", f.releaseURL))
-			}
-		} else if ref != "" {
-			lines = append(lines, ref)
-		}
-	case "solve_started":
-		title = "Solve started"
-		// repo#N identity line: a live link constructed from the validated
-		// repo slug (mirrors the issue_created fallback), else plain text.
-		// The shared tail adds the *Repo:*/*Session:* lines and the session
-		// deep link.
-		if f.issueNumber > 0 {
-			if validRepoSlug(f.repo) {
-				lines = append(lines, fmt.Sprintf("<https://github.com/%s/issues/%d|%s#%d>", f.repo, f.issueNumber, f.repo, f.issueNumber))
-			} else {
-				lines = append(lines, fmt.Sprintf("Issue #%d", f.issueNumber))
-			}
 		}
 	case "planner_turn_end":
 		// A threaded turn replies into the session's root, where every bot
@@ -1938,7 +1806,7 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 	// reply drops the shared tail — the root and the initial Session: reply
 	// already carry it. Every other event type's tail is unchanged.
 	threadedTurn := eventType == "planner_turn_end" && threaded
-	if !threadedTurn && eventType != "session_updated" && f.sessionID != "" {
+	if !threadedTurn && f.sessionID != "" {
 		// session_id can arrive client-controlled (e.g. the board
 		// create-issue request body), so cap/flatten it like the other
 		// dynamic section lines to prevent mrkdwn line forgery or Slack
@@ -1999,6 +1867,210 @@ func slackPayload(eventType string, f fields, hideDraftTitles, threaded bool) ma
 		"text":   text,
 		"blocks": blocks,
 	}
+}
+
+// compactStatusLine renders a status event as a single scannable mrkdwn line
+// (issue #784): "*Label:* <inline body>" with inline <url|label> links and
+// parenthesized suffixes — no header block, no *Session:*/*Repo:*/
+// *Issue:*/ *PR:* field lines. Safety invariants carried over from the old
+// field-list render: dynamic text (session name/branch/host/reason, issue/PR
+// titles, reviewer) is slackEscape'd BEFORE the oneLine caps so escaper-dense
+// values cannot forge mrkdwn lines or push the section past Slack's limits;
+// URL values only reach the mrkdwn unescaped when they pass the strict
+// pattern gates (issueURLPattern/prURLPattern/releaseURLPattern/
+// validRepoSlug), else plain escaped text; deep links (task card, then the
+// session view) append inline. Returns ok=false for event types that keep
+// the content/threaded render (deployment_updated, planner_turn_end, and
+// unknown types).
+func compactStatusLine(eventType string, f fields) (string, bool) {
+	var label string
+	var parts []string
+	switch eventType {
+	case "session_updated":
+		// The label conveys the outcome, not just the state change
+		// (issue #510): a closed run reads as a result (with its PR when
+		// there is one), and a needs-attention run surfaces the end reason
+		// inline.
+		switch f.status {
+		case "closed":
+			label = "Session closed"
+		case "needs-attention":
+			label = "Session needs-attention"
+		default:
+			label = "Session " + slackEscape(f.status)
+		}
+		name := strings.TrimSpace(f.sessionName)
+		if name == "" && f.sessionID != "" {
+			name = shortSessionID(f.sessionID)
+		}
+		if name != "" {
+			// session_name is user-controlled (UI rename / set_session_name)
+			// and arrives uncapped from daemon state; Slack rejects mrkdwn
+			// section text over 3000 chars (invalid_blocks), silently
+			// dropping the alert. Escape BEFORE truncating so the line stays
+			// bounded for any content (oneLine flattens whitespace;
+			// truncation may split an entity, harmless in mrkdwn).
+			parts = append(parts, oneLine(slackEscape(name), 256))
+		}
+		if f.kind != "" && f.kind != "interactive" {
+			parts = append(parts, slackEscape(f.kind))
+		}
+		if f.branch != "" {
+			// branch is daemon-reported (git rev-parse) and merged on
+			// ingest with no length cap; same escape-then-cap treatment as
+			// the name so a giant branch name cannot push the section past
+			// Slack's 3000-char limit (invalid_blocks).
+			parts = append(parts, oneLine(slackEscape(f.branch), 256))
+		}
+		if why := oneLine(slackEscape(firstNonEmpty(strings.TrimSpace(f.endReason), f.sessionErr)), 124); why != "" {
+			// The end reason is daemon-controlled and possibly escaper-dense
+			// (common in daemon errors); escape BEFORE the rune cap so the
+			// line stays bounded regardless of content.
+			parts = append(parts, "\u2014 "+why)
+		}
+		if f.issueNumber > 0 {
+			parts = append(parts, fmt.Sprintf("(#%d)", f.issueNumber))
+		}
+		if f.prNumber > 0 {
+			parts = append(parts, fmt.Sprintf("(%s ready for review)", prLine(f.repo, f.prNumber)))
+		}
+	case "egress_denied":
+		label = "Egress denied"
+		// host and reason derive from egressdetect over the ingested
+		// transcript (sandbox-agent-controlled, unbounded regex matches);
+		// a multi-KB single token would push the section past Slack's
+		// 3000-char limit (invalid_blocks) and drop the alert, so apply
+		// the same escape-then-cap treatment as the session name/branch.
+		if f.host != "" {
+			parts = append(parts, oneLine(slackEscape(f.host), 256))
+		}
+		if f.reason != "" {
+			parts = append(parts, oneLine(slackEscape(f.reason), 256))
+		}
+	case "pr_opened", "pr_review", "pr_merged":
+		switch eventType {
+		case "pr_opened":
+			label = "PR opened"
+		case "pr_review":
+			if f.status == "changes_requested" {
+				label = "PR changes requested"
+			} else {
+				label = "PR approved"
+			}
+		default:
+			label = "PR merged"
+		}
+		// PR identity: a live <url|title (#N)> link (or plain "PR #N" text
+		// when no safe URL is available), exactly as the old render's first
+		// line. Diff stats land on opened/merged (issue #784): the payload
+		// carries changed_files/additions/deletions for every action.
+		parts = append(parts, prEventLine(f))
+		switch eventType {
+		case "pr_opened":
+			if f.status == "ready_for_review" {
+				parts = append(parts, "(Draft \u2192 ready for review)")
+			}
+			if stats := prDiffStats(f); stats != "" {
+				parts = append(parts, "\u2014 "+stats)
+			}
+		case "pr_review":
+			if f.reviewer != "" {
+				parts = append(parts, "\u2014 by @"+slackEscape(f.reviewer))
+			}
+		case "pr_merged":
+			if stats := prDiffStats(f); stats != "" {
+				parts = append(parts, "\u2014 "+stats)
+			}
+		}
+	case "issue_created":
+		label = "Issue created"
+		// repo#N identity: a live <url|repo#N> link when the html_url
+		// matches the strict issue pattern (or is constructible from a
+		// validated repo slug), else plain text (mirrors prEventLine).
+		ref := fmt.Sprintf("Issue #%d", f.issueNumber)
+		if validRepoSlug(f.repo) {
+			ref = fmt.Sprintf("%s#%d", f.repo, f.issueNumber)
+		}
+		if issueURLPattern.MatchString(f.issueURL) {
+			parts = append(parts, fmt.Sprintf("<%s|%s>", f.issueURL, ref))
+		} else if validRepoSlug(f.repo) {
+			parts = append(parts, fmt.Sprintf("<https://github.com/%s/issues/%d|%s>", f.repo, f.issueNumber, ref))
+		} else {
+			parts = append(parts, ref)
+		}
+		if t := oneLine(slackEscape(strings.TrimSpace(f.issueTitle)), 256); t != "" {
+			parts = append(parts, t)
+		}
+		switch {
+		case f.solve:
+			parts = append(parts, "(solve queued)")
+		case f.queueSolve:
+			parts = append(parts, "(solve queue requested)")
+		}
+	case "release_created":
+		label = "Release created"
+		// repo#tag identity: a live <html_url|repo#tag> link when the
+		// event's html_url matches the strict release-tag pattern, else
+		// plain escaped tag text (nothing dynamic reaches the mrkdwn
+		// unescaped — mirrors the issue_created fallback, without a
+		// constructed URL since tags may contain slashes and the release
+		// URL is not always constructible from repo+tag alone).
+		ref := slackEscape(strings.TrimSpace(f.releaseTag))
+		if ref != "" && validRepoSlug(f.repo) {
+			ref = slackEscape(f.repo) + "#" + ref
+		}
+		if releaseURLPattern.MatchString(f.releaseURL) {
+			if ref != "" {
+				parts = append(parts, fmt.Sprintf("<%s|%s>", f.releaseURL, ref))
+			} else {
+				parts = append(parts, fmt.Sprintf("<%s|release>", f.releaseURL))
+			}
+		} else if ref != "" {
+			parts = append(parts, ref)
+		}
+	case "solve_started":
+		label = "Solve started"
+		// repo#N identity: a live link constructed from the validated repo
+		// slug (mirrors the issue_created fallback), else plain text.
+		if f.issueNumber > 0 {
+			if validRepoSlug(f.repo) {
+				parts = append(parts, fmt.Sprintf("<https://github.com/%s/issues/%d|%s#%d>", f.repo, f.issueNumber, f.repo, f.issueNumber))
+			} else {
+				parts = append(parts, fmt.Sprintf("Issue #%d", f.issueNumber))
+			}
+		}
+	default:
+		return "", false
+	}
+	// Deep links close the line inline: the board task card (when the event
+	// carries one) then the session view, matching the old render's trailing
+	// link lines.
+	if f.taskLink != "" {
+		linkLabel := "Open task"
+		if f.prNumber <= 0 && f.issueNumber > 0 {
+			linkLabel = fmt.Sprintf("Open issue #%d", f.issueNumber)
+		} else if f.prNumber > 0 {
+			linkLabel = fmt.Sprintf("Open task #%d", f.prNumber)
+		}
+		parts = append(parts, fmt.Sprintf("<%s|%s>", f.taskLink, linkLabel))
+	}
+	if f.link != "" {
+		parts = append(parts, fmt.Sprintf("<%s|Open session>", f.link))
+	}
+	line := "*" + label + ":*"
+	if body := strings.Join(parts, " "); strings.TrimSpace(body) != "" {
+		line += " " + body
+	}
+	return line, true
+}
+
+// prDiffStats renders the PR diff stats ("10 files, +1151/−13") for the
+// compact PR lines (issue #784); empty when the event carries no stats.
+func prDiffStats(f fields) string {
+	if f.changed <= 0 && f.additions <= 0 && f.deletions <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d files, +%d/\u2212%d", f.changed, f.additions, f.deletions)
 }
 
 // issueURLPattern mirrors prURLPattern for issues: the strict github.com
