@@ -37,6 +37,7 @@ func TestJobJSONRoundTrip(t *testing.T) {
 		Status:     JobStatusSucceeded,
 		Conclusion: "success",
 		Summary:    "all green",
+		Error:      "boom: step failed",
 		ExternalRef: &JobExternalRef{
 			Provider: "github_actions", RunID: "42", Attempt: 2,
 			Workflow: "ci.yml", URL: "https://example.invalid/run/42",
@@ -55,6 +56,8 @@ func TestJobJSONRoundTrip(t *testing.T) {
 		`"task_id":"t1"`,
 		`"session_id":"s1"`,
 		`"conclusion":"success"`,
+		`"summary":"all green"`,
+		`"error":"boom: step failed"`,
 		`"external_ref"`,
 		`"run_id":"42"`,
 		`"head_sha":"abc123"`,
@@ -93,8 +96,8 @@ func TestJobMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 13 {
-		t.Fatalf("embedded migration count = %d, want 13", len(migrations))
+	if len(migrations) != 14 {
+		t.Fatalf("embedded migration count = %d, want 14", len(migrations))
 	}
 	m := migrations[12]
 	if m.version != 13 || m.name != "013_jobs.sql" {
@@ -115,6 +118,19 @@ func TestJobMigrationIntegrity(t *testing.T) {
 	} {
 		if !strings.Contains(m.sql, want) {
 			t.Errorf("013_jobs.sql missing %q", want)
+		}
+	}
+	// 014 (issue #825): the additive jobs.error column splits the failure
+	// reason out of summary; the ALTER must stay idempotent and non-null.
+	m14 := migrations[13]
+	if m14.version != 14 || m14.name != "014_jobs_error.sql" {
+		t.Fatalf("fourteenth migration = %d/%q, want 14/014_jobs_error.sql", m14.version, m14.name)
+	}
+	for _, want := range []string{
+		"ALTER TABLE jobs ADD COLUMN IF NOT EXISTS error TEXT NOT NULL DEFAULT '';",
+	} {
+		if !strings.Contains(m14.sql, want) {
+			t.Errorf("014_jobs_error.sql missing %q", want)
 		}
 	}
 }
@@ -226,6 +242,7 @@ func TestJobStoreCreateGetParity(t *testing.T) {
 		ctx := context.Background()
 
 		job := itestJob(JobKindSolve, JobStatusQueued)
+		job.Error = "runner exited 137"
 		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
 		created, err := st.CreateJob(ctx, job)
 		if err != nil {
@@ -246,7 +263,7 @@ func TestJobStoreCreateGetParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Repo != job.Repo || got.Kind != job.Kind || got.Status != job.Status ||
-			got.TaskID != job.TaskID || !got.CreatedAt.Equal(job.CreatedAt) {
+			got.TaskID != job.TaskID || got.Error != job.Error || !got.CreatedAt.Equal(job.CreatedAt) {
 			t.Fatalf("round trip mismatch: %+v", got)
 		}
 		if got.ExternalRef == nil || got.ExternalRef.RunID != job.ExternalRef.RunID || got.ExternalRef.Attempt != 1 {
@@ -303,6 +320,7 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 
 		// Absent key: insert.
 		job := itestJob(JobKindSolve, JobStatusQueued)
+		job.Error = "webhook delivery failure"
 		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1}
 		first, err := st.UpsertByExternalRef(ctx, job, func(existing, _ *Job) (*Job, error) {
 			t.Fatal("merge must not run on the insert path")
@@ -310,6 +328,9 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if first.Error != job.Error {
+			t.Fatalf("upsert insert dropped error: %q, want %q", first.Error, job.Error)
 		}
 		if _, err := uuid.Parse(first.ID); err != nil {
 			t.Fatalf("assigned id %q is not a UUID: %v", first.ID, err)
@@ -648,15 +669,16 @@ func TestJobStoreUpdateJobParity(t *testing.T) {
 		}); !errors.Is(err, ErrJobStatusRegression) {
 			t.Fatalf("succeeded → failed = %v, want ErrJobStatusRegression", err)
 		}
-		// Idempotent same-status write with a new conclusion.
+		// Idempotent same-status write with a new conclusion and error.
 		out, err = st.UpdateJob(ctx, created.ID, func(cur *Job) (*Job, error) {
 			cur.Conclusion = "flaky"
+			cur.Error = "retry exhausted"
 			return cur, nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out.Status != JobStatusSucceeded || out.Conclusion != "flaky" {
+		if out.Status != JobStatusSucceeded || out.Conclusion != "flaky" || out.Error != "retry exhausted" {
 			t.Fatalf("idempotent update wrong: %+v", out)
 		}
 

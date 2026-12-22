@@ -2034,7 +2034,7 @@ func TestMCPDerivedTokenClosedGateFailsOpenObservably(t *testing.T) {
 // TestMCPGetSessionProgressJobs pins the JobStore enrichment of
 // get_session_progress (issue #795, Phase 2.1): the response carries the
 // hub-owned job rows for the caller session's RunID (kind, status, 1-based
-// attempt, conclusion, summary — attempt-ascending across re-runs), both
+// attempt, conclusion, summary, error — attempt-ascending across re-runs), both
 // through the task-stamped caller path (run-scoped ListJobsByRun unioned
 // with ListJobsByTask) and the run-scoped path for untasked callers, while
 // rows from other runs/tasks/repos stay out. Unstamped earlier attempts of
@@ -2101,10 +2101,10 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{902},
 	})
 
-	seedJob := func(taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary string) {
+	seedJob := func(taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary, errMsg string) {
 		if _, err := jobs.CreateJob(ctx, &state.Job{
 			Repo: repoA, TaskID: taskID, Kind: kind, Status: status,
-			Conclusion: conclusion, Summary: summary,
+			Conclusion: conclusion, Summary: summary, Error: errMsg,
 			ExternalRef: &state.JobExternalRef{
 				Provider: "github_actions", RunID: runID, Attempt: attempt,
 			},
@@ -2113,18 +2113,18 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 		}
 	}
 	// Attempt 2 seeded first: the response must still sort attempt-ascending.
-	seedJob("t-prog-jobs", "9001", 2, state.JobKindSolve, state.JobStatusSucceeded, "success", "flake recovered")
-	seedJob("t-prog-jobs", "9001", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "flaked")
+	seedJob("t-prog-jobs", "9001", 2, state.JobKindSolve, state.JobStatusSucceeded, "success", "flake recovered", "")
+	seedJob("t-prog-jobs", "9001", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "flaked", "exit status 137: OOM")
 	// A different run of the same task must not appear in the session's history.
-	seedJob("t-prog-jobs", "9002", 1, state.JobKindReview, state.JobStatusRunning, "", "")
+	seedJob("t-prog-jobs", "9002", 1, state.JobKindReview, state.JobStatusRunning, "", "", "")
 	// The repo-window caller's row (no task stamp).
-	seedJob("", "9100", 1, state.JobKindFix, state.JobStatusFailed, "failure", "compile error")
+	seedJob("", "9100", 1, state.JobKindFix, state.JobStatusFailed, "failure", "compile error", "")
 	// 12 attempts of run 9500 (task-stamped cap exercise): the response cap
 	// must keep the NEWEST 10 attempts.
-	seedJobWith := func(createdAt time.Time, taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary string) {
+	seedJobWith := func(createdAt time.Time, taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary, errMsg string) {
 		if _, err := jobs.CreateJob(ctx, &state.Job{
 			Repo: repoA, TaskID: taskID, Kind: kind, Status: status,
-			Conclusion: conclusion, Summary: summary, CreatedAt: createdAt, UpdatedAt: createdAt,
+			Conclusion: conclusion, Summary: summary, Error: errMsg, CreatedAt: createdAt, UpdatedAt: createdAt,
 			ExternalRef: &state.JobExternalRef{
 				Provider: "github_actions", RunID: runID, Attempt: attempt,
 			},
@@ -2134,20 +2134,20 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 	}
 	// Unstamped earlier attempts of run 9200: attempts 1-2 keep task_id
 	// empty; only the latest attempt carries the task stamp.
-	seedJob("", "9200", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake")
-	seedJob("", "9200", 2, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake 2")
-	seedJob("t-prog-jobs", "9200", 3, state.JobKindSolve, state.JobStatusSucceeded, "success", "stamped recovery")
+	seedJob("", "9200", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake", "")
+	seedJob("", "9200", 2, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake 2", "")
+	seedJob("t-prog-jobs", "9200", 3, state.JobKindSolve, state.JobStatusSucceeded, "success", "stamped recovery", "")
 	capBase := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for attempt := 1; attempt <= 12; attempt++ {
-		seedJobWith(capBase.Add(time.Duration(attempt)*time.Minute), "t-prog-jobs", "9500", attempt, state.JobKindSolve, state.JobStatusSucceeded, "success", fmt.Sprintf("attempt %d", attempt))
+		seedJobWith(capBase.Add(time.Duration(attempt)*time.Minute), "t-prog-jobs", "9500", attempt, state.JobKindSolve, state.JobStatusSucceeded, "success", fmt.Sprintf("attempt %d", attempt), "")
 	}
 	// 100 newer filler rows of another run, plus the old caller's row
 	// (created earlier): a newest-100 repo window would miss the old row.
 	fillerBase := capBase.Add(time.Hour)
 	for attempt := 1; attempt <= 100; attempt++ {
-		seedJobWith(fillerBase.Add(time.Duration(attempt)*time.Second), "", "9700", attempt, state.JobKindCI, state.JobStatusSucceeded, "success", "filler")
+		seedJobWith(fillerBase.Add(time.Duration(attempt)*time.Second), "", "9700", attempt, state.JobKindCI, state.JobStatusSucceeded, "success", "filler", "")
 	}
-	seedJobWith(capBase, "", "9600", 1, state.JobKindFix, state.JobStatusSucceeded, "success", "old but mine")
+	seedJobWith(capBase, "", "9600", 1, state.JobKindFix, state.JobStatusSucceeded, "success", "old but mine", "")
 
 	srv := hub.NewServer(hub.Config{
 		Store:   store,
@@ -2174,6 +2174,7 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 			Attempt    int    `json:"attempt"`
 			Conclusion string `json:"conclusion"`
 			Summary    string `json:"summary"`
+			Error      string `json:"error"`
 		} `json:"jobs"`
 	}
 
@@ -2190,10 +2191,10 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 	if len(resp.Jobs) != 2 {
 		t.Fatalf("task-stamped jobs = %+v, want the 2 attempts of run 9001", resp.Jobs)
 	}
-	if resp.Jobs[0].Attempt != 1 || resp.Jobs[0].Status != "failed" || resp.Jobs[0].Conclusion != "failure" || resp.Jobs[0].Summary != "flaked" {
+	if resp.Jobs[0].Attempt != 1 || resp.Jobs[0].Status != "failed" || resp.Jobs[0].Conclusion != "failure" || resp.Jobs[0].Summary != "flaked" || resp.Jobs[0].Error != "exit status 137: OOM" {
 		t.Errorf("attempt 1 row = %+v", resp.Jobs[0])
 	}
-	if resp.Jobs[1].Attempt != 2 || resp.Jobs[1].Status != "succeeded" || resp.Jobs[1].Conclusion != "success" {
+	if resp.Jobs[1].Attempt != 2 || resp.Jobs[1].Status != "succeeded" || resp.Jobs[1].Conclusion != "success" || resp.Jobs[1].Error != "" {
 		t.Errorf("attempt 2 row = %+v", resp.Jobs[1])
 	}
 	if strings.Contains(txt, "9002") || strings.Contains(txt, "compile error") {

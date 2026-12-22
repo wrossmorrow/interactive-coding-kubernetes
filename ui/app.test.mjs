@@ -3081,6 +3081,8 @@ test("card detail renders JobStore execution history for the card's task", async
       external_ref: { provider: "github_actions", run_id: "10", attempt: 1, workflow: ".github/workflows/agent-solve.yml", url: "https://github.com/owner/repo/actions/runs/10" } },
     { id: "j2", repo: "owner/repo", task_id: "t1", kind: "review", status: "failed", conclusion: "failure", summary: "verdict: REQUEST_CHANGES", created_at: "2025-01-02T03:00:00Z", updated_at: "2025-01-02T04:00:00Z",
       external_ref: { provider: "github_actions", run_id: "11", attempt: 2, workflow: ".github/workflows/agent-review.yml" } },
+    { id: "j3", repo: "owner/repo", task_id: "t1", kind: "fix", status: "failed", conclusion: "failure", error: "exit status 1: go test failed", created_at: "2025-01-02T05:00:00Z", updated_at: "2025-01-02T06:00:00Z",
+      external_ref: { provider: "github_actions", run_id: "12", attempt: 1 } },
   ];
   const env = await bootApp({
     storedView: "factory",
@@ -3103,7 +3105,8 @@ test("card detail renders JobStore execution history for the card's task", async
   assert.ok(text.includes("solve") && text.includes("review"), `kinds listed, got: ${text}`);
   assert.ok(text.includes("agent-solve.yml") && text.includes("agent-review.yml"), `workflow basenames shown, got: ${text}`);
   assert.ok(text.includes("verdict: REQUEST_CHANGES"), `summary shown, got: ${text}`);
-  assert.equal(findChildrenByClass(box, "card-detail-jobs-row").length, 2, "one row per ledger entry");
+  assert.ok(text.includes("exit status 1: go test failed"), `failure reason falls back when summary is empty, got: ${text}`);
+  assert.equal(findChildrenByClass(box, "card-detail-jobs-row").length, 3, "one row per ledger entry");
   const jobCall = env.calls.find((c) => c.url.split("?")[0] === "/api/tasks/t1/jobs" && c.method === "GET");
   assert.ok(jobCall, "the per-task jobs read fired for the card's task id");
 });
