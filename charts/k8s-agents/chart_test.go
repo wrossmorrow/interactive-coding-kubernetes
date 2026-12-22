@@ -3107,9 +3107,11 @@ networkPolicy:
 	for _, want := range []string{
 		"app.kubernetes.io/component: oauth2-proxy",
 		"--provider=github",
-		"--oidc-issuer-url=https://github.com/login/oauth",
 		"--pass-user-headers=true",
 		"--proxy-websockets=true",
+		// v7.6.0 binds loopback (127.0.0.1:4180) unless told otherwise:
+		// pin the explicit bind so probes and the Service reach the listener.
+		"--http-address=0.0.0.0:4180",
 		"--email-domain=*",
 		"--skip-auth-route=POST=^/webhooks/github$",
 		"--github-org=myorg",
@@ -3140,6 +3142,11 @@ networkPolicy:
 	}
 	if strings.Contains(dep, "--client-id=") || strings.Contains(dep, "--client-secret=") || strings.Contains(dep, "--cookie-secret=") {
 		t.Errorf("oauth2-proxy credentials must never be inline args, got:\n%s", dep)
+	}
+	// --provider=github builds no OIDC verifier; an issuer URL would imply
+	// a trust relationship GitHub does not have.
+	if strings.Contains(dep, "--oidc-issuer-url") {
+		t.Errorf("oauth2-proxy must not pass --oidc-issuer-url with --provider=github, got:\n%s", dep)
 	}
 	// NetworkPolicy: hub policy admits the oauth2-proxy pods (podSelector on
 	// the component labels, same release namespace) on service.port.

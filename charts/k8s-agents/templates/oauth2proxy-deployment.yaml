@@ -74,9 +74,12 @@ spec:
               type: RuntimeDefault
           args:
             - --provider=github
-            - --oidc-issuer-url=https://github.com/login/oauth
             - --pass-user-headers=true
             - --proxy-websockets=true
+            {{- /* v7.6.0 defaults to 127.0.0.1:4180 (loopback only); bind
+                   all interfaces or the kubelet probes and the Service
+                   targetPort get connection refused. */}}
+            - --http-address=0.0.0.0:4180
             {{- /* GitHub noreply addresses span arbitrary domains; the real
                    user gate is --github-org / the --github-user allowlist. */}}
             - --email-domain=*
