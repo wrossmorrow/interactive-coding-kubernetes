@@ -550,6 +550,94 @@ func TestBoardWebhookWorkflowRunEvent(t *testing.T) {
 	e.assertNoSpawns(t)
 }
 
+// TestBoardWebhookWorkflowRunProgression covers issue #843: same-run
+// workflow_run deliveries (identical created_at across queued →
+// in_progress → completed) must advance the cached run via the
+// boardRunProgresses guard instead of being dropped by the CreatedAt-only
+// stale check, while out-of-order earlier-stage deliveries never regress a
+// cached completed run and genuinely older distinct runs are still discarded.
+func TestBoardWebhookWorkflowRunProgression(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+		`"merged":true,"merged_at":"2026-01-01T02:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+
+	const (
+		createdAt = "2026-01-01T02:05:00Z"
+		url       = "http://x/run/555"
+	)
+	postRun := func(t *testing.T, status, conclusion string) {
+		t.Helper()
+		e.post(t, "workflow_run", `{"workflow_run":{"id":555,"name":"CI","event":"push",`+
+			`"path":".github/workflows/ci.yml","head_sha":"m52","status":"`+status+`",`+
+			`"conclusion":"`+conclusion+`","html_url":"`+url+`","created_at":"`+createdAt+`"},`+
+			`"repository":{"full_name":"o/r"}}`)
+	}
+	mainBuild := func(t *testing.T) *wbCard {
+		t.Helper()
+		b := e.board(t)
+		for i := range b.Cards {
+			if b.Cards[i].PRNumber == 52 {
+				return &b.Cards[i]
+			}
+		}
+		t.Fatalf("no PR-52 card on board: %+v", b.Cards)
+		return nil
+	}
+	// cachedRuns reads the persisted runs for PR 52 (the webhook persists
+	// synchronously through upsertPRCache).
+	cachedRuns := func(t *testing.T) []hub.ActionsRunInfo {
+		t.Helper()
+		_, env := e.cachedPR(t, "o/r", 52)
+		return env.Runs
+	}
+
+	// Same-run progression: queued → in_progress → completed, all with the
+	// identical created_at (GitHub's immutable webhook timestamp). Before
+	// the fix, every delivery after the first was silently dropped by the
+	// CreatedAt-only stale guard.
+	postRun(t, "queued", "")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "queued" {
+		t.Fatalf("after queued delivery: cached runs = %+v", runs)
+	}
+	postRun(t, "in_progress", "")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "in_progress" {
+		t.Fatalf("after in_progress delivery: cached runs = %+v", runs)
+	}
+	postRun(t, "completed", "success")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "completed" || runs[0].Conclusion != "success" {
+		t.Fatalf("after completed delivery: cached runs = %+v", runs)
+	}
+	if pr := mainBuild(t); pr.MainBuild == nil || pr.MainBuild.Status != "completed" || pr.MainBuild.Conclusion != "success" {
+		t.Fatalf("after completed delivery: main_build = %+v", pr.MainBuild)
+	}
+
+	// Out-of-order delivery: an in_progress payload (even with a strictly
+	// newer created_at) must not regress the cached completed run.
+	e.post(t, "workflow_run", `{"workflow_run":{"id":555,"name":"CI","event":"push",`+
+		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"in_progress",`+
+		`"html_url":"`+url+`","created_at":"2026-01-01T02:05:01Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "completed" || runs[0].Conclusion != "success" {
+		t.Fatalf("completed regressed on out-of-order delivery: cached runs = %+v", runs)
+	}
+
+	// A genuinely older distinct run (different html_url, older created_at)
+	// is still discarded.
+	e.post(t, "workflow_run", `{"workflow_run":{"id":554,"name":"CI","event":"push",`+
+		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"in_progress",`+
+		`"html_url":"http://x/run/554","created_at":"2026-01-01T02:04:00Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].HTMLURL != url || runs[0].Status != "completed" {
+		t.Fatalf("older distinct run replaced cached run: cached runs = %+v", runs)
+	}
+
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
 // TestBoardWebhookTagEvent drives a create (tag push) event end-to-end:
 // exactly one FetchTags call (async, off-request), LatestTags updates, and
 // the board broadcasts once tags land.

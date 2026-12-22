@@ -810,7 +810,10 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 }
 
 // webhookWorkflowRun applies a "workflow_run" event payload (push events
-// only) to runsData, keyed by workflowKey on the merge SHA. runsFetched is
+// only) to runsData, keyed by workflowKey on the merge SHA. The stale guard
+// routes through boardRunProgresses so same-run stage progressions (queued →
+// in_progress → completed, which all carry the same immutable created_at) are
+// honored and completed runs never regress. runsFetched is
 // deliberately NOT set: run-set definitiveness remains the poller's job, so
 // a late webhook run cannot pin a vacuous terminal. Persistence scans the
 // repo's PRs whose MergeCommitSHA matches.
@@ -841,12 +844,13 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 			break
 		}
 	}
-	if idx >= 0 {
-		if prev[idx].CreatedAt >= run.CreatedAt {
-			// Same workflow, no newer payload: superseded/stale delivery.
-			w.mu.Unlock()
-			return
-		}
+	if idx >= 0 && !boardRunProgresses(prev[idx], run) {
+		// Same workflow key, superseded/stale or non-progressing delivery
+		// (boardRunProgresses honors same-run stage progressions such as the
+		// queued → in_progress → completed workflow_run deliveries, which all
+		// carry the same immutable created_at).
+		w.mu.Unlock()
+		return
 	}
 	list := make([]ActionsRunInfo, 0, len(prev)+1)
 	if idx >= 0 {
