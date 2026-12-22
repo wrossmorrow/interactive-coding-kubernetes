@@ -147,7 +147,10 @@ func jobStatusIsTerminal(s state.JobStatus) bool {
 // conclusion of "success"/"failure" can only have come from archive
 // enrichment (webhookJobRun only stamps conclusions on terminal deliveries),
 // so mergeWorkflowRunJob treats it as provisional and lets the completed
-// webhook's authoritative conclusion supersede it.
+// webhook's authoritative conclusion supersede it. The stale-queued reaper
+// (ReapStaleQueuedJobs) relies on the same disjointness to retire such a
+// fill to the stale_queued marker instead of preserving it as if it were a
+// terminal observation.
 func isSessionOutcomeConclusion(c string) bool {
 	return c == "success" || c == "failure"
 }

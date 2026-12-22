@@ -161,20 +161,55 @@ func jobStatusRank(s JobStatus) int {
 // run's outcome.
 const JobConclusionStaleQueued = "stale_queued"
 
-// jobStaleQueuedReaped reports whether j is a stale-queued reaper
-// cancellation: a provisional close with no terminal observation behind
-// it, which the next lifecycle delivery for the run may re-open.
-func jobStaleQueuedReaped(j *Job) bool {
-	return j != nil && j.Status == JobStatusCancelled && j.Conclusion == JobConclusionStaleQueued
+// jobTerminalObservationConclusions is the closed vocabulary of
+// conclusions a genuine terminal observation can carry on a Job row: the
+// GitHub Actions workflow_run conclusion vocabulary (webhookJobRun copies
+// the delivery's conclusion verbatim onto terminal deliveries) plus the
+// provisional session-derived outcomes enrichArchivedSessionJob stamps
+// ("success"/"failure" — strings that overlap the webhook vocabulary).
+var jobTerminalObservationConclusions = map[string]bool{
+	"success":         true,
+	"failure":         true,
+	"cancelled":       true,
+	"skipped":         true,
+	"neutral":         true,
+	"timed_out":       true,
+	"action_required": true,
+	"stale":           true,
+}
+
+// JobIsStaleReaped reports whether j is a stale-queued reaper
+// cancellation (ReapStaleQueuedJobs, issue #831): a provisional close
+// with no terminal observation behind it, which the next lifecycle
+// delivery for the run may re-open (the hub's mergeWorkflowRunJob
+// re-open path and this guard's exemption in checkJobUpsertStatusTransition).
+//
+// The reaper cancels a row in two shapes: it stamps the
+// JobConclusionStaleQueued marker when the row's conclusion was empty or
+// a provisional session outcome, but it preserves an existing verdict
+// conclusion (a review session's verdict is authoritative and must
+// survive). A cancelled verdict row cannot be produced by any other
+// writer — webhookJobRun only stamps conclusions from the vocabulary
+// above on terminal deliveries, and enrichment never sets the status —
+// so a cancelled row whose conclusion is outside that vocabulary is
+// only ever a reaper cancellation.
+func JobIsStaleReaped(j *Job) bool {
+	if j == nil || j.Status != JobStatusCancelled || j.Conclusion == "" {
+		return false
+	}
+	if j.Conclusion == JobConclusionStaleQueued {
+		return true
+	}
+	return !jobTerminalObservationConclusions[j.Conclusion]
 }
 
 // checkJobUpsertStatusTransition guards the upsert merge path. Normally
 // the merged status may not regress (checkJobStatusTransition), but a
-// reaper-cancelled row (JobConclusionStaleQueued) is provisional — its
-// real outcome was never observed — so the delivery's observed status is
-// allowed to replace it.
+// stale-queued reaper cancellation (see JobIsStaleReaped) is provisional
+// — its real outcome was never observed — so the delivery's observed
+// status is allowed to replace it.
 func checkJobUpsertStatusTransition(existing, merged *Job) error {
-	if jobStaleQueuedReaped(existing) {
+	if JobIsStaleReaped(existing) {
 		if jobStatusRank(merged.Status) < 0 {
 			return fmt.Errorf("state: unknown job status %q", merged.Status)
 		}
@@ -432,8 +467,9 @@ func (s *MemoryJobStore) CreateJob(_ context.Context, job *Job) (*Job, error) {
 // an absent key runs merge on the create path with a nil existing and
 // inserts the job merge returns (a merge returning ErrJobCreateVetoed
 // drops the delivery with no row written). The merged status normally may
-// not regress, except on a reaper-cancelled row (JobConclusionStaleQueued)
-// whose provisional close may be re-opened to the delivery's observation.
+// not regress, except on a stale-queued reaper cancellation (see
+// JobIsStaleReaped) whose provisional close may be re-opened to the
+// delivery's observation.
 func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -917,9 +953,9 @@ RETURNING ` + jobSelectCols
 // create path with a nil existing and the job it returns is inserted (a
 // merge returning ErrJobCreateVetoed drops the delivery with no row
 // written; a lost unique race still maps to ErrJobConflict). The merged
-// status normally may not regress, except on a reaper-cancelled row
-// (JobConclusionStaleQueued) whose provisional close may be re-opened to
-// the delivery's observation.
+// status normally may not regress, except on a stale-queued reaper
+// cancellation (see JobIsStaleReaped) whose provisional close may be
+// re-opened to the delivery's observation.
 func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")

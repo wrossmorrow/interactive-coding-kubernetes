@@ -986,11 +986,13 @@ func TestJobStoreListJobsQueuedOlderThanParity(t *testing.T) {
 }
 
 // TestJobStoreUpsertStaleQueuedReopen covers the reaper-cancellation re-open
-// path (issue #831 review): a reaper-cancelled row (cancelled +
-// JobConclusionStaleQueued) is a provisional close with no terminal
-// observation behind it, so a later lifecycle delivery may re-open it to
-// any known status via the upsert merge, while a plain cancelled row (a
-// real terminal observation) still rejects status regression.
+// path (issue #831 review): a reaper-cancelled row is a provisional close
+// with no terminal observation behind it, so a later lifecycle delivery may
+// re-open it to any known status via the upsert merge — both the marker
+// shape (JobConclusionStaleQueued) and the verdict shape (a preserved
+// verdict conclusion, which only the reaper can produce on a cancelled row)
+// — while a plain cancelled row (a genuine terminal observation, conclusion
+// inside the webhook vocabulary) still rejects status regression.
 func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 	runJobStoreParity(t, func(t *testing.T, st JobStore) {
 		ctx := context.Background()
@@ -1046,15 +1048,58 @@ func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 				reopened.ID, reopened.Status, reopened.Conclusion, reapedID)
 		}
 
-		// Control: a real cancelled terminal observation (different
-		// conclusion, not the reaper marker) still rejects regression.
+		// A verdict conclusion survives the reaper's cancel (authoritative —
+		// the reaper preserves it instead of stamping the marker), yet the
+		// row is still recognized as a reaper cancellation, so a late
+		// lifecycle delivery may re-open it without the verdict being lost
+		// by the store's guard.
+		verdictID := seed(JobStatusQueued, "APPROVE")
+		verdict, err := st.UpdateJob(ctx, verdictID, func(j *Job) (*Job, error) {
+			j.Status = JobStatusCancelled // reaper shape: verdict conclusion preserved
+			return j, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verdict.Conclusion != "APPROVE" {
+			t.Fatalf("reaped verdict row conclusion = %q, want APPROVE", verdict.Conclusion)
+		}
+		reopenedVerdict, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:   "itest/jobs",
+			Kind:   JobKindReview,
+			Status: JobStatusRunning,
+			ExternalRef: &JobExternalRef{
+				Provider: "github_actions", RunID: verdict.ExternalRef.RunID, Attempt: 1,
+			},
+		}, func(existing, incoming *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = incoming.Status // verdict conclusion left untouched
+			return &merged, nil
+		})
+		if err != nil {
+			t.Fatalf("re-open upsert on a cancelled verdict row must succeed, got %v", err)
+		}
+		if reopenedVerdict.ID != verdictID || reopenedVerdict.Status != JobStatusRunning || reopenedVerdict.Conclusion != "APPROVE" {
+			t.Fatalf("re-opened verdict row = id %q status %q conclusion %q, want %s/running/APPROVE",
+				reopenedVerdict.ID, reopenedVerdict.Status, reopenedVerdict.Conclusion, verdictID)
+		}
+
+		// Control: a genuine cancelled terminal observation (conclusion
+		// inside the webhook vocabulary, not the reaper marker) still
+		// rejects regression. The upsert keys on the plain row's own
+		// natural key, so the contract exercised is exactly the one it
+		// exists to prove.
 		plainID := seed(JobStatusCancelled, "neutral")
+		plain, err := st.GetJob(ctx, plainID)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := st.UpsertByExternalRef(ctx, &Job{
 			Repo:   "itest/jobs",
 			Kind:   JobKindReview,
 			Status: JobStatusRunning,
 			ExternalRef: &JobExternalRef{
-				Provider: "github_actions", RunID: reaped.ExternalRef.RunID, Attempt: 1,
+				Provider: "github_actions", RunID: plain.ExternalRef.RunID, Attempt: 1,
 			},
 		}, func(existing, _ *Job) (*Job, error) {
 			merged := copyJob(*existing)
@@ -1062,9 +1107,6 @@ func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 			return &merged, nil
 		}); !errors.Is(err, ErrJobStatusRegression) {
 			t.Fatalf("regression onto a plain cancelled row = %v, want ErrJobStatusRegression", err)
-		}
-		if plainID == "" {
-			t.Fatal("seed failed")
 		}
 	})
 }
