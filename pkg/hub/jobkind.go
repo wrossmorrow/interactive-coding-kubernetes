@@ -97,8 +97,10 @@ func classifyWorkflowKind(workflowPath, workflowName string) (state.JobKind, boo
 // conclusion to a JobStatus (docs/notes/job-store.md Phase 1.2):
 // requested/queued → queued, in_progress → running, completed → the
 // terminal status derived from the conclusion (success → succeeded,
-// cancelled → cancelled, everything else — failure, timed_out, stale,
-// neutral, skipped, action_required — → failed). ok is false when neither
+// cancelled/skipped/neutral → cancelled — skipped/neutral are non-failure
+// no-op completions such as `if:`-gated runs that GitHub completes in
+// under a second, issue #822 — everything else: failure, timed_out, stale,
+// action_required → failed). ok is false when neither
 // the action nor the status maps to a lifecycle stage (e.g. a payload
 // mid-transition): the caller skips the delivery.
 func workflowRunJobStatus(action, status, conclusion string) (state.JobStatus, bool) {
@@ -115,7 +117,7 @@ func workflowRunJobStatus(action, status, conclusion string) (state.JobStatus, b
 		switch strings.ToLower(strings.TrimSpace(conclusion)) {
 		case "success":
 			return state.JobStatusSucceeded, true
-		case "cancelled":
+		case "cancelled", "skipped", "neutral":
 			return state.JobStatusCancelled, true
 		default:
 			return state.JobStatusFailed, true

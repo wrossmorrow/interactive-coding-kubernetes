@@ -210,7 +210,10 @@ func (r *GitHubActionsRunner) dispatchRerun(ctx context.Context, spec JobSpec) (
 	// upsert; a repeated re-run of the same attempt keeps the stored row
 	// untouched — the provider owns the lifecycle and the webhook/archive
 	// ingestion path moves rows forward.
-	row, err := r.srv.jobs.UpsertByExternalRef(ctx, job, func(existing, _ *state.Job) (*state.Job, error) {
+	row, err := r.srv.jobs.UpsertByExternalRef(ctx, job, func(existing, incoming *state.Job) (*state.Job, error) {
+		if existing == nil {
+			return incoming, nil // absent key: create the queued placeholder
+		}
 		return existing, nil
 	})
 	if err != nil {

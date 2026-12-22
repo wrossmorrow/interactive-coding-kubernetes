@@ -54,6 +54,23 @@ func TestParsePublicURL(t *testing.T) {
 			}
 		}
 	})
+	// Issue #829: an absurdly long origin fails config validation instead of
+	// being carried into every derived message budget.
+	t.Run("oversized urls are rejected", func(t *testing.T) {
+		big := "https://agents.example.com/#" + strings.Repeat("x", maxPublicURLRunes)
+		if _, err := parsePublicURL(big); err == nil {
+			t.Fatalf("parsePublicURL(%d-rune url) succeeded, want error", len(big))
+		}
+		atCap := "https://agents.example.com/?q=" + strings.Repeat("x", maxPublicURLRunes-len("https://agents.example.com/?q="))
+		if len(atCap) != maxPublicURLRunes {
+			t.Fatalf("test bug: atCap is %d runes, want %d", len(atCap), maxPublicURLRunes)
+		}
+		if p, err := parsePublicURL(atCap); err != nil {
+			t.Fatalf("parsePublicURL at exactly %d runes: %v, want success", maxPublicURLRunes, err)
+		} else if p.host != "agents.example.com" {
+			t.Fatalf("at-cap parsed = %+v", p)
+		}
+	})
 }
 
 func TestExternalBaseURL(t *testing.T) {

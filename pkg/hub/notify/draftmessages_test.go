@@ -376,6 +376,107 @@ func TestDraftFanOutSummaryOnlyFailsClosed(t *testing.T) {
 	}
 }
 
+// TestTranscriptDraftFanOutSessionLevelLinks (issue #816): on the
+// transcript fallback (zero tasks) the draft messages link the PLAIN
+// session view — never a fabricated per-draft param — and the overflow
+// note links the session view too.
+func TestTranscriptDraftFanOutSessionLevelLinks(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, _ := draftStubNotifier(t, evtLog, "planner_turn_end", func(c *Config) {
+		c.PublicURL = "https://hub.example/"
+	})
+	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(13))})
+	stub.waitForPosts(t, 12)
+	for i := 1; i <= 10; i++ {
+		text := draftSectionText(t, draftStubBody(t, stub, i))
+		if !strings.Contains(text, "<https://hub.example/#s/s1|View drafts>") {
+			t.Errorf("transcript draft %d missing the session-view link: %q", i, text)
+		}
+		if strings.Contains(text, "?draft=") {
+			t.Errorf("transcript draft %d fabricated a per-draft param: %q", i, text)
+		}
+	}
+	if s := draftSectionText(t, draftStubBody(t, stub, 11)); !strings.Contains(s, "<https://hub.example/#s/s1|View all drafts>") {
+		t.Errorf("overflow note missing the session-view link: %q", s)
+	}
+}
+
+// TestTranscriptDraftFanOutNoLinkWithoutPublicURL (issue #816): without a
+// PublicURL the transcript draft messages keep the pre-#816 compact render.
+func TestTranscriptDraftFanOutNoLinkWithoutPublicURL(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, _ := draftStubNotifier(t, evtLog, "planner_turn_end")
+	mustPublish(t, context.Background(), evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndFullPayload("s1", draftChainSummary(2))})
+	stub.waitForPosts(t, 3)
+	text := draftSectionText(t, draftStubBody(t, stub, 1))
+	if strings.Contains(text, "View drafts") || strings.Contains(text, "https://") {
+		t.Errorf("transcript draft gained a deep link without a PublicURL: %q", text)
+	}
+}
+
+// TestSessionDraftLinkUnit pins the link builder (issue #816): PublicURL
+// gating, the trailing-slash trim, the ?draft= param form, and fail-closed
+// validation of both ids.
+func TestSessionDraftLinkUnit(t *testing.T) {
+	n := newTestNotifier(t, events.NewMemoryEventLog(8), "https://hooks.example/x", "planner_turn_end",
+		func(c *Config) { c.PublicURL = "https://hub.example/" })
+	got := n.sessionDraftLink("s1", "01a0-0000-7000-8000-0000000000aa")
+	if got != "https://hub.example/#s/s1?draft=01a0-0000-7000-8000-0000000000aa" {
+		t.Errorf("sessionDraftLink = %q", got)
+	}
+	for name, link := range map[string]string{
+		"no public url":      (&Notifier{publicURL: ""}).sessionDraftLink("s1", "t1"),
+		"bad session id":     n.sessionDraftLink("s1>", "t1"),
+		"empty session id":   n.sessionDraftLink("", "t1"),
+		"bad task id":        n.sessionDraftLink("s1", "t 1>x"),
+		"empty task id":      n.sessionDraftLink("s1", ""),
+		"mrkdwn-breaking id": n.sessionDraftLink("s1", "s1|x") + n.sessionDraftLink("s1", "a>b"),
+		"oversized task id":  n.sessionDraftLink("s1", strings.Repeat("a", 129)),
+	} {
+		if link != "" {
+			t.Errorf("%s: sessionDraftLink = %q, want empty (fail closed)", name, link)
+		}
+	}
+}
+
+// TestAppendDraftLinkUnit pins the budget-preserving link append (issue
+// #816): empty link is a no-op; the link line always survives and the
+// total stays inside draftMessageMaxRunes (over-budget bodies truncate).
+func TestAppendDraftLinkUnit(t *testing.T) {
+	link := "https://hub.example/#s/s1?draft=t1"
+	if got := appendDraftLink("body", "", "View full draft"); got != "body" {
+		t.Errorf("empty link changed the text: %q", got)
+	}
+	got := appendDraftLink("*Draft 1/1*\nTitle", link, "View full draft")
+	want := "*Draft 1/1*\nTitle\n<" + link + "|View full draft>"
+	if got != want {
+		t.Errorf("appendDraftLink = %q, want %q", got, want)
+	}
+	huge := appendDraftLink(strings.Repeat("a", draftMessageMaxRunes*2), link, "View full draft")
+	if r := []rune(huge); len(r) > draftMessageMaxRunes {
+		t.Errorf("appended message over cap: %d runes", len(r))
+	}
+	if linkLine := "\n<" + link + "|View full draft>"; !strings.HasSuffix(huge, linkLine) {
+		t.Errorf("over-budget append lost the link line: %q", huge)
+	} else if !strings.Contains(huge, "\u2026"+linkLine) {
+		t.Errorf("over-budget body not truncated with the ellipsis: %q", huge)
+	}
+	// Issue #829: a link line alone that exceeds the cap (only reachable via
+	// an absurd PublicURL) must not panic — the link is skipped and the body
+	// returns unchanged, staying inside draftMessageMaxRunes.
+	hugeLink := "https://hub.example/#s/" + strings.Repeat("x", draftMessageMaxRunes+2)
+	body := renderDraftMessage(1, 1, slackifierDraftFact{title: "t"}, "")
+	skipped := appendDraftLink(body, hugeLink, "View full draft")
+	if skipped != body {
+		t.Errorf("over-budget link line mutated the text: %q", skipped)
+	}
+	if r := []rune(skipped); len(r) > draftMessageMaxRunes {
+		t.Errorf("over-budget link render over cap: %d runes", len(r))
+	}
+}
+
 // TestRenderDraftMessageUnit pins the pure render: label, exact title
 // (escaped), verbatim Depends-on sub-bullets, sanitized gloss, and the
 // escape-then-cap bound.

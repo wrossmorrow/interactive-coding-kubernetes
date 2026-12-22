@@ -318,13 +318,16 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		ctx := context.Background()
 		runID := uuid.NewString()
 
-		// Absent key: insert.
+		// Absent key: merge runs on the create path with a nil existing and
+		// the job it returns is inserted.
 		job := itestJob(JobKindSolve, JobStatusQueued)
 		job.Error = "webhook delivery failure"
 		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1}
-		first, err := st.UpsertByExternalRef(ctx, job, func(existing, _ *Job) (*Job, error) {
-			t.Fatal("merge must not run on the insert path")
-			return nil, nil
+		first, err := st.UpsertByExternalRef(ctx, job, func(existing, incoming *Job) (*Job, error) {
+			if existing != nil {
+				t.Fatalf("create-path merge must see nil existing, got %+v", existing)
+			}
+			return incoming, nil
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -374,9 +377,11 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 			Kind:        JobKindSolve,
 			Status:      JobStatusQueued,
 			ExternalRef: &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 2},
-		}, func(existing, _ *Job) (*Job, error) {
-			t.Fatal("attempt 2 is a new row; merge must not run")
-			return nil, nil
+		}, func(existing, incoming *Job) (*Job, error) {
+			if existing != nil {
+				t.Fatalf("attempt 2 is a new row; create-path merge must see nil existing, got %+v", existing)
+			}
+			return incoming, nil
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -426,9 +431,8 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		collide := itestJob(JobKindSolve, JobStatusQueued)
 		collide.ID = createdVictim.ID
 		collide.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
-		if _, err := st.UpsertByExternalRef(ctx, collide, func(existing, _ *Job) (*Job, error) {
-			t.Fatal("merge must not run on the insert path")
-			return nil, nil
+		if _, err := st.UpsertByExternalRef(ctx, collide, func(existing, incoming *Job) (*Job, error) {
+			return incoming, nil // create path: the store rejects the colliding id
 		}); err == nil || errors.Is(err, ErrJobConflict) {
 			t.Fatalf("colliding upsert id = %v, want a raw (non-ErrJobConflict) error", err)
 		}
@@ -439,6 +443,73 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		}
 		if untouched.Kind != JobKindCI || untouched.ExternalRef != nil {
 			t.Fatalf("colliding upsert overwrote the existing job: %+v", untouched)
+		}
+	})
+}
+
+// TestJobStoreUpsertCreateVeto covers the create-path merge contract
+// (issue #822 review): a merge returning ErrJobCreateVetoed on the
+// create path (nil existing) drops the delivery — the error propagates
+// and no row is written — while any other create-path result inserts the
+// job merge returns, with the incoming id adopted when empty.
+func TestJobStoreUpsertCreateVeto(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		repo := "itest/veto"
+
+		// Vetoed create: error propagates, nothing persisted.
+		vetoed := itestJob(JobKindCI, JobStatusCancelled)
+		vetoed.Repo = repo
+		vetoed.Conclusion = "skipped"
+		vetoed.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+		_, err := st.UpsertByExternalRef(ctx, vetoed, func(existing, incoming *Job) (*Job, error) {
+			if existing != nil {
+				t.Fatalf("create-path merge must see nil existing, got %+v", existing)
+			}
+			return nil, ErrJobCreateVetoed
+		})
+		if !errors.Is(err, ErrJobCreateVetoed) {
+			t.Fatalf("vetoed create = %v, want ErrJobCreateVetoed", err)
+		}
+		if list, err := st.ListJobsByRepo(ctx, repo, 100); err != nil || len(list) != 0 {
+			t.Fatalf("vetoed create left %d jobs (err %v), want 0", len(list), err)
+		}
+
+		// Non-vetoed create: the job merge returns is inserted (id/timestamps
+		// stamped when the merge result carries no id).
+		created := itestJob(JobKindCI, JobStatusQueued)
+		created.Repo = repo
+		created.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: "veto-run", Attempt: 1}
+		row, err := st.UpsertByExternalRef(ctx, created, func(existing, incoming *Job) (*Job, error) {
+			if existing != nil {
+				t.Fatalf("create-path merge must see nil existing, got %+v", existing)
+			}
+			incoming.Status = JobStatusRunning // the merge result is what persists
+			return incoming, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Status != JobStatusRunning {
+			t.Fatalf("created row status = %q, want running (the merge result)", row.Status)
+		}
+		if _, err := uuid.Parse(row.ID); err != nil {
+			t.Fatalf("assigned id %q is not a UUID: %v", row.ID, err)
+		}
+
+		// A merge error on the merge path (existing row present) propagates
+		// unchanged and leaves the stored row untouched — the veto sentinel
+		// is only *produced* by callers on the create path, but any error is
+		// equally propagated on both paths.
+		mergeErr := errors.New("merge boom")
+		if _, err := st.UpsertByExternalRef(ctx, created, func(existing, _ *Job) (*Job, error) {
+			return nil, mergeErr
+		}); !errors.Is(err, mergeErr) {
+			t.Fatalf("merge-path error = %v, want merge boom", err)
+		}
+		stored, err := st.LookupByExternalRef(ctx, "github_actions", repo, "veto-run", 1)
+		if err != nil || stored.Status != JobStatusRunning {
+			t.Fatalf("row after merge-path veto = %+v (err %v), want untouched running", stored, err)
 		}
 	})
 }
@@ -831,6 +902,9 @@ func TestJobStoreConcurrentUpsertSmoke(t *testing.T) {
 						Provider: "github_actions", RunID: runID, Attempt: 1,
 					},
 				}, func(existing, incoming *Job) (*Job, error) {
+					if existing == nil {
+						return incoming, nil // create path: the placeholder joins as-is
+					}
 					// Only ever move queued → running: monotonic for every
 					// interleaving of the concurrent deliveries.
 					merged := copyJob(*existing)

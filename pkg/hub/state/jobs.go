@@ -127,6 +127,16 @@ var ErrJobStatusRegression = errors.New("state: job status regression")
 // same key.
 var ErrJobConflict = errors.New("state: job external ref conflict")
 
+// ErrJobCreateVetoed is returned by UpsertByExternalRef when no row owns
+// the natural key yet and the merge callback vetoes the insert on the
+// create path (the one called with a nil existing) by returning this
+// error: the store writes nothing and propagates it unchanged. It lets a
+// caller drop a delivery that must never create a row (e.g. a gated no-op
+// skipped workflow_run completion, issue #822) based on state observed
+// inside the upsert's serialization section instead of a racy
+// lookup-then-upsert.
+var ErrJobCreateVetoed = errors.New("state: job create vetoed by merge")
+
 // jobStatusRank is the monotonic lifecycle rank of s (queued 0, running 1,
 // any terminal 2; -1 for a status outside the closed enum).
 func jobStatusRank(s JobStatus) int {
@@ -177,15 +187,18 @@ type JobStore interface {
 	CreateJob(ctx context.Context, job *Job) (*Job, error)
 	// UpsertByExternalRef atomically insert-or-merges job keyed on
 	// (provider, repo, external_id, attempt) — the idempotent webhook/
-	// archive-ingest entry point. When no row owns the key yet, job is
-	// inserted (id/timestamps stamped like CreateJob); when a row does,
-	// merge receives copies of the stored job and the incoming job and
-	// returns the job to persist (nil is an error). The merge result's ID
-	// must be empty or equal to the stored id, and its status must not
-	// regress (ErrJobStatusRegression otherwise). Concurrent upserts on the
-	// same key serialize; a lost natural-key race surfaces ErrJobConflict
-	// (a caller-supplied id colliding with another row is an error, raw
-	// rather than ErrJobConflict, in both stores).
+	// archive-ingest entry point. merge receives copies of the stored job
+	// and the incoming job and returns the job to persist (nil is an
+	// error). When no row owns the key yet, merge runs on the create path
+	// with a nil existing, and the job it returns is inserted (id/
+	// timestamps stamped like CreateJob); merge vetoes that insert by
+	// returning ErrJobCreateVetoed, and the store writes nothing and
+	// propagates the error. The merge result's ID must be empty or equal to
+	// the stored id (or to the incoming id on the create path), and its
+	// status must not regress (ErrJobStatusRegression otherwise). Concurrent
+	// upserts on the same key serialize; a lost natural-key race surfaces
+	// ErrJobConflict (a caller-supplied id colliding with another row is an
+	// error, raw rather than ErrJobConflict, in both stores).
 	UpsertByExternalRef(ctx context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error)
 	// GetJob returns a copy of the job for id, or ErrJobNotFound.
 	GetJob(ctx context.Context, id string) (*Job, error)
@@ -363,8 +376,10 @@ func (s *MemoryJobStore) CreateJob(_ context.Context, job *Job) (*Job, error) {
 
 // UpsertByExternalRef implements JobStore: under the store mutex, an
 // existing row for the natural key is loaded and merged via merge (the
-// in-memory analogue of the Postgres store's advisory-lock transaction),
-// and an absent key inserts the incoming job.
+// in-memory analogue of the Postgres store's advisory-lock transaction);
+// an absent key runs merge on the create path with a nil existing and
+// inserts the job merge returns (a merge returning ErrJobCreateVetoed
+// drops the delivery with no row written).
 func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -391,19 +406,37 @@ func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge 
 		}
 	}
 	if existing == nil {
+		// Create path: merge runs with a nil existing inside this critical
+		// section, so the caller's decision to insert — or veto the insert
+		// with ErrJobCreateVetoed — is atomic with the upsert.
+		incoming := copyJob(*job)
+		merged, err := merge(nil, &incoming)
+		if err != nil {
+			return nil, err
+		}
+		if merged == nil {
+			return nil, errors.New("state: job merge returned nil")
+		}
+		if merged.ID != "" && merged.ID != incoming.ID {
+			return nil, fmt.Errorf("state: create result job id %q does not match %q", merged.ID, incoming.ID)
+		}
+		if jobStatusRank(merged.Status) < 0 {
+			return nil, fmt.Errorf("state: unknown job status %q", merged.Status)
+		}
+		merged.ID = incoming.ID
 		// A caller-supplied id that already belongs to another row is an
 		// error (the memory analogue of Postgres' primary-key violation on
 		// the insert path): never silently overwrite the unrelated job.
-		if job.ID != "" {
-			if _, ok := s.jobs[job.ID]; ok {
-				return nil, fmt.Errorf("state: job %s already exists", job.ID)
+		if merged.ID != "" {
+			if _, ok := s.jobs[merged.ID]; ok {
+				return nil, fmt.Errorf("state: job %s already exists", merged.ID)
 			}
 		}
-		if err := stampJob(job); err != nil {
+		if err := stampJob(merged); err != nil {
 			return nil, err
 		}
-		s.jobs[job.ID] = copyJob(*job)
-		cp := copyJob(*job)
+		s.jobs[merged.ID] = copyJob(*merged)
+		cp := copyJob(*merged)
 		return &cp, nil
 	}
 	incoming := copyJob(*job)
@@ -804,8 +837,10 @@ RETURNING ` + jobSelectCols
 // concurrent upserts across replicas (the memory analogue of
 // MemoryJobStore's mutex); the existing row is then selected FOR UPDATE,
 // merge produces the persisted job under the monotonic-status guard, and
-// the row is updated — or the incoming job inserted when the key is
-// absent (a lost unique race still maps to ErrJobConflict).
+// the row is updated — or, when the key is absent, merge runs on the
+// create path with a nil existing and the job it returns is inserted (a
+// merge returning ErrJobCreateVetoed drops the delivery with no row
+// written; a lost unique race still maps to ErrJobConflict).
 func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -840,10 +875,28 @@ func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, me
 		return nil, err
 	}
 	if existing == nil {
-		if err := stampJob(job); err != nil {
+		// Create path: merge runs with a nil existing while the advisory lock
+		// is held, so the caller's decision to insert — or veto the insert
+		// with ErrJobCreateVetoed — is atomic with the upsert.
+		incoming := copyJob(*job)
+		merged, err := merge(nil, &incoming)
+		if err != nil {
 			return nil, err
 		}
-		args, err := jobRowArgs(job)
+		if merged == nil {
+			return nil, errors.New("state: job merge returned nil")
+		}
+		if merged.ID != "" && merged.ID != incoming.ID {
+			return nil, fmt.Errorf("state: create result job id %q does not match %q", merged.ID, incoming.ID)
+		}
+		if jobStatusRank(merged.Status) < 0 {
+			return nil, fmt.Errorf("state: unknown job status %q", merged.Status)
+		}
+		merged.ID = incoming.ID
+		if err := stampJob(merged); err != nil {
+			return nil, err
+		}
+		args, err := jobRowArgs(merged)
 		if err != nil {
 			return nil, err
 		}
@@ -853,7 +906,7 @@ func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, me
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("state: commit upsert job %s/%s: %w", provider, runID, err)
 		}
-		cp := copyJob(*job)
+		cp := copyJob(*merged)
 		return &cp, nil
 	}
 	incoming := copyJob(*job)

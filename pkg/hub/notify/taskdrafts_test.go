@@ -20,11 +20,11 @@ import (
 // taskDraftNotifier wires the task-backed fan-out over a slackStub sink,
 // memory ThreadStore, and MemoryTaskStore (Bot Token transport so the
 // chat.update re-render path is exercised).
-func taskDraftNotifier(t *testing.T, evtLog events.EventLog, tasks *state.MemoryTaskStore) (*slackStub, ThreadStore) {
+func taskDraftNotifier(t *testing.T, evtLog events.EventLog, tasks *state.MemoryTaskStore, mut ...func(*Config)) (*slackStub, ThreadStore) {
 	t.Helper()
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	newTestNotifier(t, evtLog, srv.URL, "planner_turn_end",
+	newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", append([]func(*Config){
 		func(c *Config) {
 			c.SlackBotToken = "xoxb-test-token"
 			c.SlackChannel = "C1"
@@ -32,7 +32,8 @@ func taskDraftNotifier(t *testing.T, evtLog events.EventLog, tasks *state.Memory
 			c.ThreadStore = threads
 			c.TaskDrafts = tasks
 			c.DedupCooldown = time.Nanosecond // allow the re-render publish
-		}).Start(context.Background())
+		},
+	}, mut...)...).Start(context.Background())
 	return stub, threads
 }
 
@@ -249,5 +250,112 @@ func TestTaskDraftFanOutZeroTasksUsesTranscriptFallback(t *testing.T) {
 	}
 	if !foundDraftSeam {
 		t.Errorf("transcript fallback did not record a #draft: seam key")
+	}
+}
+
+// TestTaskDraftFanOutCarriesDraftDeepLink (issue #816): with a PublicURL
+// configured, each task-backed draft message deep-links the hub session
+// view with THAT task's draft selected ("#s/<sessionID>?draft=<taskID>").
+func TestTaskDraftFanOutCarriesDraftDeepLink(t *testing.T) {
+	ctx := context.Background()
+	evtLog := events.NewMemoryEventLog(64)
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	a, b := seedTaskDrafts(t, tasks, "s1")
+	stub, threads := taskDraftNotifier(t, evtLog, tasks, func(c *Config) {
+		c.PublicURL = "https://hub.example/"
+	})
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndFullPayload("s1", "Planned a chain.")})
+	stub.waitForPosts(t, 3)
+	for i, task := range []*state.Task{a, b} {
+		text := draftSectionText(t, draftStubBody(t, stub, i+1))
+		want := "<https://hub.example/#s/s1?draft=" + task.ID + "|View full draft>"
+		if !strings.Contains(text, want) {
+			t.Errorf("draft %d missing its deep link %q: %q", i+1, want, text)
+		}
+		if len([]rune(text)) > draftMessageMaxRunes {
+			t.Errorf("draft %d over the rune cap with its link: %d runes", i+1, len([]rune(text)))
+		}
+	}
+}
+
+// TestTaskDraftReRenderKeepsDraftDeepLink (issue #816): the update-in-place
+// (chat.update) path re-renders from the same task facts, so the re-drafted
+// message still carries its ?draft=<taskID> link alongside the new title.
+func TestTaskDraftReRenderKeepsDraftDeepLink(t *testing.T) {
+	ctx := context.Background()
+	evtLog := events.NewMemoryEventLog(64)
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	a, b := seedTaskDrafts(t, tasks, "s1")
+	stub, threads := taskDraftNotifier(t, evtLog, tasks, func(c *Config) {
+		c.PublicURL = "https://hub.example"
+	})
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndFullPayload("s1", "Planned a chain.")})
+	stub.waitForPosts(t, 3)
+	if _, err := tasks.UpdateTask(ctx, a.ID, func(t *state.Task) (*state.Task, error) {
+		t.Title = "Task A v2"
+		return t, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tasks.UpdateTask(ctx, b.ID, func(t *state.Task) (*state.Task, error) {
+		t.Title = "Task B v2"
+		return t, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndFullPayload("s1", "Re-drafted the chain.")})
+	stubWaitFor(t, "round-2 chat.updates", func() bool {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return len(stub.paths) >= 6 && stub.paths[4] == "/chat.update" && stub.paths[5] == "/chat.update"
+	})
+	wantA := "<https://hub.example/#s/s1?draft=" + a.ID + "|View full draft>"
+	wantB := "<https://hub.example/#s/s1?draft=" + b.ID + "|View full draft>"
+	var foundA, foundB bool
+	for _, i := range []int{4, 5} {
+		s := draftSectionText(t, draftStubBody(t, stub, i))
+		if strings.Contains(s, "Task A v2") {
+			foundA = strings.Contains(s, wantA)
+		}
+		if strings.Contains(s, "Task B v2") {
+			foundB = strings.Contains(s, wantB)
+		}
+	}
+	if !foundA || !foundB {
+		t.Errorf("re-rendered draft messages lost their deep links (foundA=%t foundB=%t)", foundA, foundB)
+	}
+}
+
+// TestTaskDraftNoLinkWithoutPublicURL (issue #816): with no PublicURL the
+// draft messages stay the pre-#816 compact render — no deep link line.
+func TestTaskDraftNoLinkWithoutPublicURL(t *testing.T) {
+	ctx := context.Background()
+	evtLog := events.NewMemoryEventLog(64)
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	seedTaskDrafts(t, tasks, "s1")
+	stub, threads := taskDraftNotifier(t, evtLog, tasks)
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
+		Payload: plannerTurnEndFullPayload("s1", "Planned a chain.")})
+	stub.waitForPosts(t, 3)
+	for i := 1; i <= 2; i++ {
+		text := draftSectionText(t, draftStubBody(t, stub, i))
+		if strings.Contains(text, "View full draft") || strings.Contains(text, "?draft=") {
+			t.Errorf("draft %d gained a deep link without a PublicURL: %q", i, text)
+		}
 	}
 }

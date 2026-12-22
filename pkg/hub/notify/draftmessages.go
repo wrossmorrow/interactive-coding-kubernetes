@@ -118,6 +118,37 @@ func renderDraftMessage(display, total int, fact slackifierDraftFact, gloss stri
 	return out
 }
 
+// appendDraftLink appends one hub deep-link line to a rendered draft
+// message (issue #816), keeping the result inside draftMessageMaxRunes: an
+// over-budget body is truncated (with the ellipsis marker) just enough for
+// the link line to fit, so the compact message shape and the 1200-rune cap
+// hold with the link present. An empty link (no PublicURL configured, or an
+// id that failed URL-safe validation) returns the text unchanged, leaving
+// the pre-#816 render byte-for-byte. A link line that ALONE exceeds the cap
+// minus the body budget (only reachable via an absurdly long operator-
+// configured PublicURL — the parsePublicURL length cap makes it moot but
+// belt-and-suspenders here, issue #829) also returns the text unchanged,
+// mirroring the empty-link contract instead of slicing with a negative
+// index: the panic-free path never drops the body.
+func appendDraftLink(text, link, label string) string {
+	if strings.TrimSpace(link) == "" {
+		return text
+	}
+	line := fmt.Sprintf("<%s|%s>", link, label)
+	// The truncated body costs budget+1 runes (the ellipsis marker), plus the
+	// newline and the link line: the total lands exactly on draftMessageMaxRunes.
+	budget := draftMessageMaxRunes - len([]rune(line)) - 2
+	if budget < 0 {
+		// The link line alone exceeds the cap: skip the link rather than
+		// slice with a negative budget (issue #829 panic hardening).
+		return text
+	}
+	if r := []rune(text); len(r) > budget {
+		text = string(r[:budget]) + "\u2026"
+	}
+	return text + "\n" + line
+}
+
 // postDraftMessages posts one compact message per drafted issue as thread
 // replies into key's Slack thread (issue #647). The overview is already
 // posted by the caller;
@@ -252,10 +283,18 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 			// drift if the planner re-drafts after this post (issue #656 review).
 			seamKey = draftseam.Key(f.sessionID, d.ordinal, draftseam.TitleFingerprint(d.title))
 		}
-		post(renderDraftMessage(i+1, len(drafts), d, glosses[i+1]), seamKey) // glosses are 1-based
+		// Issue #816: the transcript fallback has no durable per-draft id
+		// (seam keys carry only an ordinal + title fingerprint), so the
+		// deep link is the plain session view — never a fabricated
+		// per-draft param. Empty without a PublicURL/session id.
+		post(appendDraftLink(renderDraftMessage(i+1, len(drafts), d, glosses[i+1]),
+			n.sessionLink(f.sessionID), "View drafts"), seamKey) // glosses are 1-based
 	}
 	if len(drafts) > maxDraftMessages {
-		post(fmt.Sprintf("\u2026and %d more drafts \u2014 full chain lives in the session transcript", len(drafts)-maxDraftMessages), "")
+		overflow := appendDraftLink(
+			fmt.Sprintf("\u2026and %d more drafts \u2014 full chain lives in the session transcript", len(drafts)-maxDraftMessages),
+			n.sessionLink(f.sessionID), "View all drafts")
+		post(overflow, "")
 	}
 }
 

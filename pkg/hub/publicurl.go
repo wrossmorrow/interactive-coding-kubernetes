@@ -9,6 +9,12 @@ import (
 	"time"
 )
 
+// maxPublicURLRunes caps the length of the configured publicUrl (issue
+// #829): a valid http(s) origin is short, and an absurd origin would blow
+// every derived message budget (draft deep-links, etc.). Fail config
+// validation instead of carrying it.
+const maxPublicURLRunes = 256
+
 // defaultStreamKeepaliveInterval is how often an active SSE stream emits a
 // keepalive comment so external load balancers and proxies do not drop the
 // connection.
@@ -36,6 +42,9 @@ func parsePublicURL(raw string) (*publicOrigin, error) {
 	}
 	if u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, fmt.Errorf("invalid publicUrl %q: scheme must be http or https", raw)
+	}
+	if len([]rune(raw)) > maxPublicURLRunes {
+		return nil, fmt.Errorf("invalid publicUrl: exceeds %d runes", maxPublicURLRunes)
 	}
 	host := strings.TrimSpace(u.Host)
 	if host == "" {

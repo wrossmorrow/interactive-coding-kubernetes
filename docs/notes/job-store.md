@@ -153,7 +153,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_session
 Implemented with full parity by `MemoryJobStore` and `PostgresJobStore` (following `TaskStore`'s convention):
 
 - `CreateJob(ctx, *Job) (*Job, error)` — assigns UUIDv7 if empty.
-- `UpsertByExternalRef(ctx, *Job, mergeFn) (*Job, error)` — atomic insert-or-merge keyed on `(provider, repo, external_id, attempt)`.
+- `UpsertByExternalRef(ctx, *Job, mergeFn) (*Job, error)` — atomic insert-or-merge keyed on `(provider, repo, external_id, attempt)`; on the create path `mergeFn` runs with a `nil` existing job and may veto the insert by returning `ErrJobCreateVetoed` (no row written), so gated-no-op deliveries are dropped atomically with the upsert.
 - `GetJob(ctx, id) (*Job, error)` — returns `ErrJobNotFound` when absent.
 - `LookupByExternalRef(ctx, provider, repo, runID, attempt) (*Job, error)` — exact attempt lookup (and helper for latest attempt when `attempt <= 0`).
 - `ListJobsByTask(ctx, taskID) ([]Job, error)` — ordered by `created_at ASC`.
