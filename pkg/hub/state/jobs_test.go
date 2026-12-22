@@ -736,6 +736,38 @@ func TestJobStoreListParity(t *testing.T) {
 		if _, err := st.ListJobsByRepo(ctx, repo, -1); err == nil {
 			t.Fatal("negative limit must fail")
 		}
+
+		// ListJobsByRun: run-scoped, window-free, created_at ASC regardless of
+		// insert order; rows of other runs/repos stay out.
+		runID := "itest-run-" + uuid.NewString()
+		mkRunJob := func(day int, run string, attempt int) *Job {
+			j := itestJob(JobKindCI, JobStatusQueued)
+			j.Repo = repo
+			j.CreatedAt = time.Date(2026, 1, day, 0, 0, 0, 0, time.UTC)
+			j.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: run, Attempt: attempt}
+			return j
+		}
+		first := mkRunJob(1, runID, 1)
+		third := mkRunJob(3, runID, 3)
+		second := mkRunJob(2, runID, 2)
+		otherRun := mkRunJob(2, "itest-run-other", 1)
+		otherRunRepo := mkRunJob(2, runID, 1)
+		otherRunRepo.Repo = "itest/jobs-" + uuid.NewString()
+		for _, j := range []*Job{third, otherRun, otherRunRepo, first, second} {
+			if _, err := st.CreateJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err = st.ListJobsByRun(ctx, "github_actions", repo, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 3 || list[0].ID != first.ID || list[1].ID != second.ID || list[2].ID != third.ID {
+			t.Fatalf("ListJobsByRun order = %v, want attempts 1/2/3 of the run, created_at ASC", jobIDs(list))
+		}
+		if empty, err := st.ListJobsByRun(ctx, "github_actions", repo, "itest-run-no-such"); err != nil || len(empty) != 0 {
+			t.Fatalf("ListJobsByRun(unknown run) = (%v, %v)", empty, err)
+		}
 	})
 }
 

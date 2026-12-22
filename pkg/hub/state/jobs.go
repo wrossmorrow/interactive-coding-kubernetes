@@ -196,6 +196,11 @@ type JobStore interface {
 	// ListJobsByTask returns copies of every job for taskID, ordered
 	// created_at ASC (ties by id).
 	ListJobsByTask(ctx context.Context, taskID string) ([]Job, error)
+	// ListJobsByRun returns copies of every job carrying the
+	// (provider, repo, runID) natural key, ordered created_at ASC (ties by
+	// id). Unlike ListJobsByRepo the query is run-scoped and unbounded by a
+	// window, so callers never miss old attempts of a run on a busy repo.
+	ListJobsByRun(ctx context.Context, provider, repo, runID string) ([]Job, error)
 	// ListJobsByRepo returns copies of up to limit jobs of repo, ordered
 	// created_at DESC (ties by id DESC). limit must be positive (the list
 	// is bounded by design); a non-positive limit is an error.
@@ -474,6 +479,25 @@ func (s *MemoryJobStore) ListJobsByTask(_ context.Context, taskID string) ([]Job
 		if j.TaskID == taskID {
 			out = append(out, copyJob(j))
 		}
+	}
+	sortJobsByCreated(out)
+	return out, nil
+}
+
+// ListJobsByRun implements JobStore: every attempt of the
+// (provider, repo, runID) run, created_at ASC (ties by id), as copies.
+func (s *MemoryJobStore) ListJobsByRun(_ context.Context, provider, repo, runID string) ([]Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Job, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		if j.ExternalRef == nil ||
+			j.ExternalRef.Provider != provider ||
+			j.Repo != repo ||
+			j.ExternalRef.RunID != runID {
+			continue
+		}
+		out = append(out, copyJob(j))
 	}
 	sortJobsByCreated(out)
 	return out, nil
@@ -898,6 +922,23 @@ ORDER BY created_at ASC, id ASC`
 // ListJobsByTask implements JobStore.
 func (s *PostgresJobStore) ListJobsByTask(ctx context.Context, taskID string) ([]Job, error) {
 	rows, err := s.pool.Query(ctx, listJobsByTaskSQL, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobs(rows)
+}
+
+// listJobsByRunSQL serves ListJobsByRun: every attempt of one run,
+// created_at ASC (ties by id); served by the idx_jobs_external_ref
+// partial unique index prefix (provider, repo, external_id).
+const listJobsByRunSQL = `SELECT ` + jobSelectCols + ` FROM jobs
+WHERE provider = $1 AND repo = $2 AND external_id = $3
+ORDER BY created_at ASC, id ASC`
+
+// ListJobsByRun implements JobStore.
+func (s *PostgresJobStore) ListJobsByRun(ctx context.Context, provider, repo, runID string) ([]Job, error) {
+	rows, err := s.pool.Query(ctx, listJobsByRunSQL, provider, repo, runID)
 	if err != nil {
 		return nil, err
 	}

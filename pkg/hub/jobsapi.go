@@ -12,7 +12,11 @@
 // endpoints (policyRepoRead; existence-hiding 404s), and both read only the
 // hub-owned JobStore — zero GitHub REST calls on these paths. A nil
 // JobStore is the fail-open unconfigured path: the routes answer an empty
-// job list rather than erroring.
+// job list rather than erroring. GET /api/jobs scans a bounded window with
+// a +1 probe: when the window is saturated (more rows exist beyond it),
+// truncated reports true even if the kind/status filters match nothing
+// inside the window, so callers can distinguish "no jobs" from "jobs
+// beyond the window".
 package hub
 
 import (
@@ -90,8 +94,11 @@ func (s *Server) handleListTaskJobs(w http.ResponseWriter, r *http.Request) {
 // params over the Job enums (state.JobKind / state.JobStatus values; an
 // unrecognized value simply matches nothing — no validation round trip).
 // The repo-scope read gate matches the other repo-read endpoints
-// (existence-hiding 404). The store scan is capped at jobsListMaxLimit;
-// the filtered result is then cut to limit with a truncated flag.
+// (existence-hiding 404). The store scan is capped at jobsListMaxLimit
+// (with a +1 saturation probe); the filtered result is then cut to limit.
+// truncated reports true when either cut happened: the caller-limit cut,
+// or a saturated scan window whose kind/status matches beyond the window
+// were silently dropped.
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
@@ -123,12 +130,19 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	jobs := []state.Job{}
 	truncated := false
 	if s.jobs != nil {
-		// Scan the bounded window, filter, then cut to the caller's limit.
-		rows, err := s.jobs.ListJobsByRepo(ctx, repo, jobsListMaxLimit)
+		// Scan the bounded window with a +1 probe: an extra row beyond the
+		// cap is the saturation signal — without it, rows entirely past the
+		// window (e.g. kind-filter matches on a busy repo) would vanish with
+		// truncated=false.
+		rows, err := s.jobs.ListJobsByRepo(ctx, repo, jobsListMaxLimit+1)
 		if err != nil {
 			log.Printf("jobs api: ListJobsByRepo(%s): %v", repo, err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 			return
+		}
+		if len(rows) > jobsListMaxLimit {
+			truncated = true
+			rows = rows[:jobsListMaxLimit]
 		}
 		for i := range rows {
 			j := &rows[i]

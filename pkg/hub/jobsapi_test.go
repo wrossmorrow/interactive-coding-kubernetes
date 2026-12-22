@@ -21,6 +21,10 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
+// jobsListMaxLimitTest mirrors the unexported hub.jobsListMaxLimit: the
+// repo-scan window bound GET /api/jobs clamps to.
+const jobsListMaxLimitTest = 200
+
 // jobsAPIAuthorizer is a stub hub.RepoAuthorizer for the route-policy
 // gating tests: fixed (user, owner/name) → permission verdicts, fail-closed
 // for anything not seeded.
@@ -361,6 +365,68 @@ func TestListJobsRepoRoute(t *testing.T) {
 	status, payload = getJobsJSON(t, fmt.Sprintf("%s/api/jobs?repo=o/r", tsNoJobs.URL))
 	if status != http.StatusOK || payload.Jobs == nil || len(payload.Jobs) != 0 {
 		t.Fatalf("no-jobstore: status = %d, payload = %+v", status, payload)
+	}
+}
+
+// TestListJobsRepoWindowSaturation pins the truncated saturation signal:
+// the repo scan is bounded (newest-first) with a +1 probe, so when the
+// window is exhausted the response reports truncated=true even when the
+// kind/status filters match nothing inside the window. Callers can then
+// distinguish "no jobs" from "matching jobs beyond the bounded window".
+func TestListJobsRepoWindowSaturation(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// The single ci row is the OLDEST of jobsListMaxLimit+1 rows, so it
+	// falls entirely outside the newest-first scan window.
+	seedAPIJob(t, jobs, &state.Job{
+		Repo: "o/sat", Kind: state.JobKindCI, Status: state.JobStatusFailed, Conclusion: "failure",
+		ExternalRef: &state.JobExternalRef{Provider: "github_actions", RunID: "sat-ci", Attempt: 1},
+		CreatedAt:   base, UpdatedAt: base,
+	})
+	for i := 1; i <= jobsListMaxLimitTest; i++ {
+		at := base.Add(time.Duration(i+1) * time.Minute)
+		seedAPIJob(t, jobs, &state.Job{
+			Repo: "o/sat", Kind: state.JobKindSolve, Status: state.JobStatusSucceeded,
+			ExternalRef: &state.JobExternalRef{Provider: "github_actions", RunID: fmt.Sprintf("sat-%d", i), Attempt: 1},
+			CreatedAt:   at, UpdatedAt: at,
+		})
+	}
+
+	srv := newJobsAPIEnv(t, jobs, nil, nil)
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+	baseURL := ts.URL + "/api/jobs"
+
+	// Filtered query whose only match sits beyond the window: an honest
+	// empty list, but truncated=true (the window was saturated).
+	status, payload := getJobsJSON(t, baseURL+"?repo=o/sat&kind=ci&limit=50")
+	if status != http.StatusOK || len(payload.Jobs) != 0 || !payload.Truncated {
+		t.Fatalf("saturated filtered query: status = %d, payload = %+v; want empty jobs with truncated=true", status, payload)
+	}
+
+	// Unfiltered on the same repo: the default caller limit cuts to 50 and
+	// the window saturation is reported.
+	status, payload = getJobsJSON(t, baseURL+"?repo=o/sat")
+	if status != http.StatusOK || len(payload.Jobs) != 50 || !payload.Truncated {
+		t.Fatalf("saturated unfiltered query: status = %d, jobs = %d, truncated = %v; want 50 jobs (default limit) with truncated=true", status, len(payload.Jobs), payload.Truncated)
+	}
+	// Unfiltered at the caller's max limit: the full bounded window comes
+	// back (200 newest rows) and the +1 probe reports the saturation.
+	status, payload = getJobsJSON(t, baseURL+"?repo=o/sat&limit=200")
+	if status != http.StatusOK || len(payload.Jobs) != jobsListMaxLimitTest || !payload.Truncated {
+		t.Fatalf("saturated max-limit query: status = %d, jobs = %d, truncated = %v; want %d jobs with truncated=true", status, len(payload.Jobs), payload.Truncated, jobsListMaxLimitTest)
+	}
+	for _, j := range payload.Jobs {
+		if j.Kind == state.JobKindCI {
+			t.Fatalf("the oldest ci row leaked past the scan window: %+v", j)
+		}
+	}
+
+	// Small repo (no saturation): truncated stays false, even filtered.
+	status, payload = getJobsJSON(t, baseURL+"?repo=o/r&kind=ci")
+	if status != http.StatusOK || len(payload.Jobs) != 0 || payload.Truncated {
+		t.Fatalf("unsaturated filtered query: status = %d, payload = %+v; want empty jobs with truncated=false", status, payload)
 	}
 }
 

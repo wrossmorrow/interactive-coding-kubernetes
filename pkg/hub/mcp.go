@@ -1603,11 +1603,9 @@ type mcpProgressJob struct {
 
 const (
 	// mcpProgressMaxJobs caps the job rows in a progress response (re-runs
-	// per run are few; the cap only bounds pathological rows).
+	// per run are few; the cap only bounds pathological rows). When the cap
+	// bites, the NEWEST attempts survive (see mcpSessionJobs).
 	mcpProgressMaxJobs = 10
-	// mcpProgressJobScanBounds the repo-scoped ListJobsByRepo window the
-	// run-id filter scans when the session carries no task stamp.
-	mcpProgressJobScan = 100
 )
 
 // mcpProgressStats is the buildStats-style rollup for one item.
@@ -1757,12 +1755,15 @@ func mcpProgressSessions(ms []sessions.Metadata) ([]mcpProgressSession, bool) {
 // mcpSessionJobs returns the JobStore rows for the caller session's run
 // (issue #795, Phase 2.1): every attempt of the session's RunID in the
 // session's repo, attempt-ascending. Rows come from the hub-owned JobStore
-// only — zero GitHub REST calls. Source: the session's TaskID via
-// ListJobsByTask when stamped, else the bounded repo window via
-// ListJobsByRepo; both are then filtered to the github_actions natural key
-// matching meta.RunID. Fail-open: a nil store, a missing run id/repo, a
-// store error, or no matching rows return nil (the response omits the jobs
-// key entirely — legacy payloads stay byte-identical).
+// only — zero GitHub REST calls. Source: the run-scoped ListJobsByRun for
+// the session's RunID, else every job of the session's TaskID via
+// ListJobsByTask; both are then filtered to the github_actions natural key
+// matching meta.RunID. The mcpProgressMaxJobs cap keeps the NEWEST attempts
+// (out is attempt-ascending, so the cap drops the low end): the newest rows
+// carry the current status and final conclusion. Fail-open: a nil store, a
+// missing run id/repo, a store error, or no matching rows return nil (the
+// response omits the jobs key entirely — legacy payloads stay
+// byte-identical).
 func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []mcpProgressJob {
 	if s.jobs == nil || meta == nil {
 		return nil
@@ -1777,7 +1778,10 @@ func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []
 	if taskID := strings.TrimSpace(meta.TaskID); taskID != "" {
 		rows, err = s.jobs.ListJobsByTask(ctx, taskID)
 	} else {
-		rows, err = s.jobs.ListJobsByRepo(ctx, repo, mcpProgressJobScan)
+		// Run-scoped query (not a bounded repo window): every attempt of the
+		// run resolves even on repos whose newer rows would push the session's
+		// own attempts past a newest-first scan window.
+		rows, err = s.jobs.ListJobsByRun(ctx, string(state.JobProviderGitHubActions), repo, runID)
 	}
 	if err != nil {
 		log.Printf("mcp: job history for session %s: %v", meta.SessionID, err)
@@ -1805,7 +1809,10 @@ func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Attempt < out[j].Attempt })
 	if len(out) > mcpProgressMaxJobs {
-		out = out[:mcpProgressMaxJobs]
+		// Keep the NEWEST attempts (out is attempt-ascending): the low end
+		// carries the stale re-runs, the tail carries the current status and
+		// final conclusion.
+		out = out[len(out)-mcpProgressMaxJobs:]
 	}
 	return out
 }
@@ -2167,8 +2174,9 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		}
 	}
 	// Trim-to-fit: drop trailing items (deterministic sorted order), then —
-	// only once items are exhausted — trailing tasks (oldest first) until
-	// the envelope fits, so a long-lived planner's task list can degrade the
+	// only once items are exhausted — leading job rows (oldest attempt first,
+	// keeping the newest attempts that carry the current status/conclusion)
+	// and trailing tasks, so a long-lived planner's task list can degrade the
 	// response instead of hard-erroring past the byte cap.
 	for {
 		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
@@ -2182,7 +2190,10 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 			continue
 		}
 		if len(jobRows) > 0 {
-			jobRows = jobRows[:len(jobRows)-1]
+			// jobRows is attempt-ascending: drop from the front (oldest attempt
+			// first), keeping the highest attempts that carry the current
+			// status/conclusion.
+			jobRows = jobRows[1:]
 			if len(jobRows) == 0 {
 				delete(resp, "jobs")
 			} else {
