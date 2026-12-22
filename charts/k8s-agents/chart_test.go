@@ -3,6 +3,7 @@ package k8sagents
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -2710,7 +2711,7 @@ func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected render with auth.repoScope=true and a Socket Mode listener without notify.slack.userMap to fail, got:\n%s", out)
 	}
-	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.userMap when auth.repoScope=true") {
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.userMap") {
 		t.Errorf("expected the repoScope/Slack listener userMap guard error, got:\n%s", out)
 	}
 	// With userMap set, the same render succeeds and carries SLACK_USER_MAP.
@@ -2728,6 +2729,79 @@ func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
 	if strings.Contains(off, "name: SLACK_USER_MAP") {
 		t.Errorf("listener without userMap and repoScope off must render without SLACK_USER_MAP, got:\n%s", off)
 	}
+}
+
+// TestUsersListSatisfiesSlackListenerGuards proves the #852 review fix: the
+// two pre-existing fail-closed Socket Mode listener guards (appTokenSecret
+// requires an allowlist; repoScope requires a GitHub-login mapping) consult
+// the resolved users: union, so a users:-only onboarding renders instead of
+// hard-failing — while the guards still fail closed when both surfaces are
+// empty.
+func TestUsersListSatisfiesSlackListenerGuards(t *testing.T) {
+	// Guard 1: users-only allowlist feeds SLACK_ALLOWED_USERS, so the
+	// appTokenSecret/allowedUsers guard must pass without the flat field.
+	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+users:
+  - github: alice
+    slack: U0123ABC
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+`)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	if !strings.Contains(hub, "name: SLACK_ALLOWED_USERS") || !strings.Contains(hub, `value: "U0123ABC"`) {
+		t.Errorf("users-only listener render must carry SLACK_ALLOWED_USERS=U0123ABC, got:\n%s", hub)
+	}
+
+	// Guard 2: users-only userMap satisfies the repoScope guard; SLACK_USER_MAP
+	// must render the users[].slack→users[].github pair.
+	scoped := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+  repoScope: true
+wakeup:
+  githubAppSecretName: gh-app
+sandbox:
+  githubApp:
+    appId: 42
+    installationId: 7
+users:
+  - github: alice
+    slack: U0123ABC
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+    allowedUsers: U1
+`)
+	if !strings.Contains(scoped, "name: SESSION_AUTH_REPO_SCOPE") || !strings.Contains(scoped, `value: "U0123ABC:alice"`) {
+		t.Errorf("users-only repoScope listener render must carry SESSION_AUTH_REPO_SCOPE and SLACK_USER_MAP=U0123ABC:alice, got:\n%s", scoped)
+	}
+
+	// Both surfaces empty still fails closed on each guard.
+	expectChartRenderFail(t, `
+auth:
+  mode: proxy-headers
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+`, "notify.slack.appTokenSecret requires notify.slack.allowedUsers")
+	expectChartRenderFail(t, `
+auth:
+  mode: proxy-headers
+  repoScope: true
+wakeup:
+  githubAppSecretName: gh-app
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+    allowedUsers: U1
+`, "notify.slack.appTokenSecret requires notify.slack.userMap")
 }
 
 // TestNotifyFiltersCommentTokens pins issue #847: the notify.filters comment in
@@ -2765,5 +2839,226 @@ func TestNotifyFiltersCommentTokens(t *testing.T) {
 	if !strings.Contains(comment, "docs/operations.md") {
 		t.Errorf("values.yaml notify.filters comment should point at docs/OPERATIONS.md "+
 			"as the authoritative token list, comment:\n%s", comment)
+	}
+}
+
+// renderChartValues renders the chart via `helm template` with an inline
+// extra values file (so list-of-maps values like the issue #852 users:
+// surface stay readable), plus any extra helm args. Skips without helm.
+func renderChartValues(t *testing.T, extraValues string, extraArgs ...string) string {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	path := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(path, []byte(extraValues), 0o600); err != nil {
+		t.Fatalf("write values file: %v", err)
+	}
+	args := append([]string{"-f", path}, extraArgs...)
+	return renderChartWithArgs(t, helm, args...)
+}
+
+// expectChartRenderFail renders with the inline values file and requires the
+// render to fail with a message containing want.
+func expectChartRenderFail(t *testing.T, extraValues string, want string) {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	path := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(path, []byte(extraValues), 0o600); err != nil {
+		t.Fatalf("write values file: %v", err)
+	}
+	cmd := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"-f", path)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected render to fail (want %q), got:\n%s", want, out)
+	}
+	if !strings.Contains(string(out), want) {
+		t.Errorf("expected render error containing %q, got:\n%s", want, out)
+	}
+}
+
+func renderChartWithArgs(t *testing.T, helm string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(helm, append([]string{
+		"template", "k8s-agents", ".", "--namespace", "session-system",
+	}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template failed: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+// TestUsersListEmptyDefaultUnchanged pins the issue #852 backwards
+// compatibility: the default (empty users:) render carries none of the
+// derived auth/Slack env, and an explicitly empty users: list with flat
+// fields set renders exactly what the flat fields alone produce today.
+func TestUsersListEmptyDefaultUnchanged(t *testing.T) {
+	out := renderChart(t)
+	for _, banned := range []string{
+		"SESSION_AUTH_ALLOWED_USERS",
+		"SESSION_AUTH_ADMIN_USERS",
+		"SLACK_ALLOWED_USERS",
+		"SLACK_USER_MAP",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("default render must not contain %q, got:\n%s", banned, out)
+		}
+	}
+	// An explicitly empty users: list must not disturb the flat renders.
+	values := "users: []\n"
+	base := renderChartValues(t, values,
+		"--set", "auth.mode=proxy-headers",
+		"--set", "auth.allowedUsers={alice,root}",
+		"--set", "auth.adminUsers={root}",
+		"--set", "notify.slack.appTokenSecret=slack-app",
+		"--set", "notify.slack.channel=C123",
+		"--set", `notify.slack.allowedUsers=U1\,U2`,
+		"--set", `notify.slack.userMap=U1:alice\,U2:bob`,
+	)
+	for _, want := range []string{
+		`value: "alice,root"`,
+		`value: "U1,U2"`,
+		`value: "U1:alice,U2:bob"`,
+	} {
+		if !strings.Contains(base, want) {
+			t.Errorf("empty users: render missing flat-field value %q, got:\n%s", want, base)
+		}
+	}
+}
+
+// TestUsersListOnlyRender proves the unified users: list alone feeds all four
+// derived env renders on the single-process Deployment:
+// SESSION_AUTH_ALLOWED_USERS (users[].github), SESSION_AUTH_ADMIN_USERS
+// (users[] with admin: true), SLACK_ALLOWED_USERS (users[].slack), and
+// SLACK_USER_MAP (users[].slack→users[].github pairs).
+func TestUsersListOnlyRender(t *testing.T) {
+	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+users:
+  - github: alice
+    slack: U0123ABC
+  - github: bob
+    slack: U0456DEF
+    admin: true
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+    allowedUsers: U1
+`)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	for _, want := range []string{
+		"name: SESSION_AUTH_ALLOWED_USERS",
+		`value: "alice,bob"`,
+		"name: SESSION_AUTH_ADMIN_USERS",
+		`value: "bob"`,
+		"name: SLACK_ALLOWED_USERS",
+		`value: "U1,U0123ABC,U0456DEF"`,
+		"name: SLACK_USER_MAP",
+		`value: "U0123ABC:alice,U0456DEF:bob"`,
+	} {
+		if !strings.Contains(hub, want) {
+			t.Errorf("hub Deployment missing %q, got:\n%s", want, hub)
+		}
+	}
+}
+
+// TestUsersListMergeWithFlatFields proves the issue #852 merge on the split
+// topology: users[] unions with the flat fields into the four derived envs,
+// identical duplicate SLACK_USER_MAP pairs dedupe, and every existing render
+// gate/placement stays put — SESSION_AUTH_* only on the web Deployment,
+// SLACK_* only on the ingestor Deployment (where the listener runs), and
+// SESSION_AUTH_ADMIN_USERS never on the ingestor.
+func TestUsersListMergeWithFlatFields(t *testing.T) {
+	out := renderChartValues(t, `
+postgres:
+  enabled: true
+  url: postgres://hub@db:5432/sessions?sslmode=disable
+hub:
+  ingestor:
+    enabled: true
+service:
+  internalPort: 8788
+webInternalUrl: http://session-hub-web:8788
+webInternalDispatchTokenSecret: dispatch-token
+auth:
+  mode: proxy-headers
+  allowedUsers: [carol]
+  adminUsers: [root]
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+    allowedUsers: U9,U1
+    userMap: U1:alice,U9:root
+users:
+  - github: alice
+    slack: U1
+  - github: bob
+    slack: U0456DEF
+    admin: true
+`)
+	web := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	ing := ingestorDoc(t, out, "Deployment", "name: session-hub-ingestor\n")
+	// Web Deployment: unioned GitHub allowlist + admin list.
+	for _, want := range []string{
+		"name: SESSION_AUTH_ALLOWED_USERS",
+		`value: "carol,alice,bob"`,
+		"name: SESSION_AUTH_ADMIN_USERS",
+		`value: "root,bob"`,
+	} {
+		if !strings.Contains(web, want) {
+			t.Errorf("web Deployment missing %q, got:\n%s", want, web)
+		}
+	}
+	if strings.Contains(web, "SLACK_USER_MAP") || strings.Contains(web, "SLACK_ALLOWED_USERS") {
+		t.Errorf("web replica must not carry SLACK_* listener env, got:\n%s", web)
+	}
+	// Ingestor Deployment: unioned Slack surfaces, identical pair U1:alice
+	// deduped, and SESSION_AUTH_ADMIN_USERS still deliberately unwired here.
+	for _, want := range []string{
+		"name: SLACK_ALLOWED_USERS",
+		`value: "U9,U1,U0456DEF"`,
+		"name: SLACK_USER_MAP",
+		`value: "U1:alice,U9:root,U0456DEF:bob"`,
+	} {
+		if !strings.Contains(ing, want) {
+			t.Errorf("ingestor Deployment missing %q, got:\n%s", want, ing)
+		}
+	}
+	if strings.Contains(ing, "SESSION_AUTH_ADMIN_USERS") {
+		t.Errorf("ingestor Deployment must not carry SESSION_AUTH_ADMIN_USERS, got:\n%s", ing)
+	}
+}
+
+// TestUsersListRenderGuards pins the issue #852 render-time validation: each
+// malformed entry or ambiguous overlap fails `helm template` with a message
+// naming the offending users[N] index and the fix.
+func TestUsersListRenderGuards(t *testing.T) {
+	cases := []struct{ name, values, want string }{
+		{"nonMapEntry", "users:\n  - alice\n", "users[0]: each entry must be a map"},
+		{"missingGithub", "users:\n  - slack: U1\n", "users[0]: `github` is required"},
+		{"emptyGithub", "users:\n  - github: \"\"\n", "users[0]: `github` is required"},
+		{"emptySlack", "users:\n  - github: a\n    slack: \"\"\n", "users[0]: `slack` must be a non-empty"},
+		{"nonStringSlack", "users:\n  - github: a\n    slack: 5\n", "users[0]: `slack` must be a non-empty"},
+		{"nonBoolAdmin", "users:\n  - github: a\n    admin: \"true\"\n", "users[0]: `admin` must be a boolean"},
+		{"duplicateLogins", "users:\n  - github: a\n  - github: a\n", "users[1]: GitHub login \"a\" appears more than once in users:"},
+		{"overlapFlatAllowed", "auth:\n  allowedUsers: [alice]\nusers:\n  - github: alice\n", "users[0]: GitHub login \"alice\" is already listed in auth.allowedUsers"},
+		{"adminOverlapFlat", "auth:\n  adminUsers: [bob]\nusers:\n  - github: bob\n    admin: true\n", "users[0]: GitHub login \"bob\" is admin:true in users: and also listed in auth.adminUsers"},
+		{"adminDisagreesFlat", "auth:\n  adminUsers: [bob]\nusers:\n  - github: bob\n", "users[0]: GitHub login \"bob\" is listed in auth.adminUsers but not flagged admin:true"},
+		{"slackIdTwoLogins", "users:\n  - github: a\n    slack: U1\n  - github: b\n    slack: U1\n", "users[1]: Slack member ID \"U1\" is mapped to two different GitHub logins"},
+		{"slackIdConflictsUserMap", "notify:\n  slack:\n    userMap: U1:eve\nusers:\n  - github: alice\n    slack: U1\n", "users[0]: Slack member ID \"U1\" is mapped to GitHub login \"eve\" by notify.slack.userMap"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expectChartRenderFail(t, tc.values, tc.want)
+		})
 	}
 }

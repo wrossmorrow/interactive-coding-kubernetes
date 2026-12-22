@@ -589,6 +589,28 @@ auth:
   adminUsers: []
   repoCacheTTL: ""           # e.g. 5m
 
+# Unified user onboarding list (issue #852): one entry per person replaces
+# hand-editing four independent flat fields across three shapes. Each entry
+# merges into the env renders below — nothing new is wired, so with this list
+# empty the render produces the same env values as today's flat-field output
+# (lists are trimmed/deduped while merging, functionally identical in Go):
+#   users[].github → SESSION_AUTH_ALLOWED_USERS (union with auth.allowedUsers)
+#   users[].admin  → SESSION_AUTH_ADMIN_USERS (union with auth.adminUsers)
+#   users[].slack  → SLACK_ALLOWED_USERS (union with notify.slack.allowedUsers)
+#   users[].slack + users[].github → SLACK_USER_MAP pairs (union with
+#     notify.slack.userMap; identical duplicate pairs dedupe)
+# The render fails on malformed entries (non-map, missing/empty github, a
+# non-string slack, a non-bool admin), duplicate github logins, and ambiguous
+# overlaps: a users[].github already in auth.allowedUsers, a Slack member ID
+# mapped to two different GitHub logins (within users: or against
+# notify.slack.userMap), and a users[].github whose admin flag disagrees with
+# its membership in auth.adminUsers.
+# users:
+#   - github: alice        # required GitHub login
+#     slack: U0123ABC      # optional Slack member ID
+#     admin: true          # optional bool → SESSION_AUTH_ADMIN_USERS
+users: []
+
 # Additional container env entries appended to the session-hub container `env` list.
 # Each entry is rendered as a YAML map as-is (e.g. `{name: FOO, value: bar}` or a
 # `valueFrom` secretKeyRef):
