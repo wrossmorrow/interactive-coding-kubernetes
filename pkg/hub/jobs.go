@@ -8,6 +8,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"strconv"
@@ -188,11 +189,14 @@ func runAttemptLookup(meta *sessions.Metadata) int {
 // session (issue #794): when the session's run_id matches a JobStore row
 // (github_actions, the session's exact run_attempt when known, otherwise the
 // latest attempt — see runAttemptLookup), the session linkage (SessionID,
-// TaskID) and the bottom-line verdict (Conclusion, Summary) are recorded on
-// the matching Job. Best-effort and
-// fail-open: a nil store, a missing run id/repo, or no matching row leave
-// the archive path unchanged; stored values are only filled when empty. A
-// verdict (meta.Verdict) is authoritative against later webhook conclusions;
+// TaskID), the bottom-line verdict (Conclusion), the failure reason (Error,
+// from meta.Error), and the human-readable outcome summary (Summary, parsed
+// from the archived transcript's final structured agent response — see
+// agentResponseSummary, issue #825) are recorded on the matching Job. Best-
+// effort and fail-open: a nil store, a missing run id/repo, no matching row,
+// or an unreadable/non-structured transcript leave the archive path
+// unchanged; stored values are only filled when empty. A verdict
+// (meta.Verdict) is authoritative against later webhook conclusions;
 // a derived success/failure outcome is provisional and is superseded when
 // the completed workflow_run webhook lands (see mergeWorkflowRunJob).
 func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Metadata) {
@@ -220,7 +224,8 @@ func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Me
 			conclusion = "success"
 		}
 	}
-	summary := strings.TrimSpace(meta.Error)
+	jobError := strings.TrimSpace(meta.Error)
+	jobSummary := archivedAgentSummary(ctx, s.store, strings.TrimSpace(meta.SessionID))
 	taskID := strings.TrimSpace(meta.TaskID)
 	sessionID := strings.TrimSpace(meta.SessionID)
 	if _, uerr := s.jobs.UpdateJob(ctx, job.ID, func(j *state.Job) (*state.Job, error) {
@@ -238,13 +243,79 @@ func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Me
 		if j.Conclusion == "" {
 			j.Conclusion = conclusion
 		}
+		if j.Error == "" {
+			j.Error = jobError
+		}
 		if j.Summary == "" {
-			j.Summary = summary
+			j.Summary = jobSummary
 		}
 		return j, nil
 	}); uerr != nil {
 		log.Printf("job ingest: enrich job %s for session %s: %v", job.ID, sessionID, uerr)
 	}
+}
+
+// jobMaxSummaryBytes caps the human-readable summary parsed out of an
+// archived transcript before it lands on Job.Summary (issue #825). The cap
+// is applied on a rune boundary (capOnRuneBoundary, pkg/hub/ingest.go).
+const jobMaxSummaryBytes = 2 << 10
+
+// archivedAgentSummary reads the archived session's transcript from the
+// session store and returns the human-readable summary of its final
+// structured agent response (see agentResponseSummary). Strictly fail-open:
+// a missing session id, an unreadable transcript (missing parts, gunzip
+// failure), or a final assistant message that is not a structured agent
+// response all yield "" — the caller leaves Job.Summary empty and the
+// archive response is unaffected.
+func archivedAgentSummary(ctx context.Context, store sessions.Store, sessionID string) string {
+	if store == nil || sessionID == "" {
+		return ""
+	}
+	msgs, err := sessions.ReadTranscript(ctx, store, sessionID)
+	if err != nil {
+		log.Printf("job ingest: read transcript for session %s: %v", sessionID, err)
+		return ""
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		role, _ := msgs[i]["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		if txt := strings.TrimSpace(extractMessageText(msgs[i])); txt != "" {
+			return agentResponseSummary(txt)
+		}
+	}
+	return ""
+}
+
+// agentResponseSummary extracts the human-readable bottom line from an
+// agent's final response text (issue #825): the first JSON object in the
+// text — bare or inside a fenced ```json block — is accepted when it carries
+// a "summary" string alongside either a "verdict" (review sessions) or a
+// "status" (author/solve sessions) key. Anything else (no JSON object,
+// unparseable JSON, no "summary", or no verdict/status key) returns "":
+// callers must stay fail-open.
+func agentResponseSummary(text string) string {
+	start := strings.IndexByte(text, '{')
+	if start < 0 {
+		return ""
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(strings.NewReader(text[start:]))
+	if err := dec.Decode(&obj); err != nil {
+		return ""
+	}
+	summary, _ := obj["summary"].(string)
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return ""
+	}
+	if _, ok := obj["verdict"]; !ok {
+		if _, ok = obj["status"]; !ok {
+			return ""
+		}
+	}
+	return capOnRuneBoundary(summary, jobMaxSummaryBytes)
 }
 
 // ---------- Board run-set reads (issue #796, Phase 2.2) ----------

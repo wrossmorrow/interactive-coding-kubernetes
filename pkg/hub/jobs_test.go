@@ -7,11 +7,14 @@ package hub_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
@@ -398,8 +401,10 @@ func TestArchiveEnrichesJobRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if job.Conclusion != "failure" || job.Summary != "boom" {
-			t.Fatalf("job conclusion/summary = %q/%q, want failure/boom", job.Conclusion, job.Summary)
+		// The failure reason lands on Error (not Summary), and the default
+		// plain-text transcript carries no structured agent-response summary.
+		if job.Conclusion != "failure" || job.Error != "boom" || job.Summary != "" {
+			t.Fatalf("job conclusion/error/summary = %q/%q/%q, want failure/boom/empty", job.Conclusion, job.Error, job.Summary)
 		}
 	})
 	t.Run("fail-open without job store or matching run", func(t *testing.T) {
@@ -420,6 +425,128 @@ func TestArchiveEnrichesJobRow(t *testing.T) {
 		postArchive(t, srv2, nil)
 		if all, err := jobs.ListJobsByRepo(context.Background(), "wrossmorrow/k8s-agents", 10); err != nil || len(all) != 0 {
 			t.Fatalf("unmatched archive created %d jobs (err %v), want 0", len(all), err)
+		}
+	})
+}
+
+// ---------- Structured summary / error split (issue #825) ----------
+
+// postArchiveWithTranscript is postArchive with a custom transcript JSONL:
+// the archived final assistant message is whatever the test supplies.
+func postArchiveWithTranscript(t *testing.T, srv *hub.Server, extra map[string]any, transcriptJSONL string) {
+	t.Helper()
+	req := buildArchiveRequestWithSessionIDAndTranscript(t, "sink-token", "ar-review-1234", extra, transcriptJSONL)
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /internal/archive = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// assistantMessage builds one pi transcript record with the given assistant
+// message text (properly JSON-escaped).
+func assistantMessage(text string) string {
+	line, err := json.Marshal(map[string]any{
+		"type":    "message",
+		"message": map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(line) + "\n"
+}
+
+// TestArchiveJobSummaryAndError drives the archive-enrichment Summary/Error
+// split (issue #825): Job.Summary carries the parsed "summary" of the final
+// assistant message's structured agent response (review verdict or author
+// status shapes, bare or fenced), while Job.Error carries meta.Error; every
+// non-structured transcript fails open to an empty Summary.
+func TestArchiveJobSummaryAndError(t *testing.T) {
+	t.Parallel()
+	enrichEnv := func(t *testing.T) (*hub.Server, state.JobStore) {
+		t.Helper()
+		jobs := state.NewMemoryJobStore()
+		seedJob(t, jobs, "987654321", 1)
+		return hub.NewServer(hub.Config{
+			Store:            newStore(t),
+			ArchiveSinkToken: "sink-token",
+			Jobs:             jobs,
+		}), jobs
+	}
+	latestJob := func(t *testing.T, jobs state.JobStore) *state.Job {
+		t.Helper()
+		job, err := jobs.LookupByExternalRef(context.Background(), "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+
+	cases := []struct {
+		name       string
+		extra      map[string]any
+		transcript string
+		wantSum    string
+		wantErr    string
+	}{
+		{
+			name:       "review verdict summary",
+			transcript: assistantMessage(`{"verdict":"APPROVE","summary":"Clean diff, one nit"}`),
+			wantSum:    "Clean diff, one nit",
+		},
+		{
+			name:       "author status summary",
+			transcript: assistantMessage(`{"status":"COMPLETED","summary":"PR ready for review"}`),
+			wantSum:    "PR ready for review",
+		},
+		{
+			name:       "fenced json summary with prose",
+			transcript: assistantMessage("Here is my review:\n```json\n{\"verdict\":\"REQUEST_CHANGES\",\"summary\":\"Two bugs found\"}\n```"),
+			wantSum:    "Two bugs found",
+		},
+		{
+			name:       "error without structured summary",
+			extra:      map[string]any{"error": "boom", "verdict": "", "exit_code": 1},
+			transcript: assistantMessage("Found 2 issues."),
+			wantErr:    "boom",
+		},
+		{
+			name:       "summary without verdict or status key",
+			transcript: assistantMessage(`{"summary":"no verdict here"}`),
+		},
+		{
+			name:       "plain text final message",
+			transcript: assistantMessage("All done."),
+			wantErr:    "timeout",
+			extra:      map[string]any{"error": "timeout", "verdict": "", "exit_code": 1},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, jobs := enrichEnv(t)
+			postArchiveWithTranscript(t, srv, tc.extra, tc.transcript)
+			job := latestJob(t, jobs)
+			if job.Summary != tc.wantSum {
+				t.Fatalf("job Summary = %q, want %q", job.Summary, tc.wantSum)
+			}
+			if job.Error != tc.wantErr {
+				t.Fatalf("job Error = %q, want %q", job.Error, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("summary capped on a rune boundary", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs := enrichEnv(t)
+		long := strings.Repeat("\u00e9", 3000) // 3000 two-byte runes = 6000 bytes
+		postArchiveWithTranscript(t, srv, nil, assistantMessage(`{"verdict":"APPROVE","summary":"`+long+`"}`))
+		job := latestJob(t, jobs)
+		if len(job.Summary) != 2<<10 {
+			t.Fatalf("job Summary length = %d, want %d", len(job.Summary), 2<<10)
+		}
+		if utf8.RuneCountInString(job.Summary) != (2<<10)/2 {
+			t.Fatalf("capped Summary split a rune: %q", job.Summary)
 		}
 	})
 }
