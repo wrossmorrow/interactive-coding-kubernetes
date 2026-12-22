@@ -296,6 +296,27 @@ func TestMergeBoardRunsProgression(t *testing.T) {
 		t.Fatalf("same-run lower stage regressed cache: %+v", got)
 	}
 
+	// Lower-attempt delivery of the same run record: a store-projected
+	// attempt-1 completed row (same html_url, matching RunID) must not
+	// displace a cached attempt-2 entry, even though boardRunProgresses'
+	// stage ranking alone (completed > in_progress) would let it through.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "in_progress", HTMLURL: urlRun, CreatedAt: base,
+			RunID: 555, Attempt: 2,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: base,
+			RunID: 555, Attempt: 1,
+		}},
+	)
+	if len(got) != 1 || got[0].Status != "in_progress" || got[0].Attempt != 2 {
+		t.Fatalf("lower attempt of same run displaced cached entry: %+v", got)
+	}
+
 	// Completed fills an empty cached conclusion, and an incoming completed
 	// lacking a conclusion never drops one the cached run carries.
 	got = mergeBoardRuns(

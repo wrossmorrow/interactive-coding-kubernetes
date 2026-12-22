@@ -781,12 +781,22 @@ func runStageRank(status string) int {
 // a cached queued/in_progress entry instead of being dropped by an identical
 // or skewed timestamp. A completed cached run is never regressed: an
 // out-of-order queued/in_progress delivery (or a completed delivery lacking a
-// conclusion the cached run has) is discarded. Same-run equal/earlier-stage
+// conclusion the cached run has) is discarded. A lower-attempt delivery of
+// the same run record (same RunID, strictly lower Attempt — GitHub's
+// at-least-once webhook redelivery of an older attempt mid-re-run) never
+// progresses either. Same-run equal/earlier-stage
 // deliveries never replace the cached entry. Once both runs are completed, a
 // strictly newer payload (e.g. a re-run whose Postgres CreatedAt postdates
 // the first attempt) may still supersede the cached verdict. Distinct runs
 // supersede only on strictly newer CreatedAt.
 func boardRunProgresses(c, r ActionsRunInfo) bool {
+	if c.RunID != 0 && c.RunID == r.RunID && r.Attempt < c.Attempt {
+		// Late or redelivered older-attempt payload of the same run record:
+		// never progresses the newer attempt's state, whatever the stage
+		// rank or clock skew says (webhookWorkflowRun's sameRunHigherAttempt
+		// handles the strictly-higher supersede direction).
+		return false
+	}
 	sameRun := c.CreatedAt == r.CreatedAt || (c.HTMLURL != "" && c.HTMLURL == r.HTMLURL)
 	if !sameRun && c.CreatedAt >= r.CreatedAt {
 		// Distinct run, no newer payload: superseded/stale entry.

@@ -733,6 +733,18 @@ func TestBoardWebhookWorkflowRunRerunAttempt(t *testing.T) {
 		t.Fatalf("board kept stale completed verdict during re-run: main_build = %+v", pr.MainBuild)
 	}
 
+	// Mid-re-run window: a late/redelivered attempt-1 completed(success)
+	// payload (GitHub's at-least-once webhook redelivery) must not replace
+	// the cached attempt-2 entry even though boardRunProgresses' stage
+	// ranking alone (completed > queued) would let it through.
+	postAttempt(t, 1, "completed", "success")
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "queued" || runs[0].Attempt != 2 {
+		t.Fatalf("older attempt delivery regressed the in-flight re-run: cached runs = %+v", runs)
+	}
+	if pr := mainBuild(t); pr.MainBuild == nil || pr.MainBuild.Status != "in_progress" {
+		t.Fatalf("board regressed to stale verdict on older-attempt delivery: main_build = %+v", pr.MainBuild)
+	}
+
 	// Attempt 2's queued delivery is not stale-by-attempt but must not
 	// re-supersede (same attempt only progresses via boardRunProgresses);
 	// then attempt 2's completed(failure) delivery finalizes it.

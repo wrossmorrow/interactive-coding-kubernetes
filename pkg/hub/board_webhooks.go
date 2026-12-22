@@ -821,7 +821,10 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 // honored; a re-run supersedes a cached completed verdict both when GitHub
 // reports a distinct newer record (new html_url / created_at) and for the
 // canonical same-run shape — the run record is reused with an incremented
-// run_attempt (see sameRunHigherAttempt). runsFetched is
+// run_attempt (see sameRunHigherAttempt), while a late/redelivered OLDER-attempt
+// payload of the same run record (GitHub's at-least-once redelivery mid-re-run)
+// is dropped by boardRunProgresses' lower-attempt guard so the attempt N-1
+// verdict can never regress the cached attempt N state. runsFetched is
 // deliberately NOT set: run-set definitiveness remains the poller's job, so
 // a late webhook run cannot pin a vacuous terminal. Persistence scans the
 // repo's PRs whose MergeCommitSHA matches.
