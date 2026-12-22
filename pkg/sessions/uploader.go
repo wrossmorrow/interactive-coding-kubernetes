@@ -184,6 +184,130 @@ func (u *Uploader) AdjustOffset(sessionKey string, offset int64) {
 	}
 }
 
+// RebaseResumedPrefix repairs the store's canonical stream after a resumed
+// session's rehydration rewrite changed the local prefix length (the
+// RewriteSessionHeaderCWD + AdjustOffset resume path; root cause of the
+// stale-resumed-turn transcripts, issue #823). When the store already holds
+// a compacted.jsonl.gz base LONGER than the rehydrated local prefix, every
+// part the resumed run ships starts at a byte offset below the base length,
+// and ReadRawJSONL's "part offsets below the compacted length are shadowed
+// by the base" filter drops them — ReadTranscript then legitimately misses
+// the resumed run's new turns (the hub-side turn-end staleness guard of
+// issue #818 sees pre-resume text). Rebasing replaces the compacted base
+// with the rehydrated local prefix — the authoritative transcript from this
+// point on — deletes every stored part whose offset lands at/above the
+// rebased base length (its bytes are already inside the prefix; leaving it
+// would make ReadRawJSONL append them a second time), and re-seeds the
+// tracked offset/hash state to the prefix length, so subsequent parts always
+// start at offsets >= the new base length and are always fetched. No-op (and no writes) when no compacted
+// object exists or the prefix is not shorter than it, because then the
+// resumed run's part offsets cannot collide with the stored stream. Errors
+// are returned to the caller, which logs and fails open (the resume must
+// never die on a repair failure).
+func (u *Uploader) RebaseResumedPrefix(ctx context.Context, sessionKey string) error {
+	if !u.Enabled() {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	st, ok := u.sessions[sessionKey]
+	if !ok || st.Path == "" {
+		return nil
+	}
+	compacted, err := u.store.Get(ctx, CompactedKey(sessionKey))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil // no compacted base: offset collision is impossible
+		}
+		return fmt.Errorf("read compacted base for %s: %w", sessionKey, err)
+	}
+	base, err := gunzipAll(compacted)
+	if err != nil {
+		return fmt.Errorf("gunzip compacted base for %s: %w", sessionKey, err)
+	}
+	data, err := os.ReadFile(st.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read session file %s: %w", st.Path, err)
+	}
+	if len(data) == 0 {
+		// A zero-byte local session file would satisfy "shorter than the
+		// base" and rebase the canonical stream to empty, stranding every
+		// part's bytes. Nothing to rebase: skip.
+		return nil
+	}
+	if int64(len(data)) >= int64(len(base)) {
+		return nil // prefix not shorter than the base: no offset collision
+	}
+	gz, err := GzipBytes(data)
+	if err != nil {
+		return fmt.Errorf("gzip rehydrated prefix for %s: %w", sessionKey, err)
+	}
+	// The rehydrated prefix (data) already contains the bytes of every stored
+	// part (the local file was read back via ReadRawJSONL, which folds the
+	// old base plus all at/above-base parts before the header rewrite). Parts
+	// whose offset lands at/above the rebased base length are not shadowed by
+	// ReadRawJSONL's "offset < baseLen" filter and would be appended a second
+	// time (duplicating their lines in ReadTranscript), and a later hub-side
+	// ComposeSession would fold them behind the base and bake the duplicates
+	// into compacted.jsonl.gz permanently — so they must be dropped, mirroring
+	// compactClosedStream's compose-then-delete discipline.
+	if rb, ok := u.store.(Rebaser); ok {
+		// Real deployment: pi-sessiond talks to the hub via HTTPStore, and the
+		// hub exposes no DELETE route for objects, so the fallback Put +
+		// per-part-Delete sequence would leave every shadowed part in place
+		// (each delete fails and is only logged). Use the store's Rebaser
+		// capability instead: HTTPStore hands the new base to the hub's
+		// /internal/sessions/{id}/rebase endpoint, which swaps the base and
+		// deletes the shadowed parts atomically under the same state lock
+		// that serializes the hub-side compose paths, so no compose can
+		// observe (and bake in) the intermediate state.
+		if err := rb.RebaseBase(ctx, CompactedKey(sessionKey), gz); err != nil {
+			return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
+		}
+	} else {
+		// Local stores without a Rebaser (DirStore/GCSStore: tests, local
+		// dev) get the explicit sequence. The base Put deliberately precedes
+		// the delete loop: a failure in between leaves transiently duplicated
+		// lines for concurrent readers (visible and logged), while the reverse
+		// order could strand the tail bytes inside the parts the loop deletes
+		// before the new base lands. Deleting the parts cannot strand their
+		// bytes: the base written above already carries them, and
+		// ComposeSession folds an existing compacted base as its first compose
+		// source, so every close/finalize recompose preserves them.
+		// Failures are logged (a leftover shadowed part would duplicate lines
+		// on every subsequent read and a later compose could bake it in), but
+		// the resume still fails open: like the rest of the resume path this
+		// cleanup is best-effort.
+		if err := u.store.Put(ctx, CompactedKey(sessionKey), gz, PartContentType); err != nil {
+			return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
+		}
+		keys, listErr := u.store.List(ctx, PartsPrefix(sessionKey))
+		if listErr != nil {
+			log.Printf("session %s: rebase could not list parts to drop shadowed tails: %v", sessionKey, listErr)
+		} else {
+			for _, k := range keys {
+				if off, ok := ParsePartOffset(k); ok && off >= int64(len(data)) {
+					if err := u.store.Delete(ctx, k); err != nil {
+						log.Printf("session %s: rebase delete of shadowed part %s failed (duplicate transcript lines possible): %v", sessionKey, k, err)
+					}
+				}
+			}
+		}
+	}
+	st.LastOffset = int64(len(data))
+	st.hash = sha256.New()
+	st.hash.Write(data)
+	st.HashHex = hex.EncodeToString(st.hash.Sum(nil))
+	if st.Metadata != nil {
+		st.Metadata.LastOffset = st.LastOffset
+		st.Metadata.Hash = st.HashHex
+	}
+	return nil
+}
+
 // Start begins the periodic flush loop and returns a stop function.
 func (u *Uploader) Start(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)

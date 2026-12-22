@@ -160,6 +160,41 @@ func (h *HTTPStore) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// RebaseBase implements the sessions.Rebaser capability: it asks the hub to
+// swap in the rehydrated compacted base and drop the shadowed at/above-base
+// tail parts in one state-lock-serialized operation, instead of the
+// Put-then-per-part-Delete sequence the fallback path uses. The hub exposes
+// no DELETE route for objects, so a per-part Delete from the daemon would
+// always fail against a real hub and leave the shadowed parts in place.
+func (h *HTTPStore) RebaseBase(ctx context.Context, key string, gzippedBase []byte) error {
+	rel, err := h.relPath(key)
+	if err != nil {
+		return err
+	}
+	if rel != "compacted.jsonl.gz" {
+		return fmt.Errorf("http store rebase %s: only the compacted base may be rebased", key)
+	}
+	u := fmt.Sprintf("%s/internal/sessions/%s/rebase", h.baseURL, h.sessionID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(gzippedBase))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", PartContentType)
+	if h.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("http store rebase %s: %w", key, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("http store rebase %s: status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
 func (h *HTTPStore) Compose(ctx context.Context, _ string, _ []string, _ string) error {
 	u := fmt.Sprintf("%s/internal/sessions/%s/compose", h.baseURL, h.sessionID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader([]byte("{}")))

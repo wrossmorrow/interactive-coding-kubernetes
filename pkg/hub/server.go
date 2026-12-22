@@ -848,6 +848,10 @@ func (s *Server) registerInternal(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/sessions/{id}/objects/{path...}", s.handleInternalGetObject)
 	mux.HandleFunc("GET /internal/sessions/{id}/objects", s.handleInternalListObjects)
 	mux.HandleFunc("POST /internal/sessions/{id}/compose", s.handleInternalCompose)
+	// Resume rebase (issue #823 follow-up): daemon-token gated, swaps the
+	// compacted base and drops shadowed tail parts atomically under the state
+	// lock (see handleInternalRebase).
+	mux.HandleFunc("POST /internal/sessions/{id}/rebase", s.handleInternalRebase)
 	// Turn-end signal from pi-sessiond (issue #554): daemon-token gated, the
 	// hub publishes planner_turn_end for planner sessions only.
 	mux.HandleFunc("POST /internal/sessions/{id}/turn-end", s.handleInternalTurnEnd)
@@ -2651,7 +2655,9 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		}
 		cb, _ := json.Marshal(rep)
 		_ = s.store.Put(r.Context(), sessions.ClosedKey(id), cb, sessions.JSONContentType)
-		_ = sessions.ComposeSession(r.Context(), s.store, id)
+		// Under the state lock so a concurrent daemon resume-rebase cannot be
+		// observed mid-flight (see composeSessionLocked).
+		_ = s.composeSessionLocked(r.Context(), id)
 	}
 
 	s.tokens.Revoke(id)
