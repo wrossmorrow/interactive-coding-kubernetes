@@ -391,6 +391,11 @@ func TestWaveWrapClosedSessionForksAndDelivers(t *testing.T) {
 	if p := daemon.lastPrompt(); !strings.Contains(p, "get_session_progress") || !strings.Contains(p, "create_draft") {
 		t.Fatalf("fork wrap-up prompt missing required instructions: %q", p)
 	}
+	// The fork's linkage/tasks are empty, so the fork prompt must point the
+	// verification step at the ORIGINAL session's ID (issue #780 review).
+	if p := daemon.lastPrompt(); !strings.Contains(p, waveWrapUpForkPromptSuffix("sess-wave")) {
+		t.Fatalf("fork wrap-up prompt missing the original-session get_session_progress pointer (sess-wave): %q", p)
+	}
 	orig := loadWaveMeta(t, srv)
 	if orig.WaveWrapUpAt == "" {
 		t.Fatal("WaveWrapUpAt is empty on the original session")
@@ -773,6 +778,11 @@ func TestWaveWrapCloseDuringDeliveryForksAndDelivers(t *testing.T) {
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
 	}
+	// The fork prompt must point the verification step at the ORIGINAL
+	// session's ID (issue #780 review).
+	if p := daemon.lastPrompt(); !strings.Contains(p, waveWrapUpForkPromptSuffix("sess-wave")) {
+		t.Fatalf("close-during-delivery fork prompt missing the original-session get_session_progress pointer (sess-wave): %q", p)
+	}
 	orig := loadWaveMeta(t, srv)
 	if orig.Status != sessions.StatusClosed {
 		t.Fatalf("original status = %q, want closed (untouched)", orig.Status)
@@ -859,6 +869,20 @@ func TestBuildWaveWrapUpPromptContent(t *testing.T) {
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("wrap-up prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+// TestWaveWrapUpForkPromptSuffixContent pins the fork-path prompt pointer
+// (issue #780 review): the suffix must name the ORIGINAL session's ID for
+// get_session_progress, so the fork's verification step is not vacuous on
+// the closed-fork path (the fork's own linkage/tasks are empty).
+func TestWaveWrapUpForkPromptSuffixContent(t *testing.T) {
+	t.Parallel()
+	suffix := waveWrapUpForkPromptSuffix("sess-original")
+	for _, want := range []string{"fork", "sess-original", `get_session_progress`, `session_id "sess-original"`} {
+		if !strings.Contains(suffix, want) {
+			t.Errorf("fork prompt suffix missing %q:\n%s", want, suffix)
 		}
 	}
 }

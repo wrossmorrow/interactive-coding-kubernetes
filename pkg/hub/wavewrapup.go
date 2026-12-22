@@ -149,6 +149,19 @@ func BuildWaveWrapUpPrompt(meta *sessions.Metadata, tasks []state.Task) string {
 	return b.String()
 }
 
+// waveWrapUpForkPromptSuffix is appended to the wrap-up prompt when it is
+// delivered to a FORK (the closed-session path, issue #780): the fork
+// inherits the source's transcript but none of the hub-owned linkage
+// (IssueRefs/IssueNumbers/SubmittedDrafts) and the wave's Tasks are keyed by
+// the ORIGINAL planner's session ID, so get_session_progress / list_linked_*
+// called on the fork return empty. Pointing the prompt at the original
+// session's ID keeps the merge-verification step meaningful on the fork path
+// (the fork's repo-scoped MCP token authorizes reads of the original
+// session in the same repo).
+func waveWrapUpForkPromptSuffix(sourceID string) string {
+	return fmt.Sprintf("\n\nNote: this session is a fork of the original planner session %s, which is closed. The wave's tasks, linked issues/PRs, and drafts are keyed to the original session (not this fork), so call `get_session_progress` with session_id %q — the original session — for the step-1 verification.", sourceID, sourceID)
+}
+
 // maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
 // CAS-verified queued/solving/in_review → done transitions in
 // markTaskDoneForIssue and markTaskDoneForPR and on the draft → abandoned
@@ -300,7 +313,9 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		log.Printf("wave wrap-up: created fork %s of closed planner %s; delivering wrap-up prompt to the fork", fork.SessionID, id)
 		// The fork is active with a live sandbox: the active-state delivery
 		// path (internal dispatch + daemon-wait retry loop) applies as-is.
-		s.deliverWaveWrapUp(wctx, fork.SessionID, fork, prompt)
+		// The fork prompt points get_session_progress at the ORIGINAL session
+		// (the fork's linkage/tasks are empty; see waveWrapUpForkPromptSuffix).
+		s.deliverWaveWrapUp(wctx, fork.SessionID, fork, prompt+waveWrapUpForkPromptSuffix(id))
 	}()
 }
 
@@ -404,8 +419,10 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 			// The fork is active with a live sandbox: the active-state
 			// delivery path applies. The fork's meta carries ForkedFrom, so a
 			// close of the fork itself lands in the no-refork branch above —
-			// the recursion here is bounded to one level.
-			s.deliverWaveWrapUp(ctx, fork.SessionID, fork, prompt)
+			// the recursion here is bounded to one level. The prompt points
+			// get_session_progress at the ORIGINAL session (the fork's linkage
+			// and tasks are empty; see waveWrapUpForkPromptSuffix).
+			s.deliverWaveWrapUp(ctx, fork.SessionID, fork, prompt+waveWrapUpForkPromptSuffix(id))
 			return
 		}
 		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {
