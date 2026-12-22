@@ -175,6 +175,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if [ "${REF_TYPE}" = "tag" ]; then
             ver="${REF_NAME#v}"
             app_ver="${ver}"
@@ -182,8 +183,21 @@ jobs:
             ver="0.0.0-sha-${SHA:0:7}"
             app_ver="latest"
           fi
+          tgz="/tmp/charts/k8s-agents-${ver}.tgz"
           helm package charts/k8s-agents --version "${ver}" --app-version "${app_ver}" -d /tmp/charts
-          helm push "/tmp/charts/k8s-agents-${ver}.tgz" "oci://${REGISTRY}/${IMAGE_OWNER}/charts"
+          attempt=1
+          max_attempts=5
+          backoff=2
+          until helm push "${tgz}" "oci://${REGISTRY}/${IMAGE_OWNER}/charts"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::helm push failed for ${tgz} after ${max_attempts} attempts"
+              exit 1
+            fi
+            echo "::warning::helm push failed for ${tgz} (attempt ${attempt}/${max_attempts}); retrying in ${backoff}s..."
+            sleep "$backoff"
+            attempt=$((attempt + 1))
+            backoff=$((backoff * 2))
+          done
 
   notify-deploy:
     name: Dispatch release to ops repo
