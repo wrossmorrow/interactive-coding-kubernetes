@@ -194,10 +194,22 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	// At-most-once guard: stamp WaveWrapUpAt BEFORE delivery under the
 	// guarded read-modify-write Update, so concurrent duplicate completion
 	// signals (webhook + poll overlap, late close signals) and any later
-	// transition find the stamp already set and skip. A closed or automated
-	// row that raced in since the snapshot is refused here too.
+	// transition find the stamp already set and skip. An automated row that
+	// raced in since the snapshot is refused here too; a planner CLOSED in
+	// the window between the snapshot load and this guarded Update is
+	// recorded (racedClosed) so the caller can route the wrap-up through
+	// the closed-fork path instead of silently dropping it — the done
+	// transition already fired, so no later completion signal will arrive.
+	var racedClosed bool
 	stamped, err := s.state.Update(ctx, plannerID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status == sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+		if existing == nil {
+			return nil, nil
+		}
+		if existing.WaveWrapUpAt != "" || existing.SessionKind.IsAutomated() {
+			return nil, nil
+		}
+		if existing.Status == sessions.StatusClosed {
+			racedClosed = true
 			return nil, nil
 		}
 		existing.WaveWrapUpAt = time.Now().UTC().Format(time.RFC3339)
@@ -208,6 +220,14 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 		return
 	}
 	if stamped == nil {
+		if racedClosed {
+			// Closed between the snapshot and the stamp: take the same
+			// closed-fork path the snapshot-time closed case uses (its own
+			// guarded stamp keeps this at-most-once under repeats).
+			log.Printf("wave wrap-up: planner %s closed between snapshot and stamp; routing wrap-up through the closed-fork path", plannerID)
+			s.waveWrapUpClosedFork(ctx, plannerID, meta, tasks)
+			return
+		}
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", plannerID)
 		return
 	}

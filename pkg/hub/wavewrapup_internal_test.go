@@ -498,6 +498,77 @@ func TestWaveWrapAtMostOnceUnderDuplicateSignals(t *testing.T) {
 	}
 }
 
+// closeRaceStateStore simulates the close race (issue #780 review): the
+// first Update on the target session flips it to closed in the store
+// BEFORE delegating, so the guarded stamp fn observes a planner that was
+// closed in the window between maybeWaveWrapUp's snapshot load and its
+// guarded Update.
+type closeRaceStateStore struct {
+	state.SessionStateStore
+	once sync.Once
+	id   string
+}
+
+func (s *closeRaceStateStore) Update(ctx context.Context, id string, fn func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	s.once.Do(func() {
+		if id != s.id {
+			return
+		}
+		m, err := s.SessionStateStore.Get(ctx, id)
+		if err != nil {
+			return
+		}
+		m.Status = sessions.StatusClosed
+		_ = s.SessionStateStore.Save(ctx, m)
+	})
+	return s.SessionStateStore.Update(ctx, id, fn)
+}
+
+// TestWaveWrapCloseRaceRoutesThroughFork: a planner closed in the window
+// between the snapshot load and the guarded stamp Update must NOT have its
+// wrap-up silently dropped — the hook routes it through the same closed-fork
+// path (stamp on the original, fork, deliver to the fork), because the done
+// transition already fired and no later completion signal will arrive.
+func TestWaveWrapCloseRaceRoutesThroughFork(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-crace-1", 1, state.TaskStatusSolving)
+	// The planner closes between the snapshot load and the guarded stamp.
+	srv.state = &closeRaceStateStore{SessionStateStore: srv.state, id: "sess-wave"}
+
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want 1 (close race must fork, not drop the wrap-up)", n)
+	}
+	spec := sp.spawnSpecs()[0]
+	if spec.SessionID == "sess-wave" {
+		t.Fatal("close race must spawn a fresh fork session, not re-spawn the closed planner")
+	}
+	if spec.SessionKind != sessions.KindPlanner {
+		t.Fatalf("fork spawn spec kind = %q, want planner", spec.SessionKind)
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+	}
+	orig := loadWaveMeta(t, srv)
+	if orig.Status != sessions.StatusClosed {
+		t.Fatalf("original status = %q, want closed (untouched)", orig.Status)
+	}
+	if orig.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty on the original session after the close-race fork")
+	}
+	fork, err := srv.state.Get(ctx, spec.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fork.ForkedFrom != "sess-wave" || fork.SessionKind != sessions.KindPlanner || fork.Status != sessions.StatusActive {
+		t.Fatalf("fork meta = (forked_from=%q, kind=%q, status=%q), want (sess-wave, planner, active)", fork.ForkedFrom, fork.SessionKind, fork.Status)
+	}
+}
+
 // TestWaveWrapConcurrentCompletionSignalsStampOnce: two goroutines racing
 // the hook on the same completed wave (webhook + poll overlap) deliver the
 // prompt exactly once — the state.Update stamp is the guard.

@@ -2714,8 +2714,11 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 // LocalSpawner stays the k8s proxy). The fork preserves the source's
 // SessionKind — a planner fork stays KindPlanner end-to-end (planner sandbox
 // prompt, planner draft tools) — and inherits the source's Slack thread
-// mapping so the fork's events thread onto the same root message. Interactive
-// sources keep the pre-#780 KindInteractive behavior.
+// mapping so the fork's events thread onto the same root message. The fork
+// also gets the derived credentials its preserved kind requires (the same
+// issuance the create and rejoin paths perform): a planner fork gets the
+// derived per-session MCP bearer, an analyst fork a read-only analyst token.
+// Interactive sources keep the pre-#780 KindInteractive behavior.
 func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOptions, author string) (*sessions.Metadata, error) {
 	srcMeta, err := s.loadMetadata(ctx, srcID)
 	if err != nil {
@@ -2864,6 +2867,20 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 	}
 
 	tok := s.tokens.Issue(newID)
+	// Issue the preserved kind's derived credentials, mirroring the create
+	// and rejoin paths (issue #780 review): the spawners only inject
+	// SESSION_HUB_MCP_URL/TOKEN when McpToken is set and the analyst URL/TOKEN
+	// when AnalystToken is set, and /mcp accepts only the derived per-session
+	// bearer (its SessionOwnerID gates the draft write tools). Without these
+	// a fork would keep the kind but lose the tools the kind exists for.
+	var analystTok string
+	if kind == sessions.KindAnalyst {
+		analystTok = s.tokens.IssueAnalyst(newID)
+	}
+	var mcpTok string
+	if kind == sessions.KindPlanner {
+		mcpTok = s.issuePlannerMCPToken(newID, meta.Repo)
+	}
 	if _, err := s.spawner.Spawn(ctx, SpawnSpec{
 		SessionID:     newID,
 		SessionName:   meta.SessionName,
@@ -2876,6 +2893,8 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		Model:         modelID,
 		HubURL:        s.hubBaseURL,
 		HubToken:      tok,
+		AnalystToken:  analystTok,
+		McpToken:      mcpTok,
 		ThinkingLevel: thinkingLevel,
 	}); err != nil {
 		meta.Status = sessions.StatusPaused

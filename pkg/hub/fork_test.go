@@ -509,6 +509,100 @@ func TestForkSessionPreservesSourceKind(t *testing.T) {
 	}
 }
 
+// TestForkSessionIssuesKindCredentials verifies that the fork core issues
+// the derived credentials the preserved kind requires, mirroring the create
+// and rejoin paths (issue #780 review): a planner fork gets the derived
+// per-session MCP bearer (verified against the fork's own session ID + repo
+// scope, so the sandbox's SESSION_HUB_MCP_TOKEN authenticates on /mcp and
+// the draft write tools' SessionOwnerID gate resolves), an analyst fork gets
+// a read-only analyst token, and an interactive fork gets neither.
+func TestForkSessionIssuesKindCredentials(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-creds-planner",
+		SessionName: "plan-src",
+		SessionKind: sessions.KindPlanner,
+		Status:      sessions.StatusClosed,
+		Repo:        "O/R",
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-creds-analyst",
+		SessionName: "analyst-src",
+		SessionKind: sessions.KindAnalyst,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/r",
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-fork-creds-int",
+		SessionName: "int-src",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusClosed,
+		Repo:        "o/r",
+		Toolchain:   "golang",
+		Size:        sessions.SizeSmall,
+	})
+	sp := &forkRecordingSpawner{}
+	srv := NewServer(Config{
+		Store:           store,
+		Spawner:         sp,
+		TokenSigningKey: []byte("fork-creds-test-signing-key-32b+"),
+	})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	for _, src := range []string{"sess-fork-creds-planner", "sess-fork-creds-analyst", "sess-fork-creds-int"} {
+		resp := postJSONRaw(t, ts.URL+"/api/sessions/"+src+"/fork", map[string]any{})
+		if resp.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("fork of %s status = %d: %s", src, resp.StatusCode, string(b))
+		}
+		_ = resp.Body.Close()
+	}
+	specs := sp.lastSpecs(t)
+	if len(specs) != 3 {
+		t.Fatalf("spawner spawns = %d, want 3", len(specs))
+	}
+
+	// Planner fork: the derived per-session MCP bearer, pinned to the FORK's
+	// session ID and the source's (lowercased) repo.
+	planner := specs[0]
+	if planner.AnalystToken != "" {
+		t.Fatalf("planner-fork analyst token = %q, want empty", planner.AnalystToken)
+	}
+	if planner.McpToken == "" {
+		t.Fatal("planner-fork spawn spec has no McpToken; the fork would have no /mcp credentials")
+	}
+	if gotID, gotRepo, ok := srv.tokens.VerifyMCPToken(planner.McpToken); !ok || gotID != planner.SessionID || gotRepo != "o/r" {
+		t.Fatalf("planner-fork MCP token verify = (%q, %q, ok=%v), want (%q, o/r, true)", gotID, gotRepo, ok, planner.SessionID)
+	}
+
+	// Analyst fork: the read-only analyst token, no MCP bearer.
+	analyst := specs[1]
+	if analyst.AnalystToken == "" {
+		t.Fatal("analyst-fork spawn spec has no AnalystToken")
+	}
+	if !srv.tokens.VerifyAnalyst(analyst.AnalystToken) {
+		t.Fatal("analyst-fork analyst token does not verify")
+	}
+	if analyst.McpToken != "" {
+		t.Fatalf("analyst-fork McpToken = %q, want empty", analyst.McpToken)
+	}
+
+	// Interactive fork: neither credential.
+	interactive := specs[2]
+	if interactive.AnalystToken != "" || interactive.McpToken != "" {
+		t.Fatalf("interactive-fork credentials = analyst %q / mcp %q, want both empty", interactive.AnalystToken, interactive.McpToken)
+	}
+}
+
 // TestForkSessionInheritsSlackThreadMapping verifies that a fork copies the
 // source's ThreadStore (session key → channel, thread_ts) mapping so the
 // fork's events thread onto the source's original root (issue #780).
