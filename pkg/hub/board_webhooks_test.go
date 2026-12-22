@@ -820,6 +820,51 @@ func TestBoardWebhookWorkflowRunKeepsSiblingRuns(t *testing.T) {
 	e.assertNoSpawns(t)
 }
 
+// TestBoardWebhookCheckRunKeepsSiblingRuns verifies the in-place replace in
+// webhookCheckRun keeps the other checks' cached runs on the same head SHA:
+// an updated build delivery replaces only the build entry, so a lint verdict
+// already cached survives instead of being silently dropped (which would let
+// aggregatePushRuns-style verdicts lose its conclusion until the next poll).
+// Twin of TestBoardWebhookWorkflowRunKeepsSiblingRuns for the check_run path.
+func TestBoardWebhookCheckRunKeepsSiblingRuns(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", wbPRBody(52, ""))
+	post := func(id int, name, status, conclusion string) {
+		e.post(t, "check_run", `{"check_run":{"id":`+itoa(id)+`,"name":"`+name+`","status":"`+status+`","conclusion":"`+conclusion+`","head_sha":"h52"},`+
+			`"repository":{"full_name":"o/r"}}`)
+	}
+	post(100, "build", "completed", "success")
+	post(101, "lint", "completed", "failure")
+
+	// A newer build delivery replaces the build entry in place; the lint
+	// entry after it must survive.
+	post(102, "build", "in_progress", "")
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Checks) != 2 {
+		t.Fatalf("sibling check dropped on in-place replace: cached checks = %+v", env.Checks)
+	}
+	var build, lint *hub.CheckRunInfo
+	for i := range env.Checks {
+		switch env.Checks[i].Name {
+		case "build":
+			build = &env.Checks[i]
+		case "lint":
+			lint = &env.Checks[i]
+		}
+	}
+	if build == nil || build.Id != 102 || build.Status != "in_progress" {
+		t.Fatalf("build check not replaced in place: %+v", build)
+	}
+	if lint == nil || lint.Id != 101 || lint.Status != "completed" || lint.Conclusion != "failure" {
+		t.Fatalf("lint sibling check lost or altered: %+v", lint)
+	}
+
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
 // TestBoardWebhookTagEvent drives a create (tag push) event end-to-end:
 // exactly one FetchTags call (async, off-request), LatestTags updates, and
 // the board broadcasts once tags land.
