@@ -65,8 +65,8 @@ import (
 // "needs-attention,egress_denied,deployment_updated"). needs-attention and
 // closed are predicates on session_updated events (the session status must
 // match); egress_denied, deployment_updated, pr_opened, pr_review, pr_merged,
-// issue_created, solve_started, planner_turn_end, and release_created gate
-// whole event types.
+// issue_created, solve_started, planner_turn_end, release_created, and
+// wave_wrapup gate whole event types.
 const (
 	FilterNeedsAttention    = "needs-attention"
 	FilterClosed            = "closed"
@@ -79,6 +79,7 @@ const (
 	FilterSolveStarted      = "solve_started"
 	FilterPlannerTurnEnd    = "planner_turn_end"
 	FilterReleaseCreated    = "release_created"
+	FilterWaveWrapUp        = "wave_wrapup"
 	DefaultDedupCooldown    = 10 * time.Minute
 	DefaultDeliverTimeout   = 10 * time.Second
 	DefaultRetryBaseDelay   = 1 * time.Second
@@ -91,6 +92,19 @@ const (
 	maxDedupKeys                 = 4096
 	maxLoggedBodyBytes     int64 = 4 << 10
 )
+
+// DefaultFilterTokens is the recognized filter-token set. An empty
+// configuration enables every token here, and cmd/session-hub builds the
+// shipped --notify-filters fallback from this same list, so the production
+// default allowlist cannot drift from the empty-config behavior (issue #845
+// review: wave_wrapup was missing from the flag default and silently never
+// posted in default installs). Do not add filter constants without appending
+// them here as well.
+var DefaultFilterTokens = []string{
+	FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated,
+	FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated,
+	FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated, FilterWaveWrapUp,
+}
 
 // notifyRepoPattern mirrors pkg/hub boardRepoPattern: an "owner/name" repo
 // slug safe to interpolate into a github.com URL (the hub is GitHub-only).
@@ -138,8 +152,8 @@ type Config struct {
 	// Filters is the comma-separated allowlist ("needs-attention",
 	// "closed", "egress_denied", "deployment_updated", "pr_opened",
 	// "pr_review", "pr_merged", "issue_created", "solve_started",
-	// "planner_turn_end", "release_created"). Empty = all recognized
-	// filters; unrecognized tokens are ignored (logged).
+	// "planner_turn_end", "release_created", "wave_wrapup"). Empty = all
+	// recognized filters; unrecognized tokens are ignored (logged).
 	Filters string
 	// PublicURL is the hub public base URL (SESSION_PUBLIC_URL); when set,
 	// session events carry a deep link to the hub session view.
@@ -381,7 +395,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated} {
+		for _, tok := range DefaultFilterTokens {
 			f[tok] = true
 		}
 		return f
@@ -392,7 +406,7 @@ func parseFilters(raw string) map[string]bool {
 			continue
 		}
 		switch tok {
-		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated:
+		case FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated, FilterWaveWrapUp:
 			f[tok] = true
 		default:
 			log.Printf("notify: ignoring unrecognized filter %q", tok)
@@ -562,6 +576,17 @@ type fields struct {
 	// release_created fields (issue #685)
 	releaseTag string // release tag_name
 	releaseURL string // release html_url
+
+	// wave_wrapup fields (issue #845)
+	waveTasks []waveTaskFact // terminal tasks of the wrapped-up wave (status + repo-qualified ref)
+}
+
+// waveTaskFact is one terminal task fact of a wave_wrapup payload
+// (issue #845): the task's terminal status and its repo-qualified ref as
+// stamped by the hub.
+type waveTaskFact struct {
+	status string
+	ref    string
 }
 
 // handle processes one event: the leader gate first, then root-summary
@@ -909,6 +934,15 @@ func threadKey(ev events.Event, f fields) string {
 		if f.sessionID != "" {
 			return f.sessionID
 		}
+	case "wave_wrapup":
+		// Thread under the planner session key (issue #845): the close-out
+		// replies into the /plan thread the wave belongs to. On the
+		// closed-fork delivery path the envelope session id is the ORIGINAL
+		// planner id, which already carries the thread mapping (issue #780
+		// fork thread inheritance), so both paths land in the same thread.
+		if f.sessionID != "" {
+			return f.sessionID
+		}
 	}
 	return ""
 }
@@ -1240,6 +1274,38 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			summary:   p.Summary,
 			fullText:  p.FullText,
 			verdict:   strings.TrimSpace(p.Verdict),
+		}
+		f.link = n.sessionLink(f.sessionID)
+		return f, true
+	case "wave_wrapup":
+		if !n.filters[FilterWaveWrapUp] {
+			return fields{}, false
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+			Repo      string `json:"repo"`
+			Tasks     []struct {
+				Status string `json:"status"`
+				Ref    string `json:"ref"`
+			} `json:"tasks"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			return fields{}, false
+		}
+		// The hub-owned wave close-out (issue #845): the session id is the
+		// ORIGINAL planner id on both delivery paths (the fork inherits the
+		// thread mapping), and the refs are already repo-qualified and
+		// length-bounded by the publisher; they still get the escape-then-
+		// cap treatment at render time like every other dynamic segment.
+		f := fields{
+			repo:      firstNonEmpty(p.Repo, ev.Repo),
+			sessionID: firstNonEmpty(p.SessionID, ev.SessionID),
+		}
+		for _, t := range p.Tasks {
+			f.waveTasks = append(f.waveTasks, waveTaskFact{
+				status: strings.TrimSpace(t.Status),
+				ref:    strings.TrimSpace(t.Ref),
+			})
 		}
 		f.link = n.sessionLink(f.sessionID)
 		return f, true
@@ -2110,6 +2176,44 @@ func compactStatusLine(eventType string, f fields) (string, bool) {
 				parts = append(parts, fmt.Sprintf("Issue #%d", f.issueNumber))
 			}
 		}
+	case "wave_wrapup":
+		// Hub-owned wave close-out (issue #845): a deterministic tally
+		// line — terminal counts plus repo-qualified task/PR refs — with
+		// the trailing <link|Open session> deep link appended by the
+		// shared tail below. One message per wave: no LLM digest, no
+		// draft fan-out.
+		label = "Wave wrap-up"
+		done, abandoned := 0, 0
+		var refs []string
+		for _, t := range f.waveTasks {
+			switch t.status {
+			case "done":
+				done++
+			case "abandoned":
+				abandoned++
+			}
+			// Refs are hub-constructed but travel through the event log
+			// (and a future hub version could enrich them); the same
+			// escape-then-cap treatment as every other dynamic segment
+			// keeps an escaper-dense or oversized value from forging
+			// mrkdwn or pushing the section past Slack's limits.
+			if r := oneLine(slackEscape(t.ref), 64); r != "" {
+				refs = append(refs, r)
+			}
+		}
+		noun := "tasks"
+		if len(f.waveTasks) == 1 {
+			noun = "task"
+		}
+		parts = append(parts, fmt.Sprintf("\u2705 all %d %s landed (%d done, %d abandoned)", len(f.waveTasks), noun, done, abandoned))
+		// Cap the ref list so a large wave stays bounded; the "+N more"
+		// suffix keeps the hidden count visible rather than silent.
+		const maxWaveRefs = 10
+		if more := len(refs) - maxWaveRefs; more > 0 {
+			refs = refs[:maxWaveRefs]
+			parts = append(parts, fmt.Sprintf("(+%d more)", more))
+		}
+		parts = append(parts, refs...)
 	default:
 		return "", false
 	}

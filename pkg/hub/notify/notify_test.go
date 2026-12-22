@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4519,5 +4520,224 @@ func TestSlackUserIDPatternAndMentionTriggered(t *testing.T) {
 		if got := mentionTriggered(tc.eventType, tc.f); got != tc.want {
 			t.Errorf("mentionTriggered(%q, %+v) = %v, want %v", tc.eventType, tc.f, got, tc.want)
 		}
+	}
+}
+
+// ---------- wave_wrapup events (issue #845) ----------
+
+// waveWrapUpPayload builds a wave_wrapup payload for the planner session
+// s-wave: tasks are (status, ref) pairs in wave order.
+func waveWrapUpPayload(t *testing.T, tasks [][2]string) json.RawMessage {
+	t.Helper()
+	ts := make([]map[string]any, 0, len(tasks))
+	for _, task := range tasks {
+		ts = append(ts, map[string]any{"status": task[0], "ref": task[1]})
+	}
+	b, err := json.Marshal(map[string]any{
+		"session_id": "s-wave",
+		"repo":       "o/r",
+		"wrapped_at": "2026-01-01T00:00:00Z",
+		"tasks":      ts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestWaveWrapUpCompactLineGolden pins the issue #845 target format: the
+// deterministic one-line tally with the terminal counts, the repo-qualified
+// task/PR refs, and the trailing Open session deep link inline (a single
+// mrkdwn section whose text fallback equals the line).
+func TestWaveWrapUpCompactLineGolden(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "wave_wrapup", func(c *Config) {
+		c.PublicURL = "https://pub.example.com"
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, log, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: waveWrapUpPayload(t, [][2]string{
+			{"done", "o/r#1"}, {"done", "o/r#2"}, {"abandoned", "o/r"},
+		})})
+
+	bodies := rec.waitForPosts(t, 1)
+	want := "*Wave wrap-up:* \u2705 all 3 tasks landed (2 done, 1 abandoned) o/r#1 o/r#2 o/r <https://pub.example.com/#s/s-wave|Open session>"
+	var p struct {
+		Text   string `json:"text"`
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) != 1 ||
+		p.Blocks[0].Type != "section" || p.Blocks[0].Text.Type != "mrkdwn" {
+		t.Fatalf("body is not a single-section Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	if got := p.Blocks[0].Text.Text; got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+	if p.Text != want {
+		t.Errorf("text fallback = %q, want %q", p.Text, want)
+	}
+}
+
+// TestWaveWrapUpCompactLineEscapingAndCap: task refs are dynamic values
+// carried through the event log — escaper-dense refs are escaped BEFORE the
+// per-ref cap, and a wave larger than the ref cap renders the first ten refs
+// plus a visible "+N more" suffix.
+func TestWaveWrapUpCompactLineEscapingAndCap(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "wave_wrapup")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	tasks := [][2]string{{"done", "<b>&x</b>"}}
+	for i := range 11 {
+		tasks = append(tasks, [2]string{"done", "o/r#" + strconv.Itoa(i+1)})
+	}
+	mustPublish(t, ctx, log, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: waveWrapUpPayload(t, tasks)})
+
+	bodies := rec.waitForPosts(t, 1)
+	// Decode the rendered line (raw JSON escapes & as \u0026, so assert on
+	// the decoded section text, not the wire bytes).
+	var p struct {
+		Blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &p); err != nil || len(p.Blocks) != 1 {
+		t.Fatalf("body is not a Block Kit payload: %v (%s)", err, bodies[0])
+	}
+	line := p.Blocks[0].Text.Text
+	// Escaping: no raw mrkdwn link syntax survives from a ref.
+	if strings.Contains(line, "<b>") {
+		t.Errorf("ref not escaped: %s", line)
+	}
+	if !strings.Contains(line, "&lt;b&gt;&amp;x&lt;/b&gt;") {
+		t.Errorf("escaped ref missing: %s", line)
+	}
+	// Cap: 12 tasks → 10 refs shown + "(+2 more)".
+	if !strings.Contains(line, "(+2 more)") {
+		t.Errorf("ref cap suffix missing: %s", line)
+	}
+	if strings.Contains(line, "o/r#12") {
+		t.Errorf("ref past the cap leaked into the line: %s", line)
+	}
+	if !strings.Contains(line, "all 12 tasks landed (12 done, 0 abandoned)") {
+		t.Errorf("tally missing: %s", line)
+	}
+}
+
+// TestWaveWrapUpFilterGating: wave_wrapup posts only when the filter is
+// enabled (explicit token or the empty-filters default set); unparseable
+// payloads are dropped.
+func TestWaveWrapUpFilterGating(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Filter list without wave_wrapup: silent.
+	recOff, tsOff := newRecorder(t)
+	newTestNotifier(t, log, tsOff.URL, "needs-attention,pr_opened").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: waveWrapUpPayload(t, [][2]string{{"done", "o/r#1"}})})
+	recOff.expectQuiet(t)
+
+	// Explicit wave_wrapup: posts.
+	recOn, tsOn := newRecorder(t)
+	newTestNotifier(t, log, tsOn.URL, "wave_wrapup").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: waveWrapUpPayload(t, [][2]string{{"done", "o/r#1"}})})
+	recOn.waitForPosts(t, 1)
+
+	// Empty filters enable wave_wrapup too (default set after upgrade).
+	recAll, tsAll := newRecorder(t)
+	newTestNotifier(t, log, tsAll.URL, "").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: waveWrapUpPayload(t, [][2]string{{"done", "o/r#1"}})})
+	recAll.waitForPosts(t, 1)
+
+	// Unparseable payload: dropped.
+	recBad, tsBad := newRecorder(t)
+	newTestNotifier(t, log, tsBad.URL, "wave_wrapup").Start(ctx)
+	mustPublish(t, ctx, log, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: json.RawMessage(`{"tasks":`)})
+	recBad.expectQuiet(t)
+}
+
+// TestParseFiltersDefaultSet pins the shipped default allowlist (issue #845
+// review): parseFilters("") — and thus the flag default in cmd/session-hub,
+// which is built from the same DefaultFilterTokens list — must enable every
+// recognized filter, including wave_wrapup. If a future token is added to
+// the notifier but not to DefaultFilterTokens, this test fails.
+func TestParseFiltersDefaultSet(t *testing.T) {
+	want := []string{
+		FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated,
+		FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated,
+		FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated, FilterWaveWrapUp,
+	}
+	f := parseFilters("")
+	for _, tok := range want {
+		if !f[tok] {
+			t.Errorf("empty-config filter set missing %q (default installs would silently skip it)", tok)
+		}
+	}
+	for tok := range f {
+		found := false
+		for _, w := range want {
+			if tok == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("unexpected token %q in the default filter set", tok)
+		}
+	}
+	// The explicit full-list form must behave identically to the empty
+	// config (the form cmd/session-hub passes as its flag fallback).
+	explicit := parseFilters(strings.Join(DefaultFilterTokens, ","))
+	for tok := range f {
+		if !explicit[tok] {
+			t.Errorf("explicit DefaultFilterTokens list missing %q; the shipped --notify-filters fallback would not enable it", tok)
+		}
+	}
+}
+
+// TestWaveWrapUpThreadsUnderPlannerSessionKey: the close-out replies into
+// the planner session's recorded thread (the /plan root), so the wave's
+// completion signal lands in the conversation the wave belongs to.
+func TestWaveWrapUpThreadsUnderPlannerSessionKey(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	n := newTestNotifier(t, evtLog, srv.URL, "wave_wrapup", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Seed the planner's /plan thread mapping (slackbot owns that root).
+	if err := store.Put(context.Background(), "s-wave", "C1", "222.0001", ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "wave_wrapup", Repo: "o/r", SessionID: "s-wave",
+		Payload: waveWrapUpPayload(t, [][2]string{{"done", "o/r#1"}})})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != "222.0001" {
+		t.Fatalf("wave_wrapup thread_ts = (%q, %v), want (\"222.0001\", true) — the planner's /plan thread", ts, ok)
 	}
 }
