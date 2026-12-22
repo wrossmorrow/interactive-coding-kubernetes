@@ -173,11 +173,23 @@ func (w *TaskWatcher) resolveJobTaskID(ctx context.Context, repo, headBranch str
 	return task.ID, true
 }
 
+// runAttemptLookup maps sessions.Metadata.RunAttempt to the attempt argument
+// of JobStore.LookupByExternalRef: the session's exact attempt (>= 1) when
+// known, otherwise 0 so the lookup falls back to the run's latest attempt
+// (fail-open for sessions archived before run_attempt existed).
+func runAttemptLookup(meta *sessions.Metadata) int {
+	if meta == nil || meta.RunAttempt < 1 {
+		return 0
+	}
+	return meta.RunAttempt
+}
+
 // enrichArchivedSessionJob stamps the workflow-run job row for an archived
 // session (issue #794): when the session's run_id matches a JobStore row
-// (github_actions, latest attempt — sessions.Metadata carries no run_attempt
-// yet), the session linkage (SessionID, TaskID) and the bottom-line verdict
-// (Conclusion, Summary) are recorded on the matching Job. Best-effort and
+// (github_actions, the session's exact run_attempt when known, otherwise the
+// latest attempt — see runAttemptLookup), the session linkage (SessionID,
+// TaskID) and the bottom-line verdict (Conclusion, Summary) are recorded on
+// the matching Job. Best-effort and
 // fail-open: a nil store, a missing run id/repo, or no matching row leave
 // the archive path unchanged; stored values are only filled when empty. A
 // verdict (meta.Verdict) is authoritative against later webhook conclusions;
@@ -192,7 +204,7 @@ func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Me
 	if runID == "" || repo == "" {
 		return
 	}
-	job, err := s.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), repo, runID, 0)
+	job, err := s.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), repo, runID, runAttemptLookup(meta))
 	if err != nil {
 		if !errors.Is(err, state.ErrJobNotFound) {
 			log.Printf("job ingest: lookup job for session %s run %s: %v", meta.SessionID, runID, err)

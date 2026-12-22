@@ -353,6 +353,31 @@ func TestArchiveEnrichesJobRow(t *testing.T) {
 			t.Fatalf("job Status = %q, want the untouched running status", job.Status)
 		}
 	})
+	t.Run("exact attempt enrichment when run_attempt is set", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		seedJob(t, jobs, "987654321", 1)
+		latest := seedJob(t, jobs, "987654321", 2)
+		srv := hub.NewServer(hub.Config{
+			Store:            newStore(t),
+			ArchiveSinkToken: "sink-token",
+			Jobs:             jobs,
+		})
+		// The archive names attempt 1: enrichment must stamp the attempt-1
+		// row even though an attempt-2 (latest) row exists.
+		postArchive(t, srv, map[string]any{"run_attempt": 1})
+		ctx := context.Background()
+		first, err := jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.SessionID != "ar-review-1234" || first.Conclusion != "REQUEST_CHANGES" {
+			t.Fatalf("attempt-1 job session/conclusion = %q/%q, want ar-review-1234/REQUEST_CHANGES", first.SessionID, first.Conclusion)
+		}
+		if latest.SessionID != "" || latest.Conclusion != "" {
+			t.Fatalf("attempt-2 job stamped with session/conclusion %q/%q, want empty", latest.SessionID, latest.Conclusion)
+		}
+	})
 	t.Run("failure derivation without verdict", func(t *testing.T) {
 		t.Parallel()
 		jobs := state.NewMemoryJobStore()

@@ -141,7 +141,9 @@ type rerunRunState struct {
 }
 
 // jobStoreRunState resolves the run's status, conclusion, and attempt count
-// from the JobStore's latest attempt of (github_actions, repo, runID), so a
+// from the JobStore's row for (github_actions, repo, runID) — the session's
+// exact run_attempt when known, otherwise the latest attempt (see
+// runAttemptLookup) — so a
 // configured hub skips the GitHub REST run lookup entirely. It reports false
 // when the JobStore is unconfigured, the row is absent, the store errors, or
 // the row is still non-terminal — every miss falls open to the REST path (the
@@ -150,7 +152,7 @@ func (s *Server) jobStoreRunState(ctx context.Context, meta *sessions.Metadata) 
 	if s.jobs == nil {
 		return rerunRunState{}, false
 	}
-	job, err := s.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), meta.Repo, meta.RunID, 0)
+	job, err := s.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), meta.Repo, meta.RunID, runAttemptLookup(meta))
 	if err != nil {
 		if !errors.Is(err, state.ErrJobNotFound) {
 			log.Printf("auto-rerun: %s: JobStore lookup failed: %v; falling back to REST", meta.SessionID, err)
