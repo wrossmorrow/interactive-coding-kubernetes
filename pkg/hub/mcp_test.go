@@ -2657,3 +2657,138 @@ func TestMCPGetReleaseStatusNilStoresFailOpen(t *testing.T) {
 		t.Errorf("unexpected response shape: %s", txt)
 	}
 }
+
+// TestMCPGetReleaseStatusTrimToFit pins the trim-to-fit pass of
+// get_release_status (review feedback on #851): oversized job
+// summary/error rows are capped per row (mcpMaxSummaryField), and when
+// the aggregate still crosses the 16KB envelope cap the response sheds
+// trailing deployment rows then trailing job rows with
+// deployments_truncated/jobs_truncated flags instead of hard-erroring
+// (get_session_progress precedent).
+func TestMCPGetReleaseStatusTrimToFit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("job summary and error are capped per row", func(t *testing.T) {
+		t.Parallel()
+		store := newStore(t)
+		spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+		const (
+			tokRepo = "mcp_release_status_jobcap_token_secret"
+			repoA   = "wrossmorrow/release-status-jobcap"
+		)
+		jobs := state.NewMemoryJobStore()
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, Kind: state.JobKindRelease, Status: state.JobStatusSucceeded,
+			Conclusion: "success", CreatedAt: base, UpdatedAt: base,
+			Summary: strings.Repeat("y", 8192), Error: strings.Repeat("e", 8192),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		srv := hub.NewServer(hub.Config{
+			Store: store, Spawner: spawner, Jobs: jobs,
+			MCPTokens: []hub.MCPToken{{ID: "jobcap-ro", Token: tokRepo, Repos: []string{repoA}}},
+		})
+		txt, isErr := decodeMCPToolText(t, mcpPost(t, srv.Routes(), tokRepo, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "get_release_status",
+				"arguments": map[string]any{"repo": repoA, "tag": "v1.0.0"},
+			},
+		}))
+		if isErr {
+			t.Fatalf("get_release_status (job cap) unexpected error: %s", txt)
+		}
+		var resp struct {
+			Jobs []struct {
+				Summary string `json:"summary"`
+				Error   string `json:"error"`
+			} `json:"jobs"`
+		}
+		if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+			t.Fatalf("unmarshal get_release_status (job cap): %v; text=%s", err, txt)
+		}
+		if len(resp.Jobs) != 1 {
+			t.Fatalf("want 1 job row, got %d: %s", len(resp.Jobs), txt)
+		}
+		// truncateUTF8 caps at mcpMaxSummaryField (2048) plus the ellipsis (3 bytes).
+		for name, field := range map[string]string{"summary": resp.Jobs[0].Summary, "error": resp.Jobs[0].Error} {
+			if len(field) > 2048+3 {
+				t.Errorf("job %s not capped per row: %d bytes", name, len(field))
+			}
+			if !strings.HasSuffix(field, "…") {
+				t.Errorf("job %s not truncated (no ellipsis suffix): %d bytes", name, len(field))
+			}
+		}
+	})
+
+	t.Run("deployments and jobs shed trailing rows instead of hard-erroring", func(t *testing.T) {
+		t.Parallel()
+		store := newStore(t)
+		spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+		const (
+			tokRepo = "mcp_release_status_trim_token_secret"
+			repoA   = "wrossmorrow/release-status-trim"
+		)
+		jobs := state.NewMemoryJobStore()
+		deps, err := state.NewFileDeploymentStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		// 8 deployments matching the tag with ~2KB run URLs: the aggregate
+		// crosses the 16KB cap, so the trim loop must shed trailing rows.
+		for i := 0; i < 8; i++ {
+			env := fmt.Sprintf("env%d", i)
+			doc, _ := json.Marshal(hub.DeploymentRecord{
+				Repo: repoA, Tag: "v1.0.0", Environment: env, Status: hub.DeploymentStatusVerified,
+				RunURL:    "https://github.com/runs/" + env + "/" + strings.Repeat("r", 2048),
+				UpdatedAt: base.Format(time.RFC3339),
+			})
+			if err := deps.Save(ctx, repoA, "v1.0.0", env, doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, Kind: state.JobKindRelease, Status: state.JobStatusSucceeded,
+			Conclusion: "success", CreatedAt: base, UpdatedAt: base,
+			Summary: strings.Repeat("s", 4096),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		srv := hub.NewServer(hub.Config{
+			Store: store, Spawner: spawner, Jobs: jobs, DeploymentStore: deps,
+			MCPTokens: []hub.MCPToken{{ID: "trim-ro", Token: tokRepo, Repos: []string{repoA}}},
+		})
+		txt, isErr := decodeMCPToolText(t, mcpPost(t, srv.Routes(), tokRepo, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "get_release_status",
+				"arguments": map[string]any{"repo": repoA, "tag": "v1.0.0"},
+			},
+		}))
+		if isErr {
+			t.Fatalf("get_release_status (trim) unexpected error: %s", txt)
+		}
+		if len(txt) > 16*1024 {
+			t.Errorf("response %d bytes exceeds the 16KB envelope cap", len(txt))
+		}
+		var resp struct {
+			Jobs                 []map[string]any `json:"jobs"`
+			JobsTruncated        bool             `json:"jobs_truncated"`
+			Deployments          []map[string]any `json:"deployments"`
+			DeploymentsTruncated bool             `json:"deployments_truncated"`
+		}
+		if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+			t.Fatalf("unmarshal get_release_status (trim): %v; text=%s", err, txt)
+		}
+		if len(resp.Deployments) >= 8 && len(resp.Jobs) >= 1 ||
+			!resp.DeploymentsTruncated && !resp.JobsTruncated {
+			t.Fatalf("oversized payload (8x2KB deployments + 4KB job summary) must shed rows under the cap: deployments=%d jobs=%d", len(resp.Deployments), len(resp.Jobs))
+		}
+		if len(resp.Jobs) > 0 && len(resp.Jobs[0]["summary"].(string)) > 2048+3 {
+			t.Errorf("surviving job summary not capped per row: %s", txt)
+		}
+	})
+}

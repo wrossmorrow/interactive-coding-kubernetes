@@ -570,7 +570,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_release_status",
-			"description": "Read-only release-artifact status for a repository tag, from hub-owned state only (zero GitHub REST calls). jobs: JobStore rows of kind release/deploy/ci for the repo, newest-first, when the JobStore is configured — Job rows carry no tag column (only workflow/URL/head SHA), so jobs are repo+kind+cutoff scoped, not tag-matched; an optional RFC3339 since cutoff filters on created_at (the jobs key is omitted fail-open when the JobStore is unconfigured or no rows match). deployments: post-release deployment records whose tag or version equals the requested tag, when the DeploymentStore is configured, each with its live workload overlay (namespace/kind/name/health/ready_replicas/desired_replicas) when a WorkloadSource observes the workload; the key is omitted fail-open when the store is unconfigured. latest_tag: the newest known tag for the repo from the board cache, omitted when the tag source is unconfigured or the tag is unknown.",
+			"description": "Read-only release-artifact status for a repository tag, from hub-owned state only (zero GitHub REST calls). jobs: JobStore rows of kind release/deploy/ci for the repo, newest-first, when the JobStore is configured — Job rows carry no tag column (only workflow/URL/head SHA), so jobs are repo+kind+cutoff scoped, not tag-matched; an optional RFC3339 since cutoff filters on created_at (the jobs key is omitted fail-open when the JobStore is unconfigured or no rows match); per-row summary/error are capped. deployments: post-release deployment records whose tag or version equals the requested tag, when the DeploymentStore is configured, each with its live workload overlay (namespace/kind/name/health/ready_replicas/desired_replicas) when a WorkloadSource observes the workload; the key is omitted fail-open when the store is unconfigured. latest_tag: the newest known tag for the repo from the board cache, omitted when the tag source is unconfigured or the tag is unknown. The response trim-to-fits the byte envelope by shedding trailing deployment then job rows (jobs_truncated/deployments_truncated flags) instead of hard-erroring.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -944,12 +944,16 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 				if !since.IsZero() && j.CreatedAt.Before(since) {
 					continue
 				}
+				// Cap the free-text fields per row (mcpMaxSummaryField): Job.Error
+				// is uncapped in the store (it can carry err.Error() text), so
+				// without this a handful of rows could blow the response envelope
+				// before the trim-to-fit loop below ever sees them.
 				row := mcpReleaseJob{
 					Kind:       j.Kind,
 					Status:     j.Status,
 					Conclusion: j.Conclusion,
-					Error:      j.Error,
-					Summary:    j.Summary,
+					Error:      truncateUTF8(j.Error, mcpMaxSummaryField),
+					Summary:    truncateUTF8(j.Summary, mcpMaxSummaryField),
 				}
 				if j.ExternalRef != nil {
 					row.Workflow = j.ExternalRef.Workflow
@@ -1020,6 +1024,47 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 	// the repo's tag is unknown.
 	if latest, ok := s.LatestTag(args.Repo); ok {
 		out["latest_tag"] = latest
+	}
+
+	// Trim-to-fit (get_session_progress precedent): shed trailing rows until
+	// the response fits the mcpMaxResponseBytes envelope instead of letting
+	// mcpJSONResult hard-error the whole call. Deployments go first, then
+	// jobs, so the most query-relevant rows degrade last. A *_truncated flag
+	// is emitted whenever rows were shed but at least one row survives; when
+	// a listing is shed entirely its key is dropped (indistinguishable from
+	// the fail-open omission above).
+	jobsTruncated, deploymentsTruncated := false, false
+	for {
+		if b, err := json.Marshal(out); err == nil && len(b) <= mcpMaxResponseBytes {
+			break
+		}
+		if deps, ok := out["deployments"].([]mcpReleaseDeployment); ok && len(deps) > 0 {
+			deps = deps[:len(deps)-1]
+			deploymentsTruncated = true
+			if len(deps) == 0 {
+				delete(out, "deployments")
+			} else {
+				out["deployments"] = deps
+			}
+			continue
+		}
+		if jobList, ok := out["jobs"].([]mcpReleaseJob); ok && len(jobList) > 0 {
+			jobList = jobList[:len(jobList)-1]
+			jobsTruncated = true
+			if len(jobList) == 0 {
+				delete(out, "jobs")
+			} else {
+				out["jobs"] = jobList
+			}
+			continue
+		}
+		break
+	}
+	if jobList, ok := out["jobs"].([]mcpReleaseJob); ok && len(jobList) > 0 && jobsTruncated {
+		out["jobs_truncated"] = true
+	}
+	if deps, ok := out["deployments"].([]mcpReleaseDeployment); ok && len(deps) > 0 && deploymentsTruncated {
+		out["deployments_truncated"] = true
 	}
 
 	return mcpJSONResult(out)
