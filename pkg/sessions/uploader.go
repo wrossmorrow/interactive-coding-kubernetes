@@ -184,6 +184,73 @@ func (u *Uploader) AdjustOffset(sessionKey string, offset int64) {
 	}
 }
 
+// RebaseResumedPrefix repairs the store's canonical stream after a resumed
+// session's rehydration rewrite changed the local prefix length (the
+// RewriteSessionHeaderCWD + AdjustOffset resume path; root cause of the
+// stale-resumed-turn transcripts, issue #823). When the store already holds
+// a compacted.jsonl.gz base LONGER than the rehydrated local prefix, every
+// part the resumed run ships starts at a byte offset below the base length,
+// and ReadRawJSONL's "part offsets below the compacted length are shadowed
+// by the base" filter drops them — ReadTranscript then legitimately misses
+// the resumed run's new turns (the hub-side turn-end staleness guard of
+// issue #818 sees pre-resume text). Rebasing replaces the compacted base
+// with the rehydrated local prefix — the authoritative transcript from this
+// point on — and re-seeds the tracked offset/hash state to the prefix
+// length, so subsequent parts always start at offsets >= the new base
+// length and are always fetched. No-op (and no writes) when no compacted
+// object exists or the prefix is not shorter than it, because then the
+// resumed run's part offsets cannot collide with the stored stream. Errors
+// are returned to the caller, which logs and fails open (the resume must
+// never die on a repair failure).
+func (u *Uploader) RebaseResumedPrefix(ctx context.Context, sessionKey string) error {
+	if !u.Enabled() {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	st, ok := u.sessions[sessionKey]
+	if !ok || st.Path == "" {
+		return nil
+	}
+	compacted, err := u.store.Get(ctx, CompactedKey(sessionKey))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil // no compacted base: offset collision is impossible
+		}
+		return fmt.Errorf("read compacted base for %s: %w", sessionKey, err)
+	}
+	base, err := gunzipAll(compacted)
+	if err != nil {
+		return fmt.Errorf("gunzip compacted base for %s: %w", sessionKey, err)
+	}
+	data, err := os.ReadFile(st.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read session file %s: %w", st.Path, err)
+	}
+	if int64(len(data)) >= int64(len(base)) {
+		return nil // prefix not shorter than the base: no offset collision
+	}
+	gz, err := GzipBytes(data)
+	if err != nil {
+		return fmt.Errorf("gzip rehydrated prefix for %s: %w", sessionKey, err)
+	}
+	if err := u.store.Put(ctx, CompactedKey(sessionKey), gz, PartContentType); err != nil {
+		return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
+	}
+	st.LastOffset = int64(len(data))
+	st.hash = sha256.New()
+	st.hash.Write(data)
+	st.HashHex = hex.EncodeToString(st.hash.Sum(nil))
+	if st.Metadata != nil {
+		st.Metadata.LastOffset = st.LastOffset
+		st.Metadata.Hash = st.HashHex
+	}
+	return nil
+}
+
 // Start begins the periodic flush loop and returns a stop function.
 func (u *Uploader) Start(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)

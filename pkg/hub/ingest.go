@@ -525,7 +525,9 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 	//
 	// Staleness guard (issue #818): on resumed planner sessions the daemon's
 	// pre-flush can race pi's JSONL write (or the Uploader resume/compaction
-	// offset can skip the new turn's lines), so ReadTranscript may still hold
+	// offset can skip the new turn's lines — the resume-offset mechanism was
+	// confirmed and fixed in issue #823 via Uploader.RebaseResumedPrefix, but
+	// the guard stays as defense-in-depth), so ReadTranscript may still hold
 	// the PREVIOUS turn's assistant message. req.Summary is the live tail of
 	// the just-finished message (the daemon's capTurnSummary keeps the tail),
 	// so when it is non-empty the uncapped extracted text must end with it;

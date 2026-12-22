@@ -347,3 +347,121 @@ func TestModelConfigFromStateThinkingLevel(t *testing.T) {
 		}
 	}
 }
+
+// TestResumeRebaseShortenedPrefixAfterCompaction pins the root-cause fix for
+// the stale resumed-turn transcript (issue #823): when a resumed daemon
+// rehydrates the session file with a cwd rewrite that SHORTENS the prefix,
+// the resumed run's parts start at byte offsets below the stored
+// compacted.jsonl.gz length and ReadRawJSONL's shadow filter drops them, so
+// ReadTranscript legitimately missed the post-resume turns. RebaseResumedPrefix
+// (invoked from the resume path when the rewrite changed the length) replaces
+// the compacted base with the rehydrated prefix, so the new turns are always
+// fetched. The no-compaction variant pins that a store without a compacted
+// base has no offset collision: the rebase must be a no-op and the transcript
+// must stay fresh regardless.
+func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
+	const (
+		longCWD  = "/home/runner/_work/interactive-coding-kubernetes/interactive-coding-kubernetes"
+		newCWD   = "/work/repo"
+		turn1Msg = "turn one done"
+		turn2Msg = "turn two done"
+	)
+	messageLine := func(text string) string {
+		return `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"` + text + `"}]}}` + "\n"
+	}
+	latestAssistant := func(t *testing.T, msgs []map[string]any) string {
+		t.Helper()
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if role, _ := msgs[i]["role"].(string); role != "assistant" {
+				continue
+			}
+			blocks, _ := msgs[i]["content"].([]any)
+			var out string
+			for _, b := range blocks {
+				if bm, ok := b.(map[string]any); ok {
+					if txt, _ := bm["text"].(string); txt != "" {
+						out = txt
+					}
+				}
+			}
+			if out != "" {
+				return out
+			}
+		}
+		return ""
+	}
+
+	for _, composed := range []bool{false, true} {
+		name := "no-compaction"
+		if composed {
+			name = "compacted"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := writeFile(t, dir, testSessionID+".jsonl",
+				`{"type":"session","id":"`+testSessionID+`","cwd":"`+longCWD+`"}`+"\n"+messageLine(turn1Msg))
+
+			// First run: flush turn 1, then optionally compact (the close /
+			// archive paths write compacted.jsonl.gz).
+			u1 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+			ref := &Ref{SessionID: testSessionID, Path: path}
+			if _, err := u1.Flush(ctx, ref); err != nil {
+				t.Fatal(err)
+			}
+			if composed {
+				if err := ComposeSession(ctx, store, testSessionID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Rejoining daemon: rehydrate the local file with a cwd rewrite
+			// that shortens the prefix (mirrors cmd/pi-sessiond's resume).
+			raw, err := ReadRawJSONL(ctx, store, testSessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rewritten := RewriteSessionHeaderCWD(raw, newCWD)
+			if len(rewritten) >= len(raw) {
+				t.Fatalf("fixture must shorten the prefix: raw=%d rewritten=%d", len(raw), len(rewritten))
+			}
+			if err := os.WriteFile(path, rewritten, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			u2 := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+			if _, err := u2.Hydrate(ctx, testSessionID, path); err != nil {
+				t.Fatal(err)
+			}
+			u2.AdjustOffset(testSessionID, int64(len(rewritten)))
+			if err := u2.RebaseResumedPrefix(ctx, testSessionID); err != nil {
+				t.Fatal(err)
+			}
+			if !composed {
+				// No compacted base existed: the rebase must not invent one.
+				if _, err := store.Get(ctx, CompactedKey(testSessionID)); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("rebase without a compacted base must be a no-op, get err = %v", err)
+				}
+			}
+
+			// pi appends turn 2 on the resumed run; the daemon flushes it.
+			if err := os.WriteFile(path, append(append([]byte{}, rewritten...), []byte(messageLine(turn2Msg))...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := u2.Flush(ctx, ref); err != nil {
+				t.Fatal(err)
+			}
+
+			msgs, err := ReadTranscript(ctx, store, testSessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := latestAssistant(t, msgs); got != turn2Msg {
+				t.Fatalf("latest assistant text = %q, want the post-resume turn %q (transcript stale)", got, turn2Msg)
+			}
+		})
+	}
+}

@@ -163,6 +163,16 @@ func main() {
 			log.Printf("hydrate uploader warning: %v", err)
 		} else if rewrittenLen >= 0 {
 			uploader.AdjustOffset(sessionID, rewrittenLen)
+			// Issue #823: when the rehydration rewrite left the local prefix
+			// SHORTER than the stored compacted.jsonl.gz base, the resumed run's
+			// new parts would start at offsets ReadRawJSONL shadows as
+			// pre-compaction, silently dropping the post-resume turns from every
+			// store read. Rebase the compacted base to the rehydrated prefix so
+			// the new offsets are always fetched. Best-effort / fail-open like
+			// the rest of the resume path.
+			if err := uploader.RebaseResumedPrefix(ctx, sessionID); err != nil {
+				log.Printf("resume compacted-base rebase warning: %v", err)
+			}
 		}
 		cancel()
 	}
