@@ -14,8 +14,9 @@ package hub
 //   - grace (~60s): no "settled" verdict before GitHub has had a chance to
 //     fire the tag-triggered workflow_run webhooks;
 //   - fast-fail: the first observed release/deploy job in failed or
-//     cancelled (or a failed deployment record) delivers immediately —
-//     grace never blocks a fast-fail once an observation exists;
+//     cancelled (or a failed/rolled-back deployment record) delivers
+//     immediately — grace never blocks a fast-fail once an observation
+//     exists;
 //   - settled: at least one release/deploy observation, all terminal, and
 //     no new/updated observation for the quiet window (so a chained
 //     workflow's later rows are not raced);
@@ -105,8 +106,8 @@ func (t releaseWatchTiming) withDefaults() releaseWatchTiming {
 
 // releaseWatchObservation is one hub-side fact about the cut: a ledger job
 // row or a deployment record. terminal reports that the fact will not change
-// any more, failed reports a hard failure (a failed/cancelled job or a
-// failed deployment record).
+// any more, failed reports a hard failure (a failed/cancelled job, or a
+// failed/rolled-back deployment record).
 type releaseWatchObservation struct {
 	Label     string
 	Terminal  bool
@@ -261,8 +262,15 @@ func (s *Server) watchRelease(w *releaseWatch) {
 		obs, err := s.releaseWatchObserve(ctx, w)
 		if err != nil {
 			// A store read failure must not wedge the watch: the next
-			// tick retries the same windows.
+			// tick retries the same windows, and past the timeout
+			// budget the watch still delivers TIMEOUT, so the loop
+			// provably terminates even when every read keeps
+			// failing.
 			log.Printf("release watch: observe %s@%s: %v", w.repo, w.tag, err)
+			if !time.Now().Before(w.cutAt.Add(w.timing.timeout)) {
+				s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout)
+				return
+			}
 		} else if decision := releaseWatchDecide(w, obs, time.Now()); decision.Done {
 			s.deliverReleaseWatch(ctx, w, decision.Outcome)
 			return
@@ -313,9 +321,11 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			}
 			updatedAt, _ := time.Parse(time.RFC3339, rec.UpdatedAt)
 			obs = append(obs, releaseWatchObservation{
-				Label:     "deploy/" + rec.Environment + "=" + rec.Status,
-				Terminal:  rec.Status != DeploymentStatusDeploying,
-				Failed:    rec.Status == DeploymentStatusFailed,
+				Label:    "deploy/" + rec.Environment + "=" + rec.Status,
+				Terminal: rec.Status != DeploymentStatusDeploying,
+				// rolled_back is the deploy system explicitly signaling
+				// failure: it fast-fails like any failed record.
+				Failed:    rec.Status == DeploymentStatusFailed || rec.Status == DeploymentStatusRolledBack,
 				UpdatedAt: updatedAt,
 			})
 		}

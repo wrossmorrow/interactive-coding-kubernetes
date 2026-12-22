@@ -8,11 +8,15 @@ package hub
 // (nothing terminal by the budget, which catches both a ghost-wedged run and
 // a silent zero-workflow miss). Delivery reuses the wave wrap-up's
 // split-topology-safe path (active → prompt, paused → resume-then-prompt,
-// closed → fork), the watch is at-most-once per (repo, tag), and the closed
-// path must not consume the wave wrap-up's WaveWrapUpAt guard.
+// closed → fork), the watch is at-most-once per (repo, tag), the closed
+// path must not consume the wave wrap-up's WaveWrapUpAt guard, a permanently
+// failing store read still terminates at the timeout bound, and a rolled_back
+// deployment record fast-fails.
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -449,4 +453,94 @@ func TestBuildReleaseVerifyPromptCarriesCutAndVerdict(t *testing.T) {
 			t.Errorf("prompt missing %q:\n%s", want, p)
 		}
 	}
+}
+
+// failingJobStore fails every ledger query, simulating a JobStore that is
+// misconfigured or unreachable for the process lifetime.
+type failingJobStore struct {
+	state.JobStore
+}
+
+func (failingJobStore) ListJobsByRepoKinds(ctx context.Context, repo string, kinds []state.JobKind, since time.Time, limit int) ([]state.Job, error) {
+	return nil, errors.New("store unavailable")
+}
+
+// TestReleaseWatchStoreFailureStillTimesOut: a store read that keeps
+// failing must not wedge the watch past its documented timeout bound — the
+// loop delivers TIMEOUT exactly once and terminates instead of polling and
+// logging forever.
+func TestReleaseWatchStoreFailureStillTimesOut(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.jobs = failingJobStore{}
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   time.Millisecond,
+		quiet:   time.Millisecond,
+		timeout: 20 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 TIMEOUT delivery under a permanently failing store read", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchRolledBackDeploymentFastFails: a rolled_back deployment
+// record is the deploy system explicitly signaling failure, so it must
+// fast-fail (FAILED hint) rather than settle with SETTLED. With the grace,
+// quiet, and timeout windows an hour out, the FAILED verdict is the only
+// path that could have fired.
+func TestReleaseWatchRolledBackDeploymentFastFails(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   time.Hour,
+		quiet:   time.Hour,
+		timeout: time.Hour,
+		poll:    time.Millisecond,
+	}
+	updatedAt := releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339)
+	doc, err := json.Marshal(DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         releaseWatchTag,
+		Environment: "production",
+		Status:      DeploymentStatusRolledBack,
+		UpdatedAt:   updatedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.deployments = &stubDeploymentStore{docs: []state.DeploymentRecordDoc{{
+		Repo:        releaseWatchRepo,
+		Tag:         releaseWatchTag,
+		Environment: "production",
+		Doc:         doc,
+	}}}
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (a rolled_back deployment must fast-fail past grace)", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeFailed) {
+		t.Fatalf("rolled-back prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeFailed, p)
+	}
+}
+
+// stubDeploymentStore serves a fixed record list for the release-watch
+// tests (only List is consulted).
+type stubDeploymentStore struct {
+	state.DeploymentStore
+	docs []state.DeploymentRecordDoc
+}
+
+func (s *stubDeploymentStore) List(ctx context.Context, repo string) ([]state.DeploymentRecordDoc, error) {
+	return s.docs, nil
 }
