@@ -113,6 +113,7 @@ type agentrunnerArchiveMetadata struct {
 	PRNumber        int                       `json:"pr_number,omitempty"`
 	IssueNumber     int                       `json:"issue_number,omitempty"`
 	RunID           string                    `json:"run_id,omitempty"`
+	RunAttempt      int                       `json:"run_attempt,omitempty"`
 	HeadSHA         string                    `json:"head_sha,omitempty"`
 	BaseRef         string                    `json:"base_ref,omitempty"`
 	Tag             string                    `json:"tag,omitempty"`
@@ -284,6 +285,7 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		PRNumber:      in.PRNumber,
 		IssueNumber:   issueNumber,
 		RunID:         in.RunID,
+		RunAttempt:    in.RunAttempt,
 		Tag:           in.Tag,
 		Mode:          in.Mode,
 		Output:        in.Output,

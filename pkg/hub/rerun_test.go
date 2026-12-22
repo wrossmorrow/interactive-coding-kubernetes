@@ -443,6 +443,44 @@ func TestAutoRerunJobStoreAttemptCap(t *testing.T) {
 	noAutoRerunRunLookup(t, gh)
 }
 
+// TestAutoRerunJobStoreBudgetUsesLatestAttempt: with exact-attempt matching
+// (issue #809), the rerun attempt budget must still come from the run's
+// *latest* attempt, not the session's own attempt: a re-finalized terminal
+// archive for an older attempt (run_attempt=1) against a run already at the
+// cap (attempt 2 failed) must not fire another rerun — the cap is run-level,
+// matching the REST path's budget semantics.
+func TestAutoRerunJobStoreBudgetUsesLatestAttempt(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	jobs := state.NewMemoryJobStore()
+	seedJobRow(t, jobs, state.JobStatusFailed, 1) // session's own attempt: under the cap
+	seedJobRow(t, jobs, state.JobStatusFailed, 2) // run's current attempt: at the cap
+	srv, store := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": "", "run_attempt": 1})
+	noAutoRerunRequest(t, gh)
+	noAutoRerunRunLookup(t, gh)
+	meta := readRerunStoredMetadata(t, store, rerunSessionID)
+	if meta.AutoRerunAt != "" {
+		t.Fatalf("unexpected AutoRerunAt claim past the run-level cap: %+v", meta)
+	}
+}
+
+// TestAutoRerunJobStoreVerdictUsesExactAttempt: the status/conclusion verdict
+// is read from the session's exact attempt row (issue #809): a cancelled
+// attempt-1 archive skips the rerun even when a later attempt row exists
+// below the cap.
+func TestAutoRerunJobStoreVerdictUsesExactAttempt(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	jobs := state.NewMemoryJobStore()
+	seedJobRow(t, jobs, state.JobStatusCancelled, 1) // the session's own attempt
+	seedJobRow(t, jobs, state.JobStatusFailed, 2)    // below the 3-attempt cap
+	srv, _ := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 3, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": "", "run_attempt": 1})
+	noAutoRerunRequest(t, gh)
+	noAutoRerunRunLookup(t, gh)
+}
+
 // TestAutoRerunJobStoreMissFallsBackToREST: with a configured JobStore that
 // has no row for the run (uncovered repo), the REST run lookup stays the
 // fail-open authority and the rerun fires from it.
