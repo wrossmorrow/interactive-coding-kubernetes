@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -570,7 +569,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_release_status",
-			"description": "Read-only release-artifact status for a repository tag, from hub-owned state only (zero GitHub REST calls). jobs: JobStore rows of kind release/deploy/ci for the repo, newest-first, when the JobStore is configured — Job rows carry no tag column (only workflow/URL/head SHA), so jobs are repo+kind+cutoff scoped, not tag-matched; an optional RFC3339 since cutoff filters on created_at (the jobs key is omitted fail-open when the JobStore is unconfigured or no rows match); per-row summary/error are capped. deployments: post-release deployment records whose tag or version equals the requested tag, when the DeploymentStore is configured, each with its live workload overlay (namespace/kind/name/health/ready_replicas/desired_replicas) when a WorkloadSource observes the workload; the key is omitted fail-open when the store is unconfigured. latest_tag: the newest known tag for the repo from the board cache, omitted when the tag source is unconfigured or the tag is unknown. The response trim-to-fits the byte envelope by shedding trailing deployment then job rows (jobs_truncated/deployments_truncated flags) instead of hard-erroring.",
+			"description": "Read-only release-artifact status for a repository tag, from hub-owned state only (zero GitHub REST calls). jobs: JobStore rows of kind release/deploy/ci for the repo, newest-first, when the JobStore is configured — Job rows carry no tag column (only workflow/URL/head SHA), so jobs are repo+kind+cutoff scoped, not tag-matched; the kind and optional RFC3339 since cutoff filter the query before the row limit (busy-repo release rows are never starved by rows of other kinds), and the jobs key is omitted fail-open when the JobStore is unconfigured or no rows match; per-row summary/error are capped. deployments: post-release deployment records whose tag or version equals the requested tag, when the DeploymentStore is configured, each with its live workload overlay (namespace/kind/name/health/ready_replicas/desired_replicas) when a WorkloadSource observes the workload; the key is omitted fail-open when the store is unconfigured. latest_tag: the newest known tag for the repo from the board cache, omitted when the tag source is unconfigured or the tag is unknown. The response trim-to-fits the byte envelope by shedding trailing deployment then job rows (jobs_truncated/deployments_truncated flags) instead of hard-erroring.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -579,7 +578,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 					"repo":  map[string]any{"type": "string", "description": "GitHub repository (owner/name)"},
 					"tag":   map[string]any{"type": "string", "description": "Release tag (e.g. v0.0.74)"},
 					"since": map[string]any{"type": "string", "description": "Optional RFC3339 cutoff: only job rows with created_at >= since are reported"},
-					"limit": map[string]any{"type": "integer", "default": mcpDefaultListLimit, "minimum": 1, "maximum": mcpMaxListLimit, "description": "Max job rows considered (clamped to 25)"},
+					"limit": map[string]any{"type": "integer", "default": mcpDefaultListLimit, "minimum": 1, "maximum": mcpMaxListLimit, "description": "Max release/deploy/ci job rows returned (the kind/since filters apply before the limit, so busy-repo release rows are never starved by rows of other kinds; clamped to 25)"},
 				},
 			},
 		},
@@ -877,7 +876,10 @@ type mcpReleaseDeployment struct {
 }
 
 // mcpReleaseKinds are the JobKinds a get_release_status jobs listing
-// reports: the release pipeline plus CI (a tag cut's check runs).
+// reports: the release pipeline plus CI (a tag cut's check runs). The
+// listing is queried through ListJobsByRepoKinds so the row limit applies
+// after this kind filter (busy-repo release rows are never starved by
+// newer solve/review/fix rows of the same repo).
 var mcpReleaseKinds = []state.JobKind{state.JobKindRelease, state.JobKindDeploy, state.JobKindCI}
 
 // mcpGetReleaseStatus answers the read-only get_release_status tool
@@ -927,23 +929,19 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 
 	out := map[string]any{"repo": args.Repo, "tag": args.Tag}
 
-	// jobs: repo+kind+cutoff scoped (Job rows carry no tag column).
-	// Omitted fail-open when the JobStore is nil (unconfigured local/dev
-	// mode), the store read fails (logged), or no row survives the
-	// kind/cutoff filters.
+	// jobs: repo+kind+cutoff scoped (Job rows carry no tag column). The
+	// kind/cutoff filters and the row limit are applied by the store query
+	// (ListJobsByRepoKinds), so release rows are never starved out by newer
+	// rows of other kinds. Omitted fail-open when the JobStore is nil
+	// (unconfigured local/dev mode), the store read fails (logged), or no
+	// row matches the kind/cutoff filters.
 	if s.jobs != nil {
-		rows, err := s.jobs.ListJobsByRepo(ctx, args.Repo, args.Limit)
+		rows, err := s.jobs.ListJobsByRepoKinds(ctx, args.Repo, mcpReleaseKinds, since, args.Limit)
 		if err != nil {
 			log.Printf("mcp: get_release_status list jobs for %s: %v", args.Repo, err)
 		} else {
 			jobs := make([]mcpReleaseJob, 0, len(rows))
 			for _, j := range rows {
-				if !slices.Contains(mcpReleaseKinds, j.Kind) {
-					continue
-				}
-				if !since.IsZero() && j.CreatedAt.Before(since) {
-					continue
-				}
 				// Cap the free-text fields per row (mcpMaxSummaryField): Job.Error
 				// is uncapped in the store (it can carry err.Error() text), so
 				// without this a handful of rows could blow the response envelope

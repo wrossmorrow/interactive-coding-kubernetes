@@ -2613,6 +2613,43 @@ func TestMCPGetReleaseStatus(t *testing.T) {
 	if !isErr {
 		t.Fatal("invalid since must fail closed")
 	}
+
+	// 6. Busy-repo starvation guard (review feedback on #851): the kind
+	// filter applies BEFORE the row limit, so release rows must still be
+	// reported when the repo's newest rows are all non-release kinds (the
+	// old ListJobsByRepo-then-filter path dropped them from the window on a
+	// repo busy enough to push them past the newest-limit rows).
+	for i := 0; i < 30; i++ {
+		seedJob(fmt.Sprintf("81%02d", i), state.JobKindSolve, state.JobStatusSucceeded,
+			base.Add(6*time.Hour), ".github/workflows/agent-solve-issue.yml")
+	}
+	txt, isErr = call(6, map[string]any{"repo": repoA, "tag": "v1.2.3"})
+	if isErr {
+		t.Fatalf("get_release_status (busy repo) unexpected error: %s", txt)
+	}
+	var busy struct {
+		Jobs []struct {
+			Kind string `json:"kind"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal([]byte(txt), &busy); err != nil {
+		t.Fatalf("unmarshal get_release_status (busy repo): %v; text=%s", err, txt)
+	}
+	if len(busy.Jobs) != 3 {
+		t.Fatalf("busy repo must still report the release/ci/deploy rows, got %d job rows: %s", len(busy.Jobs), txt)
+	}
+	kindsSeen := map[string]bool{}
+	for _, j := range busy.Jobs {
+		kindsSeen[j.Kind] = true
+	}
+	for _, want := range []string{"release", "deploy", "ci"} {
+		if !kindsSeen[want] {
+			t.Errorf("busy repo response missing %s job row: %s", want, txt)
+		}
+	}
+	if kindsSeen["solve"] {
+		t.Errorf("busy repo response must not report solve rows: %s", txt)
+	}
 }
 
 // TestMCPGetReleaseStatusNilStoresFailOpen pins the fail-open omission of

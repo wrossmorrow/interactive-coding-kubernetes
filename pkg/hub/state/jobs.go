@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -266,6 +267,14 @@ type JobStore interface {
 	// created_at DESC (ties by id DESC). limit must be positive (the list
 	// is bounded by design); a non-positive limit is an error.
 	ListJobsByRepo(ctx context.Context, repo string, limit int) ([]Job, error)
+	// ListJobsByRepoKinds returns copies of up to limit jobs of repo whose
+	// kind is one of kinds, ordered created_at DESC (ties by id DESC),
+	// further narrowed to created_at >= since when since is non-zero.
+	// Unlike ListJobsByRepo the limit is applied AFTER the kind (and
+	// cutoff) filters, so kind-scoped audit callers are never starved of
+	// their rows by newer rows of other kinds in a busy repo. kinds must be
+	// non-empty and limit must be positive; either violation is an error.
+	ListJobsByRepoKinds(ctx context.Context, repo string, kinds []JobKind, since time.Time, limit int) ([]Job, error)
 	// ListJobsQueuedOlderThan returns copies of up to limit jobs still in
 	// JobStatusQueued whose updated_at is strictly before cutoff, ordered
 	// updated_at ASC (ties by id ASC) — stalest first. It is the scan the
@@ -621,6 +630,35 @@ func (s *MemoryJobStore) ListJobsByRepo(_ context.Context, repo string, limit in
 		if j.Repo == repo {
 			out = append(out, copyJob(j))
 		}
+	}
+	sortJobsByCreatedDesc(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListJobsByRepoKinds implements JobStore: repo+kind scoped, bounded by
+// limit AFTER the filters (see the interface doc), created_at DESC (ties by
+// id DESC).
+func (s *MemoryJobStore) ListJobsByRepoKinds(_ context.Context, repo string, kinds []JobKind, since time.Time, limit int) ([]Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("state: ListJobsByRepoKinds requires a positive limit, got %d", limit)
+	}
+	if len(kinds) == 0 {
+		return nil, errors.New("state: ListJobsByRepoKinds requires at least one kind")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Job, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		if j.Repo != repo || !slices.Contains(kinds, j.Kind) {
+			continue
+		}
+		if !since.IsZero() && j.CreatedAt.Before(since) {
+			continue
+		}
+		out = append(out, copyJob(j))
 	}
 	sortJobsByCreatedDesc(out)
 	if len(out) > limit {
@@ -1110,6 +1148,51 @@ func (s *PostgresJobStore) ListJobsByRepo(ctx context.Context, repo string, limi
 		return nil, fmt.Errorf("state: ListJobsByRepo requires a positive limit, got %d", limit)
 	}
 	rows, err := s.pool.Query(ctx, listJobsByRepoSQL, repo, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobs(rows)
+}
+
+// listJobsByRepoKindsSQL serves ListJobsByRepoKinds without a cutoff:
+// repo+kind scoped, created_at DESC (ties by id DESC), bounded by limit
+// AFTER the filters; served by the idx_jobs_repo_created index.
+const listJobsByRepoKindsSQL = `SELECT ` + jobSelectCols + ` FROM jobs
+WHERE repo = $1 AND kind = ANY($2)
+ORDER BY created_at DESC, id DESC
+LIMIT $3`
+
+// listJobsByRepoKindsSinceSQL is the cutoff variant of
+// listJobsByRepoKindsSQL: only rows with created_at >= $3.
+const listJobsByRepoKindsSinceSQL = `SELECT ` + jobSelectCols + ` FROM jobs
+WHERE repo = $1 AND kind = ANY($2) AND created_at >= $3
+ORDER BY created_at DESC, id DESC
+LIMIT $4`
+
+// ListJobsByRepoKinds implements JobStore: the kind/cutoff variant of
+// ListJobsByRepo whose limit applies after the filters (the memory store
+// mirrors the same semantics).
+func (s *PostgresJobStore) ListJobsByRepoKinds(ctx context.Context, repo string, kinds []JobKind, since time.Time, limit int) ([]Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("state: ListJobsByRepoKinds requires a positive limit, got %d", limit)
+	}
+	if len(kinds) == 0 {
+		return nil, errors.New("state: ListJobsByRepoKinds requires at least one kind")
+	}
+	kindsArgs := make([]string, len(kinds))
+	for i, k := range kinds {
+		kindsArgs[i] = string(k)
+	}
+	if since.IsZero() {
+		rows, err := s.pool.Query(ctx, listJobsByRepoKindsSQL, repo, kindsArgs, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanJobs(rows)
+	}
+	rows, err := s.pool.Query(ctx, listJobsByRepoKindsSinceSQL, repo, kindsArgs, since, limit)
 	if err != nil {
 		return nil, err
 	}
