@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -459,6 +460,19 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 				log.Printf("WARNING: turn-end audit verdict record failed for session %s: %v", id, uerr)
 			} else if updated != nil {
 				s.broadcastSessionUpdate(updated)
+				// Wave wrap-up gate re-check (issue #779 review): the hook
+				// otherwise only re-enters on task done/abandon transitions, so
+				// an audit whose follow-ups ALL reach terminal BEFORE this HOLD
+				// verdict is recorded would forfeit its close-out forever (no
+				// later completion signal fires). Re-evaluating the gate here
+				// takes the wrap-up in that completion-before-verdict race;
+				// maybeWaveWrapUp is flag-gated and its at-most-once WaveWrapUpAt
+				// stamp keeps the re-entry idempotent (a fork's task list is
+				// empty — tasks stay keyed to the original — so this is a no-op
+				// there).
+				if verdict == "HOLD" {
+					s.maybeWaveWrapUp(r.Context(), &state.Task{PlannerSessionID: id})
+				}
 			}
 			// Fork propagation (issue #779 review): a closed audit routes its
 			// wrap-up through an in-process fork, so the fresh close-out verdict

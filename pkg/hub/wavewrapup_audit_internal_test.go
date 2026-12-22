@@ -12,6 +12,9 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +198,99 @@ func TestAuditWaveWrapClosedForkKeepsAuditRootThread(t *testing.T) {
 	if orig.WaveWrapUpAt == "" {
 		t.Fatal("WaveWrapUpAt is empty on the original audit session")
 	}
+}
+
+// postTurnEndSignal drives the daemon turn-end signal (POST
+// /internal/sessions/{id}/turn-end) against the fixture server with a
+// freshly issued daemon token, so tests can exercise the ingest verdict
+// record path in-process.
+func postTurnEndSignal(t *testing.T, srv *Server, id, summary string) {
+	t.Helper()
+	tok := srv.tokens.Issue(id)
+	b, err := json.Marshal(map[string]string{"type": "turn_end", "summary": summary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/internal/sessions/"+id+"/turn-end", strings.NewReader(string(b)))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	// Route through a mux so the handler sees the {id} path value (httptest
+	// requests carry no routing context of their own).
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/sessions/{id}/turn-end", srv.handleInternalTurnEnd)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("turn-end status = %d, want 200", w.Code)
+	}
+}
+
+// TestAuditWaveWrapVerdictRecordedAfterCompletionRechecksGate covers the
+// issue #779 review edge: if EVERY follow-up the HOLD audit authored
+// reaches terminal BEFORE the audit's verdict turn-end records HOLD, the
+// done transition skips the verdict gate (verdictless) and no later
+// completion signal would ever fire — the close-out would be permanently
+// forfeited. Recording the verdict at turn end must re-evaluate the gate
+// and take the wrap-up; a READY verdict record must not.
+func TestAuditWaveWrapVerdictRecordedAfterCompletionRechecksGate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("HOLD record after completion fires the close-out", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+		// Verdictless audit: the done transition below must NOT fire the hook.
+		markAuditWaveFixture(t, srv, "")
+		seedWaveTask(t, tasks, "task-vr-1", 1, state.TaskStatusSolving)
+		srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+		waitWaveWrapUps(t, srv)
+		if n := daemon.promptCount(); n != 0 {
+			t.Fatalf("daemon prompts = %d, want 0 for a verdictless audit", n)
+		}
+
+		// The audit's turn end records HOLD after the wave already completed:
+		// the verdict path re-evaluates the gate and delivers the close-out.
+		postTurnEndSignal(t, srv, "sess-wave", "Audit complete.\n\n## Final verdict: **HOLD**\n")
+		if got := loadWaveMeta(t, srv).Verdict; got != "HOLD" {
+			t.Fatalf("recorded verdict = %q, want HOLD", got)
+		}
+		waitWaveWrapUps(t, srv)
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want 1 (the verdict-record re-check fires the close-out)", n)
+		}
+		if p := daemon.lastPrompt(); !strings.Contains(p, "End your final message with a verdict line: `READY` or `HOLD`.") {
+			t.Errorf("re-check delivery must use the audit close-out prompt:\n%s", p)
+		}
+		if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt == "" {
+			t.Fatal("WaveWrapUpAt is empty after the verdict-record re-check")
+		}
+
+		// A repeated HOLD turn-end (e.g. a later turn of the same audit) is a
+		// no-op: the at-most-once stamp keeps the close-out single-delivery.
+		postTurnEndSignal(t, srv, "sess-wave", "Follow-up turn.\n\n## Final verdict: **HOLD**\n")
+		waitWaveWrapUps(t, srv)
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want 1 (the stamp keeps a repeated HOLD a no-op)", n)
+		}
+	})
+
+	t.Run("READY record after completion does not fire", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+		markAuditWaveFixture(t, srv, "")
+		seedWaveTask(t, tasks, "task-vr-2", 1, state.TaskStatusSolving)
+		srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+		waitWaveWrapUps(t, srv)
+
+		postTurnEndSignal(t, srv, "sess-wave", "Audit complete.\n\n## Final verdict: **READY**\n")
+		waitWaveWrapUps(t, srv)
+		if n := daemon.promptCount(); n != 0 {
+			t.Fatalf("daemon prompts = %d, want 0 for a READY-verdict audit", n)
+		}
+		if meta := loadWaveMeta(t, srv); meta.WaveWrapUpAt != "" {
+			t.Fatalf("WaveWrapUpAt = %q, want empty for a READY-verdict audit", meta.WaveWrapUpAt)
+		}
+	})
 }
 
 // TestBuildAuditWaveWrapUpPromptContent pins the audit close-out prompt:

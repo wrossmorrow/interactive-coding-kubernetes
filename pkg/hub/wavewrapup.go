@@ -25,7 +25,7 @@ package hub
 // #733, pkg/hub/taskunblock.go): gated on cfg.TasksWaveWrapUp
 // (--tasks-wave-wrap-up / SESSION_PLANNER_WAVE_WRAPUP, default off = zero
 // behavior change), runs hub-side only on the actual done/abandoned
-// transitions, and is best-effort — every failure logs and returns; nothing
+// transitions (plus the turn-end HOLD-verdict re-check for audits), and is best-effort — every failure logs and returns; nothing
 // here blocks the webhook/poll path.
 //
 // State-aware delivery for the two live completion states:
@@ -84,6 +84,12 @@ package hub
 // while the thread also maps the closed original, the ingest verdict-update
 // path propagates it onto the fork's ForkedFrom source (pkg/hub/ingest.go),
 // so slackbot's !release audit+READY gate never reads a stale HOLD verdict.
+// The verdict gate is otherwise only re-entered on task done/abandon
+// transitions; a HOLD verdict newly recorded at turn end (the completion-
+// before-verdict race, where every follow-up reached terminal while the
+// audit was still verdictless) also re-evaluates the gate via
+// handleInternalTurnEnd (pkg/hub/ingest.go), so the close-out is never
+// permanently forfeited.
 //
 // At-most-once: the hub stamps the hub-owned WaveWrapUpAt metadata field
 // (sessions.Metadata) under a state.Update transaction BEFORE delivery,
@@ -234,8 +240,10 @@ func waveWrapUpForkPromptSuffix(sourceID string) string {
 
 // maybeWaveWrapUp is the wave-completion hook (issue #778), called on the
 // CAS-verified queued/solving/in_review → done transitions in
-// markTaskDoneForIssue and markTaskDoneForPR and on the draft → abandoned
-// transition in mcpAbandonDraft: when the transition completes
+// markTaskDoneForIssue and markTaskDoneForPR, on the draft → abandoned
+// transition in mcpAbandonDraft, and (for a newly recorded HOLD audit
+// verdict, issue #779 review) from the turn-end verdict path in
+// handleInternalTurnEnd: when the transition completes
 // the planner's wave (waveComplete over TaskStore.ListTasks), it stamps the
 // at-most-once WaveWrapUpAt guard and delivers BuildWaveWrapUpPrompt to the
 // planner on a request-detached goroutine. No-op with the flag off
