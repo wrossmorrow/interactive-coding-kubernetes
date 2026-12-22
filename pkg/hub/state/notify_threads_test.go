@@ -473,7 +473,7 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 		t.Fatalf("LookupByThread = (%q, %v, %v), want (%q, true, nil)", key2, ok, err, key)
 	}
 	// Upsert on the same key overwrites (re-root refresh), never duplicates.
-	// The re-root with an empty creator clears the column (last-write-wins,
+	// The re-root with an empty creator keeps the stored creator (keep-old-on-empty,
 	// matching the memory store).
 	if err := s.Put(ctx, key, "C2", "333.444", ""); err != nil {
 		t.Fatal(err)
@@ -487,8 +487,8 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 		t.Fatalf("LookupByThread = (%q, %v, %v), want (%q, true, nil)", key2, ok, err, key)
 	}
 	channel, ts, creator, ok, err = s.Lookup(ctx, key)
-	if err != nil || !ok || channel != "C2" || ts != "333.444" || creator != "" {
-		t.Fatalf("Lookup after re-root = (%q, %q, %q, %v, %v), want (C2, 333.444, \"\", true, nil)", channel, ts, creator, ok, err)
+	if err != nil || !ok || channel != "C2" || ts != "333.444" || creator != "U786CREATOR" {
+		t.Fatalf("Lookup after re-root = (%q, %q, %q, %v, %v), want (C2, 333.444, \"U786CREATOR\", true, nil)", channel, ts, creator, ok, err)
 	}
 	var n int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM notify_threads WHERE thread_key = $1`, key).Scan(&n); err != nil {
