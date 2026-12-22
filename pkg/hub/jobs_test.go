@@ -274,6 +274,50 @@ func TestWebhookWorkflowRunJobKinds(t *testing.T) {
 	}
 }
 
+// TestWebhookWorkflowRunSkippedRuns covers the gated no-op handling
+// (issue #822): a completed/skipped delivery with no prior lifecycle
+// observation creates no Job row, while skipped/neutral completions of an
+// existing row end as the non-failure cancelled status (never failed).
+func TestWebhookWorkflowRunSkippedRuns(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+
+	// Gated no-op: a completed/skipped delivery for a run whose queued /
+	// in_progress deliveries were never ingested drops without a row.
+	postWorkflowRun(t, srv, workflowRunBody("completed", "skipped", 200, 1))
+	if all, err := jobs.ListJobsByRun(ctx, "github_actions", "o/r", "200"); err != nil || len(all) != 0 {
+		t.Fatalf("skipped no-op run created %d jobs (err %v), want 0", len(all), err)
+	}
+
+	// Existing queued placeholder + completed/neutral: the row ends as
+	// cancelled (non-failure), with the conclusion stamped.
+	postWorkflowRun(t, srv, workflowRunBody("requested", "", 201, 1))
+	postWorkflowRun(t, srv, workflowRunBody("completed", "neutral", 201, 1))
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "201", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusCancelled {
+		t.Fatalf("job after completed(neutral) = status %q, want cancelled", job.Status)
+	}
+	if job.Conclusion != "neutral" || job.EndedAt == nil {
+		t.Fatalf("job after completed(neutral): conclusion %q ended %v, want neutral/stamped", job.Conclusion, job.EndedAt)
+	}
+
+	// Existing row + completed/skipped: same non-failure terminal, never failed.
+	postWorkflowRun(t, srv, workflowRunBody("in_progress", "", 202, 1))
+	postWorkflowRun(t, srv, workflowRunBody("completed", "skipped", 202, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "202", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusCancelled || job.Conclusion != "skipped" {
+		t.Fatalf("job after completed(skipped) = status %q conclusion %q, want cancelled/skipped", job.Status, job.Conclusion)
+	}
+}
+
 // TestWebhookWorkflowRunJobFailOpen verifies the nil-JobStore path: the
 // delivery is acknowledged 200 and nothing else changes (local DirStore /
 // dev mode).

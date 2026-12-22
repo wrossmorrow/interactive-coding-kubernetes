@@ -60,6 +60,9 @@ func TestWorkflowRunJobStatus(t *testing.T) {
 		{"in_progress", "", "", state.JobStatusRunning, true},
 		{"completed", "completed", "success", state.JobStatusSucceeded, true},
 		{"completed", "completed", "cancelled", state.JobStatusCancelled, true},
+		// skipped/neutral are non-failure no-op completions (issue #822).
+		{"completed", "completed", "skipped", state.JobStatusCancelled, true},
+		{"completed", "completed", "neutral", state.JobStatusCancelled, true},
 		{"completed", "completed", "failure", state.JobStatusFailed, true},
 		{"completed", "completed", "timed_out", state.JobStatusFailed, true},
 		{"completed", "completed", "", state.JobStatusFailed, true},

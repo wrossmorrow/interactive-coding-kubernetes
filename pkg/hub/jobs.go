@@ -47,6 +47,21 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	if attempt < 1 {
 		attempt = 1 // GitHub always sends run_attempt; defend against absent
 	}
+	// A gated no-op run — GitHub completes an `if:`-gated workflow in under
+	// a second with conclusion "skipped" (issue #822) — never did any work:
+	// when no earlier lifecycle delivery was ingested for this natural key,
+	// drop the delivery instead of creating a noise row. When a row already
+	// exists (a queued placeholder or an earlier in_progress delivery), the
+	// skipped completion upserts as cancelled (the non-failure terminal
+	// status workflowRunJobStatus maps skipped to), never failed.
+	if status == state.JobStatusCancelled && strings.EqualFold(strings.TrimSpace(wr.Conclusion), "skipped") {
+		if _, lerr := w.hub.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), repo, strconv.FormatInt(wr.ID, 10), attempt); lerr != nil {
+			if errors.Is(lerr, state.ErrJobNotFound) {
+				return
+			}
+			log.Printf("job ingest: lookup workflow run %s run %d attempt %d: %v", repo, wr.ID, attempt, lerr)
+		}
+	}
 	now := time.Now().UTC()
 	workflow := strings.TrimSpace(wr.Path)
 	if workflow == "" {
