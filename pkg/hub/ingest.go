@@ -460,6 +460,29 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 			} else if updated != nil {
 				s.broadcastSessionUpdate(updated)
 			}
+			// Fork propagation (issue #779 review): a closed audit routes its
+			// wrap-up through an in-process fork, so the fresh close-out verdict
+			// lands on the FORK while the Slack root thread also maps the closed
+			// original audit session (slackbot !release resolves either key).
+			// Propagate the parsed verdict onto the fork's ForkedFrom source so
+			// the thread's audit verdict is never stale. Best-effort: an absent
+			// source (already archived) or a failed write logs and skips.
+			if srcID := strings.TrimSpace(meta.ForkedFrom); srcID != "" {
+				var srcUpdated *sessions.Metadata
+				if _, suerr := s.state.Update(r.Context(), srcID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+					if existing == nil || existing.Verdict == verdict {
+						return nil, nil
+					}
+					existing.Verdict = verdict
+					existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+					srcUpdated = existing
+					return existing, nil
+				}); suerr != nil {
+					log.Printf("WARNING: turn-end audit verdict propagation to fork source %s failed: %v", srcID, suerr)
+				} else if srcUpdated != nil {
+					s.broadcastSessionUpdate(srcUpdated)
+				}
+			}
 		}
 	}
 	// Enrichment (issue #641): pi-sessiond flushes the transcript before

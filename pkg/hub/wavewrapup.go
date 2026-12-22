@@ -80,7 +80,10 @@ package hub
 // authoritative. A closed HOLD audit still routes through the closed-fork
 // path (the fork keeps the audit name prefix and the audit root's Slack
 // thread mapping, so the issue #665 AuditRootText chat.update refresh keys
-// on the same root).
+// on the same root). Because the fresh close-out verdict lands on the fork
+// while the thread also maps the closed original, the ingest verdict-update
+// path propagates it onto the fork's ForkedFrom source (pkg/hub/ingest.go),
+// so slackbot's !release audit+READY gate never reads a stale HOLD verdict.
 //
 // At-most-once: the hub stamps the hub-owned WaveWrapUpAt metadata field
 // (sessions.Metadata) under a state.Update transaction BEFORE delivery,
