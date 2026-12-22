@@ -555,7 +555,8 @@ func TestBoardWebhookWorkflowRunEvent(t *testing.T) {
 // in_progress → completed) must advance the cached run via the
 // boardRunProgresses guard instead of being dropped by the CreatedAt-only
 // stale check, while out-of-order earlier-stage deliveries never regress a
-// cached completed run and genuinely older distinct runs are still discarded.
+// cached completed run, genuinely older distinct runs are still discarded,
+// and a strictly-newer distinct re-run supersedes the completed verdict.
 func TestBoardWebhookWorkflowRunProgression(t *testing.T) {
 	t.Parallel()
 	e := newBoardWebhookEnv(t)
@@ -632,6 +633,81 @@ func TestBoardWebhookWorkflowRunProgression(t *testing.T) {
 		`"repository":{"full_name":"o/r"}}`)
 	if runs := cachedRuns(t); len(runs) != 1 || runs[0].HTMLURL != url || runs[0].Status != "completed" {
 		t.Fatalf("older distinct run replaced cached run: cached runs = %+v", runs)
+	}
+
+	// A strictly-newer DISTINCT run (re-run: new id/html_url/created_at)
+	// delivered while queued/in_progress must supersede the cached
+	// completed verdict instead of being pinned by the completed-never-
+	// regresses rule, and its own completed delivery then completes the
+	// same-run progression.
+	e.post(t, "workflow_run", `{"workflow_run":{"id":556,"name":"CI","event":"push",`+
+		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"in_progress",`+
+		`"html_url":"http://x/run/556","created_at":"2026-01-01T02:06:00Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "in_progress" || runs[0].HTMLURL != "http://x/run/556" {
+		t.Fatalf("re-run in_progress dropped behind cached completed run: cached runs = %+v", runs)
+	}
+	if pr := mainBuild(t); pr.MainBuild == nil || pr.MainBuild.Status != "in_progress" {
+		t.Fatalf("board kept stale completed verdict during re-run: main_build = %+v", pr.MainBuild)
+	}
+	e.post(t, "workflow_run", `{"workflow_run":{"id":556,"name":"CI","event":"push",`+
+		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"completed","conclusion":"failure",`+
+		`"html_url":"http://x/run/556","created_at":"2026-01-01T02:06:00Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+	if runs := cachedRuns(t); len(runs) != 1 || runs[0].Status != "completed" || runs[0].Conclusion != "failure" {
+		t.Fatalf("re-run completed delivery did not finalize: cached runs = %+v", runs)
+	}
+
+	e.assertNoFetcherCalls(t)
+	e.assertNoSpawns(t)
+}
+
+// TestBoardWebhookWorkflowRunKeepsSiblingRuns verifies the in-place replace
+// keeps the other workflows' cached runs on the same merge SHA: a CI
+// delivery replaces only the CI entry, so a Lint verdict already cached
+// survives instead of being silently dropped (which would let
+// aggregatePushRuns decide the merge verdict without it until the next
+// poll).
+func TestBoardWebhookWorkflowRunKeepsSiblingRuns(t *testing.T) {
+	t.Parallel()
+	e := newBoardWebhookEnv(t)
+	e.seedPRSession(t)
+	e.post(t, "pull_request", `{"action":"closed","pull_request":{"number":52,"title":"Merged thing","state":"closed",`+
+		`"merged":true,"merged_at":"2026-01-01T02:00:00Z","merge_commit_sha":"m52",`+
+		`"base":{"ref":"main"},"head":{"ref":"bot/issue-52","sha":"h52"}},"repository":{"full_name":"o/r"}}`)
+	post := func(name, path, url string) {
+		e.post(t, "workflow_run", `{"workflow_run":{"id":555,"name":"`+name+`","event":"push",`+
+			`"path":"`+path+`","head_sha":"m52","status":"completed","conclusion":"success",`+
+			`"html_url":"`+url+`","created_at":"2026-01-01T02:05:00Z"},`+
+			`"repository":{"full_name":"o/r"}}`)
+	}
+	post("CI", ".github/workflows/ci.yml", "http://x/run/555")
+	post("Lint", ".github/workflows/lint.yml", "http://x/run/554")
+
+	// A newer CI delivery replaces the CI entry in place; the Lint entry
+	// after it must survive.
+	e.post(t, "workflow_run", `{"workflow_run":{"id":556,"name":"CI","event":"push",`+
+		`"path":".github/workflows/ci.yml","head_sha":"m52","status":"in_progress",`+
+		`"html_url":"http://x/run/556","created_at":"2026-01-01T02:06:00Z"},`+
+		`"repository":{"full_name":"o/r"}}`)
+	_, env := e.cachedPR(t, "o/r", 52)
+	if len(env.Runs) != 2 {
+		t.Fatalf("sibling run dropped on in-place replace: cached runs = %+v", env.Runs)
+	}
+	var ci, lint *hub.ActionsRunInfo
+	for i := range env.Runs {
+		switch env.Runs[i].Path {
+		case ".github/workflows/ci.yml":
+			ci = &env.Runs[i]
+		case ".github/workflows/lint.yml":
+			lint = &env.Runs[i]
+		}
+	}
+	if ci == nil || ci.Status != "in_progress" || ci.HTMLURL != "http://x/run/556" {
+		t.Fatalf("CI run not replaced in place: %+v", ci)
+	}
+	if lint == nil || lint.Status != "completed" || lint.Conclusion != "success" {
+		t.Fatalf("Lint sibling run lost or altered: %+v", lint)
 	}
 
 	e.assertNoFetcherCalls(t)

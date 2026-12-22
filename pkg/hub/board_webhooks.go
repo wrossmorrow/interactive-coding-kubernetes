@@ -792,7 +792,12 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 	}
 	list := make([]CheckRunInfo, 0, len(prev)+1)
 	if idx >= 0 {
+		// Replace in place, keeping the other checks that follow idx
+		// (same semantics as mergeBoardRuns' in-place replacement) —
+		// dropping them would make aggregatePushRuns-style verdicts lose
+		// those checks' conclusions until the next poll.
 		list = append(list, prev[:idx]...)
+		list = append(list, prev[idx+1:]...)
 	} else {
 		list = append(list, prev...)
 	}
@@ -813,7 +818,9 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 // only) to runsData, keyed by workflowKey on the merge SHA. The stale guard
 // routes through boardRunProgresses so same-run stage progressions (queued →
 // in_progress → completed, which all carry the same immutable created_at) are
-// honored and completed runs never regress. runsFetched is
+// honored; a strictly-newer distinct re-run (in queued/in_progress) also
+// supersedes a cached completed verdict, since the webhook payload carries
+// GitHub's immutable identifiers and a distinct run is unambiguous. runsFetched is
 // deliberately NOT set: run-set definitiveness remains the poller's job, so
 // a late webhook run cannot pin a vacuous terminal. Persistence scans the
 // repo's PRs whose MergeCommitSHA matches.
@@ -844,17 +851,35 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 			break
 		}
 	}
-	if idx >= 0 && !boardRunProgresses(prev[idx], run) {
-		// Same workflow key, superseded/stale or non-progressing delivery
-		// (boardRunProgresses honors same-run stage progressions such as the
-		// queued → in_progress → completed workflow_run deliveries, which all
-		// carry the same immutable created_at).
-		w.mu.Unlock()
-		return
+	if idx >= 0 {
+		cached := prev[idx]
+		if cached.Status == "completed" && run.Status != "completed" && distinctNewerWebhookRun(cached, run) {
+			// A strictly-newer distinct re-run (new record: GitHub keeps
+			// the original run and reports the re-run with a new html_url /
+			// created_at) supersedes the cached completed verdict even while
+			// in queued/in_progress. boardRunProgresses' completed-never-
+			// regresses rule guards same-run JobStore/webhook stage skew and
+			// must not pin the stale completed verdict for the whole
+			// duration of a re-run; the immutable webhook identifiers make
+			// a distinct newer run unambiguous.
+		} else if !boardRunProgresses(cached, run) {
+			// Same workflow key, superseded/stale or non-progressing delivery
+			// (boardRunProgresses honors same-run stage progressions such as the
+			// queued → in_progress → completed workflow_run deliveries, which all
+			// carry the same immutable created_at).
+			w.mu.Unlock()
+			return
+		}
 	}
 	list := make([]ActionsRunInfo, 0, len(prev)+1)
 	if idx >= 0 {
+		// Replace in place, keeping the other workflows' runs that follow
+		// idx on this merge SHA (same semantics as mergeBoardRuns' in-place
+		// replacement) — dropping them would let aggregatePushRuns decide
+		// the verdict without those workflows' conclusions until the next
+		// poll.
 		list = append(list, prev[:idx]...)
+		list = append(list, prev[idx+1:]...)
 	} else {
 		list = append(list, prev...)
 	}
@@ -869,6 +894,20 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 		}
 		w.broadcastWebhookUpdate()
 	}
+}
+
+// distinctNewerWebhookRun reports whether r is a strictly-newer distinct run
+// against cached c (a re-run). The webhook path carries GitHub's immutable
+// identifiers, so this is decidable: an equal html_url is the same run record
+// (no regression, whatever the created_at skew), differing html_urls with a
+// not-older created_at mark a distinct superseding record, and without
+// comparable URLs a strictly newer created_at (immutable per run) implies a
+// distinct newer record.
+func distinctNewerWebhookRun(c, r ActionsRunInfo) bool {
+	if c.HTMLURL != "" && r.HTMLURL != "" {
+		return c.HTMLURL != r.HTMLURL && r.CreatedAt >= c.CreatedAt
+	}
+	return r.CreatedAt > c.CreatedAt
 }
 
 // webhookRefAsync handles create/delete (tag push) events off-request: the
