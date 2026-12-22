@@ -1404,19 +1404,30 @@ func (l *Listener) runPause(ctx context.Context, userID, channel, threadTS strin
 // queue) and BlockedBy (issue #732: the /solve dispatch was refused — on
 // either the reuse re-dispatch branch or the first-dispatch create branch) —
 // instead of a success line that hides an unqueued or undelivered dispatch.
+// A gated create that DID land on the queued-solve queue (BlockedBy + Queued,
+// issue #833) reports the automatic dispatch instead of "re-run !submit".
 func submitSuffix(sub hub.PlannerDraftSubmission) string {
 	var b strings.Builder
 	switch {
 	case sub.BlockedBy != "":
-		// Dependency gate (issue #732) refused the /solve dispatch — re-dispatch or
-		// create-branch block: name the blockers.
-		b.WriteString(" \u00b7 \u26a0\ufe0f /solve blocked \u2014 deps not done: " + slackEscape(sub.BlockedBy) + "; re-run !submit after they close")
-		if sub.QueueLabelFailed {
-			// The create-branch dispatch can carry both flags (tasksubmit.go sets
-			// BlockedBy AND QueueLabelFailed when applyQueuedSolveLabel fails on a
-			// gated create): surface the unqueued outcome instead of silently
-			// dropping it (#737 review).
-			b.WriteString("; \u26a0\ufe0f queued-solve label failed \u2014 issue created but NOT queued; add the label or re-run !submit")
+		if sub.Queued && !sub.QueueLabelFailed {
+			// Freshly-created, dependency-gated issue that DID land on the
+			// queued-solve queue (issue #833): auto-unblock dispatches /solve
+			// automatically once the blockers close — telling the user to re-run
+			// !submit would be inaccurate and invites a duplicate manual dispatch.
+			b.WriteString(" \u00b7 \u23f3 /solve blocked \u2014 deps not done: " + slackEscape(sub.BlockedBy) + " \u2014 queued: will dispatch automatically when blockers close")
+		} else {
+			// Dependency gate (issue #732) refused the /solve dispatch — re-dispatch
+			// or unqueued create-branch block: name the blockers and keep the
+			// manual re-run guidance.
+			b.WriteString(" \u00b7 \u26a0\ufe0f /solve blocked \u2014 deps not done: " + slackEscape(sub.BlockedBy) + "; re-run !submit after they close")
+			if sub.QueueLabelFailed {
+				// The create-branch dispatch can carry both flags (tasksubmit.go sets
+				// BlockedBy AND QueueLabelFailed when applyQueuedSolveLabel fails on a
+				// gated create): surface the unqueued outcome instead of silently
+				// dropping it (#737 review).
+				b.WriteString("; \u26a0\ufe0f queued-solve label failed \u2014 issue created but NOT queued; add the label or re-run !submit")
+			}
 		}
 	case sub.Reused:
 		b.WriteString(" \u00b7 already submitted")
