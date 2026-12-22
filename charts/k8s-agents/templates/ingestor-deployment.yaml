@@ -11,6 +11,9 @@
        hub.ingestor.enabled=true (guarded in deployment.yaml). */}}
 {{- if (((.Values.hub).ingestor).enabled | default false) }}
 {{- $ingestorImageRepo := (.Values.hub.ingestor).image | default dict -}}
+{{- /* Issue #852: unified users: list merged with the flat allowlist fields;
+       validation (fail) runs here so a bad users: entry fails every render. */}}
+{{- $usersResolved := include "k8s-agents.usersResolved" . | fromJson -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -144,9 +147,11 @@ spec:
             - name: SLACK_CHANNEL
               value: {{ .listenerChannel | default .channel | quote }}
             {{- end }}
-            {{- if .allowedUsers }}
+            {{- /* Issue #852: flat notify.slack.allowedUsers merged with
+                   users[].slack (SLACK_ALLOWED_USERS). */}}
+            {{- if $usersResolved.slackAllowedUsers }}
             - name: SLACK_ALLOWED_USERS
-              value: {{ .allowedUsers | quote }}
+              value: {{ $usersResolved.slackAllowedUsers | quote }}
             {{- end }}
             {{- /* Issue #585: the member-ID → GitHub-login mapping only
                    matters where the Socket Mode listener runs (the ingestor
@@ -154,9 +159,11 @@ spec:
                    Issue #627: with auth.repoScope the ingestor carries
                    SESSION_AUTH_REPO_SCOPE below, so the map feeds real
                    per-user enforcement there, not just @login attribution. */}}
-            {{- if and .appTokenSecret .userMap }}
+            {{- /* Issue #852: flat notify.slack.userMap pairs merged with
+                   users[].slack→users[].github pairs (deduped). */}}
+            {{- if and .appTokenSecret $usersResolved.slackUserMap }}
             - name: SLACK_USER_MAP
-              value: {{ .userMap | quote }}
+              value: {{ $usersResolved.slackUserMap | quote }}
             {{- end }}
             {{- /* Issue #657: the reaction shortcode→action mapping
                    (SLACK_REACTION_ACTIONS) only matters where the Socket
