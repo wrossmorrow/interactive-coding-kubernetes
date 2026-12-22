@@ -159,7 +159,26 @@ Implemented with full parity by `MemoryJobStore` and `PostgresJobStore` (followi
 - `ListJobsByTask(ctx, taskID) ([]Job, error)` — ordered by `created_at ASC`.
 - `ListJobsByRun(ctx, provider, repo, runID) ([]Job, error)` — every attempt of one run, ordered by `created_at ASC` (window-free, run-scoped).
 - `ListJobsByRepo(ctx, repo, opts) ([]Job, error)` — ordered by `created_at DESC`, bounded limit.
+- `ListJobsQueuedOlderThan(ctx, cutoff, limit) ([]Job, error)` — queued rows with `updated_at < cutoff`, ordered `updated_at ASC` (stalest first), bounded limit; the scan the stale-queued reaper uses (see below).
 - `UpdateJob(ctx, id, fn) (*Job, error)` — CAS / advisory-locked mutation.
+
+---
+
+## Stale Queued Rows — Out-of-Order Webhook Window (issue #831)
+
+The gated-no-op create-path veto (issue #822, `mergeWorkflowRunJob`) is atomic with the upsert: a `completed/skipped` delivery either finds an existing row (cancelling it) or vetoes the insert with no row to lose. One residual window remains, accepted as low-risk:
+
+- If GitHub delivers the run's `completed/skipped` delivery **before** its `requested`/`queued` delivery (out-of-order webhook delivery), the skipped completion is vetoed with no row to lose — and the later `requested` delivery then inserts a fresh `queued` row that **no future delivery will ever terminate**, because the run's terminal observation was already consumed by the vetoed delivery.
+
+Nothing in the webhook path reaps such a phantom row on its own, so the hub runs a bounded reconciliation instead (`ReapStaleQueuedJobs` / `StartJobReaper` in `pkg/hub/jobs.go`):
+
+- **Detection:** `JobStore.ListJobsQueuedOlderThan` (both stores, full parity) lists rows still `queued` whose `updated_at` is older than the grace window (`jobStaleQueuedGrace`, 30m — comfortably longer than any legitimate Actions queue delay).
+- **Cancellation:** each row ends `cancelled` (never `failed` — the run may have completed with its outcome simply never delivered), stamped with the distinguishing `stale_queued` conclusion and an end time, with a log line per row. A provisional conclusion already on the row is handled by kind: empty and session-derived `success`/`failure` fills (from archive enrichment) are retired to the marker; an authoritative verdict conclusion (`meta.Verdict`) is preserved as-is. The jobs read surfaces (`GET /api/tasks/{id}/jobs`, `GET /api/jobs`) and `get_session_progress` therefore stop surfacing an execution that is "running" forever.
+- **Race safety:** each cancellation re-checks status and `updated_at` inside the store's `UpdateJob` critical section — a lifecycle delivery or archive enrichment landing between listing and update drops the cancellation. Concurrent replicas are idempotent (one update wins, the rest no-op).
+- **Re-open (provisional close):** a marker cancellation is *not* a terminal observation — a run queued >30m (hosted-runner backlog, org concurrency limits, environment approval gates) may still complete with its real outcome. Any row carrying the explicit `stale_queued` marker (what `state.JobIsStaleReaped` keys on — the marker is the sole provenance of provisionalness) can be re-opened by a later lifecycle delivery: `mergeWorkflowRunJob` follows the delivery's status, tracks `ended_at` with the delivery, and retires the marker in favour of the delivery's conclusion. The stores' upsert guard (`checkJobUpsertStatusTransition`) lifts the monotonic-status rule for marker rows only. The real success/failure conclusion is therefore never lost, while verdict-preserved cancellations and rows cancelled from a genuine webhook terminal observation (e.g. `neutral`/`skipped`) stay immutable as before — a stamped verdict is indistinguishable from a genuine webhook terminal delivery on a verdict-bearing row (enrichment stamps the verdict on a non-terminal row and the merge keeps it over the delivery's `cancelled` conclusion), so inferring provisionalness from conclusion vocabulary could re-open (or refuse to re-open) a row the reaper never stamped.
+- **Fail-open:** a nil `JobStore` (local DirStore / dev mode) is a no-op; listing and per-row errors are logged, never fatal.
+
+The reaper is pure database work (no Spawner, no egress), so it runs wherever a JobStore is configured — including every split role and replica.
 
 ---
 

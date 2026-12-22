@@ -930,3 +930,191 @@ func TestJobStoreConcurrentUpsertSmoke(t *testing.T) {
 		}
 	})
 }
+
+// TestJobStoreListJobsQueuedOlderThanParity covers the stale-queued reaper
+// scan (issue #831): only rows still queued and updated strictly before the
+// cutoff, ordered updated_at ASC (stalest first), bounded by the limit; a
+// non-positive limit is an error in both stores.
+func TestJobStoreListJobsQueuedOlderThanParity(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		now := time.Now().UTC()
+		repo := "itest/jobs-" + uuid.NewString()
+		mk := func(status JobStatus, updated time.Time) *Job {
+			j := itestJob(JobKindCI, status)
+			j.Repo = repo
+			j.CreatedAt = updated.Add(-time.Hour)
+			j.UpdatedAt = updated
+			j.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: uuid.NewString(), Attempt: 1}
+			return j
+		}
+		// Two stale queued rows, one queued row inside the grace window, and
+		// one old row already past queued: only the first two may be listed.
+		stale1 := mk(JobStatusQueued, now.Add(-2*time.Hour))
+		stale2 := mk(JobStatusQueued, now.Add(-time.Hour))
+		fresh := mk(JobStatusQueued, now)
+		oldRunning := mk(JobStatusRunning, now.Add(-2*time.Hour))
+		for _, j := range []*Job{stale2, fresh, oldRunning, stale1} {
+			if _, err := st.CreateJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err := st.ListJobsQueuedOlderThan(ctx, now, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 2 || list[0].ID != stale1.ID || list[1].ID != stale2.ID {
+			t.Fatalf("ListJobsQueuedOlderThan = %v, want [%s %s] (stalest queued rows, updated_at ASC)",
+				jobIDs(list), stale1.ID, stale2.ID)
+		}
+		// The limit bounds the scan to the stalest rows.
+		bounded, err := st.ListJobsQueuedOlderThan(ctx, now, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(bounded) != 1 || bounded[0].ID != stale1.ID {
+			t.Fatalf("ListJobsQueuedOlderThan(limit=1) = %v, want just %s", jobIDs(bounded), stale1.ID)
+		}
+		// A non-positive limit is an error (the scan is bounded by design).
+		if _, err := st.ListJobsQueuedOlderThan(ctx, now, 0); err == nil {
+			t.Fatal("limit 0 must fail")
+		}
+		if _, err := st.ListJobsQueuedOlderThan(ctx, now, -1); err == nil {
+			t.Fatal("negative limit must fail")
+		}
+	})
+}
+
+// TestJobStoreUpsertStaleQueuedReopen covers the reaper-cancellation re-open
+// path (issue #831 review): a reaper-cancelled row carrying the explicit
+// stale_queued marker is a provisional close with no terminal observation
+// behind it, so a later lifecycle delivery may re-open it to any known
+// status via the upsert merge — while plain terminal rows stay immutable:
+// a genuine cancelled terminal observation (conclusion inside the webhook
+// vocabulary) and a verdict-preserved cancellation (byte-identical to a
+// genuine webhook terminal delivery on a verdict-bearing row, so never
+// inferred as reaped) both reject status regression.
+func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		runID := uuid.NewString()
+
+		seed := func(status JobStatus, conclusion string) string {
+			job := itestJob(JobKindReview, status)
+			job.Conclusion = conclusion
+			job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID + job.TaskID, Attempt: 1}
+			created, err := st.UpsertByExternalRef(ctx, job, func(_, in *Job) (*Job, error) { return in, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			return created.ID
+		}
+
+		// Reaper-cancelled row: provisional stale_queued close.
+		reapedID := seed(JobStatusQueued, "")
+		reaped, err := st.UpdateJob(ctx, reapedID, func(j *Job) (*Job, error) {
+			j.Status = JobStatusCancelled
+			j.Conclusion = JobConclusionStaleQueued
+			return j, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reaped.Status != JobStatusCancelled || reaped.Conclusion != JobConclusionStaleQueued {
+			t.Fatalf("reaped row = status %q conclusion %q", reaped.Status, reaped.Conclusion)
+		}
+
+		// A late lifecycle delivery re-opens it: the delivery's terminal
+		// status and conclusion replace the provisional close (no
+		// regression error on the reaped row).
+		reopened, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:       "itest/jobs",
+			Kind:       JobKindReview,
+			Status:     JobStatusSucceeded,
+			Conclusion: "success",
+			ExternalRef: &JobExternalRef{
+				Provider: "github_actions", RunID: reaped.ExternalRef.RunID, Attempt: 1,
+			},
+		}, func(existing, incoming *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = incoming.Status
+			merged.Conclusion = incoming.Conclusion
+			return &merged, nil
+		})
+		if err != nil {
+			t.Fatalf("re-open upsert on a reaped row must succeed, got %v", err)
+		}
+		if reopened.ID != reapedID || reopened.Status != JobStatusSucceeded || reopened.Conclusion != "success" {
+			t.Fatalf("re-opened row = id %q status %q conclusion %q, want %s/succeeded/success",
+				reopened.ID, reopened.Status, reopened.Conclusion, reapedID)
+		}
+
+		// A verdict conclusion survives the reaper's cancel (authoritative —
+		// the reaper preserves it instead of stamping the marker), and the
+		// row is deliberately terminal: a cancelled verdict row is
+		// indistinguishable from a genuine webhook terminal delivery that
+		// advanced a verdict-bearing row to cancelled (enrichment stamps the
+		// verdict on a non-terminal row and the merge keeps it over the
+		// delivery's conclusion), so provisionalness is keyed on the marker
+		// alone and a late lifecycle delivery may NOT re-open it — the
+		// monotonic guard rejects the regression and the verdict stays.
+		verdictID := seed(JobStatusQueued, "APPROVE")
+		verdict, err := st.UpdateJob(ctx, verdictID, func(j *Job) (*Job, error) {
+			j.Status = JobStatusCancelled // reaper shape: verdict conclusion preserved
+			return j, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verdict.Conclusion != "APPROVE" || verdict.Status != JobStatusCancelled {
+			t.Fatalf("reaped verdict row = status %q conclusion %q, want cancelled/APPROVE", verdict.Status, verdict.Conclusion)
+		}
+		if _, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:   "itest/jobs",
+			Kind:   JobKindReview,
+			Status: JobStatusRunning,
+			ExternalRef: &JobExternalRef{
+				Provider: "github_actions", RunID: verdict.ExternalRef.RunID, Attempt: 1,
+			},
+		}, func(existing, incoming *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = incoming.Status // cancelled → running: regression
+			return &merged, nil
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("regression onto a verdict-preserved cancelled row = %v, want ErrJobStatusRegression", err)
+		}
+		after, err := st.GetJob(ctx, verdictID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Status != JobStatusCancelled || after.Conclusion != "APPROVE" {
+			t.Fatalf("verdict row after refused regression = status %q conclusion %q, want unchanged cancelled/APPROVE",
+				after.Status, after.Conclusion)
+		}
+
+		// Control: a genuine cancelled terminal observation (conclusion
+		// inside the webhook vocabulary, not the reaper marker) still
+		// rejects regression. The upsert keys on the plain row's own
+		// natural key, so the contract exercised is exactly the one it
+		// exists to prove.
+		plainID := seed(JobStatusCancelled, "neutral")
+		plain, err := st.GetJob(ctx, plainID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:   "itest/jobs",
+			Kind:   JobKindReview,
+			Status: JobStatusRunning,
+			ExternalRef: &JobExternalRef{
+				Provider: "github_actions", RunID: plain.ExternalRef.RunID, Attempt: 1,
+			},
+		}, func(existing, _ *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = JobStatusRunning // cancelled → running: regression
+			return &merged, nil
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("regression onto a plain cancelled row = %v, want ErrJobStatusRegression", err)
+		}
+	})
+}

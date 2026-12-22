@@ -585,6 +585,17 @@ func main() {
 		go startReconcileLoop(reconcile, webReconcileSweepInterval, webReconcileGrace, make(chan struct{}))
 	}
 
+	// Stale queued-job reaper (issue #831): queued Job rows whose lifecycle
+	// observations never arrive — e.g. an out-of-order webhook delivery that
+	// consumed a run's skipped completion before its queued placeholder
+	// landed — are cancelled once they outlive the grace window. Pure
+	// database work (no Spawner, no egress), so it runs wherever a JobStore
+	// is configured; StartJobReaper is a no-op on the nil-store fail-open
+	// path, and the store-side status re-check keeps concurrent replicas
+	// idempotent.
+	stopJobReaper := hub.StartJobReaper(context.Background(), srv)
+	defer stopJobReaper()
+
 	// Explicit 0 disables caching; a zero hub value defaults to 15m, so the
 	// disabled state is passed as an explicit negative sentinel.
 	var board404CacheTTL time.Duration

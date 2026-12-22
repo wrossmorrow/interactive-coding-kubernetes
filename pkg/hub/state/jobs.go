@@ -152,6 +152,53 @@ func jobStatusRank(s JobStatus) int {
 	}
 }
 
+// JobConclusionStaleQueued is the provisional conclusion the hub's
+// stale-queued reaper (ReapStaleQueuedJobs, issue #831) stamps on queued
+// rows it cancels when the run's real outcome was never delivered. Unlike
+// a webhook/archive terminal conclusion it is not an observation of the
+// run: a later lifecycle delivery may re-open such a row (see
+// checkJobUpsertStatusTransition), so it never permanently records the
+// run's outcome.
+const JobConclusionStaleQueued = "stale_queued"
+
+// JobIsStaleReaped reports whether j is a stale-queued reaper
+// cancellation (ReapStaleQueuedJobs, issue #831): a provisional close
+// with no terminal observation behind it, which the next lifecycle
+// delivery for the run may re-open (the hub's mergeWorkflowRunJob
+// re-open path and this guard's exemption in checkJobUpsertStatusTransition).
+//
+// The JobConclusionStaleQueued marker is the sole provenance of
+// provisionalness — reaper cancellations are never inferred from the
+// conclusion vocabulary. The reaper cancels a row in two shapes: it
+// stamps the marker when the row's conclusion was empty or a provisional
+// session outcome, but it preserves an existing verdict conclusion (a
+// review session's verdict is authoritative and must survive). A
+// cancelled verdict row is deliberately indistinguishable from a genuine
+// webhook terminal delivery that advanced a verdict-bearing row to
+// cancelled (enrichment stamps a verdict on a running row without
+// touching the status, and the merge keeps the stored verdict over the
+// delivery's "cancelled" conclusion), so verdict-preserved terminal rows
+// are treated as immutable terminal observations like every other one —
+// re-openable only while the explicit marker is on the row.
+func JobIsStaleReaped(j *Job) bool {
+	return j != nil && j.Status == JobStatusCancelled && j.Conclusion == JobConclusionStaleQueued
+}
+
+// checkJobUpsertStatusTransition guards the upsert merge path. Normally
+// the merged status may not regress (checkJobStatusTransition), but a
+// stale-queued reaper cancellation (see JobIsStaleReaped) is provisional
+// — its real outcome was never observed — so the delivery's observed
+// status is allowed to replace it.
+func checkJobUpsertStatusTransition(existing, merged *Job) error {
+	if JobIsStaleReaped(existing) {
+		if jobStatusRank(merged.Status) < 0 {
+			return fmt.Errorf("state: unknown job status %q", merged.Status)
+		}
+		return nil
+	}
+	return checkJobStatusTransition(existing.Status, merged.Status)
+}
+
 // checkJobStatusTransition reports whether moving a job from → to is a legal
 // lifecycle step: strictly forward, or an identical repeated status (an
 // idempotent webhook redelivery). Terminal → terminal with a different
@@ -219,6 +266,16 @@ type JobStore interface {
 	// created_at DESC (ties by id DESC). limit must be positive (the list
 	// is bounded by design); a non-positive limit is an error.
 	ListJobsByRepo(ctx context.Context, repo string, limit int) ([]Job, error)
+	// ListJobsQueuedOlderThan returns copies of up to limit jobs still in
+	// JobStatusQueued whose updated_at is strictly before cutoff, ordered
+	// updated_at ASC (ties by id ASC) — stalest first. It is the scan the
+	// hub's stale-queued reaper (issue #831) uses to find rows a provider
+	// never advanced past queued (e.g. an out-of-order webhook delivery
+	// consumed the run's terminal observation before the queued placeholder
+	// landed, so no future delivery will ever terminate the row). limit
+	// must be positive (the scan is bounded by design); a non-positive
+	// limit is an error.
+	ListJobsQueuedOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]Job, error)
 	// UpdateJob atomically loads the job for id, runs fn under a
 	// single serialization lock, and persists the job fn returns when it is
 	// non-nil:
@@ -322,6 +379,17 @@ func sortJobsByCreatedDesc(jobs []Job) {
 	})
 }
 
+// sortJobsByUpdatedAsc orders jobs by updated_at ASC, ties by id, matching
+// the ORDER BY of ListJobsQueuedOlderThan.
+func sortJobsByUpdatedAsc(jobs []Job) {
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].UpdatedAt.Equal(jobs[j].UpdatedAt) {
+			return jobs[i].ID < jobs[j].ID
+		}
+		return jobs[i].UpdatedAt.Before(jobs[j].UpdatedAt)
+	})
+}
+
 // --- MemoryJobStore ---
 
 // MemoryJobStore is the map-backed JobStore: mutex-guarded, copy-in/copy-
@@ -379,7 +447,10 @@ func (s *MemoryJobStore) CreateJob(_ context.Context, job *Job) (*Job, error) {
 // in-memory analogue of the Postgres store's advisory-lock transaction);
 // an absent key runs merge on the create path with a nil existing and
 // inserts the job merge returns (a merge returning ErrJobCreateVetoed
-// drops the delivery with no row written).
+// drops the delivery with no row written). The merged status normally may
+// not regress, except on a stale-queued reaper cancellation (see
+// JobIsStaleReaped) whose provisional close may be re-opened to the
+// delivery's observation.
 func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -450,7 +521,7 @@ func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge 
 	if merged.ID != "" && merged.ID != existing.ID {
 		return nil, fmt.Errorf("state: merge result job id %q does not match %q", merged.ID, existing.ID)
 	}
-	if err := checkJobStatusTransition(existing.Status, merged.Status); err != nil {
+	if err := checkJobUpsertStatusTransition(existing, merged); err != nil {
 		return nil, err
 	}
 	out := *merged
@@ -552,6 +623,28 @@ func (s *MemoryJobStore) ListJobsByRepo(_ context.Context, repo string, limit in
 		}
 	}
 	sortJobsByCreatedDesc(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListJobsQueuedOlderThan implements JobStore: queued rows last touched
+// before cutoff, updated_at ASC (ties by id), bounded to the first limit
+// entries (stalest first, as the memory analogue of the reaper scan).
+func (s *MemoryJobStore) ListJobsQueuedOlderThan(_ context.Context, cutoff time.Time, limit int) ([]Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("state: ListJobsQueuedOlderThan requires a positive limit, got %d", limit)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Job, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		if j.Status == JobStatusQueued && j.UpdatedAt.Before(cutoff) {
+			out = append(out, copyJob(j))
+		}
+	}
+	sortJobsByUpdatedAsc(out)
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -840,7 +933,10 @@ RETURNING ` + jobSelectCols
 // the row is updated — or, when the key is absent, merge runs on the
 // create path with a nil existing and the job it returns is inserted (a
 // merge returning ErrJobCreateVetoed drops the delivery with no row
-// written; a lost unique race still maps to ErrJobConflict).
+// written; a lost unique race still maps to ErrJobConflict). The merged
+// status normally may not regress, except on a stale-queued reaper
+// cancellation (see JobIsStaleReaped) whose provisional close may be
+// re-opened to the delivery's observation.
 func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -920,7 +1016,7 @@ func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, me
 	if merged.ID != "" && merged.ID != existing.ID {
 		return nil, fmt.Errorf("state: merge result job id %q does not match %q", merged.ID, existing.ID)
 	}
-	if err := checkJobStatusTransition(existing.Status, merged.Status); err != nil {
+	if err := checkJobUpsertStatusTransition(existing, merged); err != nil {
 		return nil, err
 	}
 	m := *merged
@@ -1014,6 +1110,28 @@ func (s *PostgresJobStore) ListJobsByRepo(ctx context.Context, repo string, limi
 		return nil, fmt.Errorf("state: ListJobsByRepo requires a positive limit, got %d", limit)
 	}
 	rows, err := s.pool.Query(ctx, listJobsByRepoSQL, repo, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobs(rows)
+}
+
+// listJobsQueuedOlderThanSQL serves ListJobsQueuedOlderThan: queued rows
+// last touched before cutoff, stalest first, bounded by limit. No dedicated
+// index: the reaper sweep is rare (one bounded pass per interval) and the
+// queued subset of the jobs table stays small.
+const listJobsQueuedOlderThanSQL = `SELECT ` + jobSelectCols + ` FROM jobs
+WHERE status = 'queued' AND updated_at < $1
+ORDER BY updated_at ASC, id ASC
+LIMIT $2`
+
+// ListJobsQueuedOlderThan implements JobStore.
+func (s *PostgresJobStore) ListJobsQueuedOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("state: ListJobsQueuedOlderThan requires a positive limit, got %d", limit)
+	}
+	rows, err := s.pool.Query(ctx, listJobsQueuedOlderThanSQL, cutoff, limit)
 	if err != nil {
 		return nil, err
 	}

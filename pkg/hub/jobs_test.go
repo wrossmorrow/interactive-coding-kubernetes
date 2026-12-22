@@ -599,3 +599,258 @@ func TestArchiveJobSummaryAndError(t *testing.T) {
 		}
 	})
 }
+
+// ---------- Stale queued-job reaper (issue #831) ----------
+
+// TestStaleQueuedJobReaper drives ReapStaleQueuedJobs: a queued Job row
+// with no lifecycle observation past the grace window (the out-of-order
+// webhook failure mode where the run's terminal observation was consumed
+// by a vetoed create) ends cancelled with the distinguishing stale_queued
+// conclusion and an end time, while rows inside the window and rows past
+// queued are untouched. A second sweep is a no-op, a provisional
+// session-outcome conclusion (archive enrichment) is retired to the marker
+// while an authoritative verdict conclusion is preserved, and a nil
+// JobStore fails open.
+func TestStaleQueuedJobReaper(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	seed := func(runID string, status state.JobStatus, updated time.Time) *state.Job {
+		job, err := jobs.CreateJob(ctx, &state.Job{
+			Repo:   "o/r",
+			Kind:   state.JobKindReview,
+			Status: status,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: runID, Attempt: 1,
+			},
+			CreatedAt: updated.Add(-time.Hour),
+			UpdatedAt: updated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	stale := seed("777", state.JobStatusQueued, now.Add(-time.Hour))
+	fresh := seed("778", state.JobStatusQueued, now)
+	running := seed("779", state.JobStatusRunning, now.Add(-time.Hour))
+
+	srv := hub.NewServer(hub.Config{Store: newStore(t), Jobs: jobs})
+	n, err := srv.ReapStaleQueuedJobs(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	got, err := jobs.GetJob(ctx, stale.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != state.JobStatusCancelled || got.Conclusion != "stale_queued" || got.EndedAt == nil {
+		t.Fatalf("reaped job = status %q conclusion %q ended %v, want cancelled/stale_queued/stamped",
+			got.Status, got.Conclusion, got.EndedAt)
+	}
+	// Rows inside the grace window and rows past queued are untouched.
+	if freshGot, err := jobs.GetJob(ctx, fresh.ID); err != nil || freshGot.Status != state.JobStatusQueued {
+		t.Fatalf("fresh queued job = %+v (err %v), want untouched queued", freshGot, err)
+	}
+	if runGot, err := jobs.GetJob(ctx, running.ID); err != nil || runGot.Status != state.JobStatusRunning {
+		t.Fatalf("running job = %+v (err %v), want untouched running", runGot, err)
+	}
+
+	// Second sweep: nothing stale remains.
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 0 {
+		t.Fatalf("second ReapStaleQueuedJobs = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// A provisional session-outcome conclusion (archive enrichment that
+	// landed on the queued row) is retired to the marker like an empty
+	// conclusion — the row stays re-openable — while an authoritative
+	// verdict conclusion is preserved as-is. The verdict-preserved shape is
+	// deliberately terminal (state.JobIsStaleReaped keys on the marker
+	// alone): a cancelled verdict row is indistinguishable from a genuine
+	// webhook terminal delivery on a verdict-bearing row.
+	sessionOutcome, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:       "o/r",
+		Kind:       state.JobKindReview,
+		Status:     state.JobStatusQueued,
+		Conclusion: "success",
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions", RunID: "780", Attempt: 1,
+		},
+		CreatedAt: now.Add(-2 * time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdictRow, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:       "o/r",
+		Kind:       state.JobKindReview,
+		Status:     state.JobStatusQueued,
+		Conclusion: "APPROVE",
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions", RunID: "781", Attempt: 1,
+		},
+		CreatedAt: now.Add(-2 * time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 2 {
+		t.Fatalf("third ReapStaleQueuedJobs = (%d, %v), want (2, nil)", n, err)
+	}
+	sessionGot, err := jobs.GetJob(ctx, sessionOutcome.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessionGot.Status != state.JobStatusCancelled || sessionGot.Conclusion != "stale_queued" {
+		t.Fatalf("reaped enriched job = status %q conclusion %q, want cancelled/stale_queued (provisional outcome retired to the marker)",
+			sessionGot.Status, sessionGot.Conclusion)
+	}
+	verdictGot, err := jobs.GetJob(ctx, verdictRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verdictGot.Status != state.JobStatusCancelled || verdictGot.Conclusion != "APPROVE" || state.JobIsStaleReaped(verdictGot) {
+		t.Fatalf("reaped verdict job = status %q conclusion %q (reaped %v), want cancelled/APPROVE (verdict preserved, terminal — not reaper-reopenable)",
+			verdictGot.Status, verdictGot.Conclusion, state.JobIsStaleReaped(verdictGot))
+	}
+
+	// Fail-open: no JobStore configured, the sweep is a no-op.
+	nilSrv := hub.NewServer(hub.Config{Store: newStore(t)})
+	if n, err := nilSrv.ReapStaleQueuedJobs(ctx); err != nil || n != 0 {
+		t.Fatalf("nil-store ReapStaleQueuedJobs = (%d, %v), want (0, nil)", n, err)
+	}
+}
+
+// TestStaleQueuedReaperLateDeliveryReopens covers the issue #831 review
+// finding: a reaper cancellation is a provisional close, not a terminal
+// observation. A genuinely long-queued run whose lifecycle deliveries land
+// after the 30m reap must re-open the row: a late completed delivery records
+// the run's real status/conclusion (even failure — never a permanently
+// misreported cancelled/stale_queued row), a late non-terminal delivery
+// re-opens the run with the provisional marker retired, a late
+// completed/skipped delivery replaces the marker with the real skipped
+// outcome, and a verdict conclusion survives the reaper as an immutable
+// terminal observation (the reaper preserves it; provisionalness is keyed
+// on the marker alone, so no late delivery can re-open the row).
+func TestStaleQueuedReaperLateDeliveryReopens(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+
+	seedStale := func(runID int) {
+		job, err := jobs.CreateJob(ctx, &state.Job{
+			Repo:   "o/r",
+			Kind:   state.JobKindReview,
+			Status: state.JobStatusQueued,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: strconv.Itoa(runID), Attempt: 1,
+			},
+			CreatedAt: time.Now().UTC().Add(-time.Hour),
+			UpdatedAt: time.Now().UTC().Add(-time.Hour),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Status != state.JobStatusQueued {
+			t.Fatalf("seed job status = %q", job.Status)
+		}
+	}
+
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 0 {
+		t.Fatalf("ReapStaleQueuedJobs on empty store = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// A late completed/failure delivery re-opens the reaped row with the
+	// run's real outcome: failed/failure, not cancelled/stale_queued.
+	seedStale(400)
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	postWorkflowRun(t, srv, workflowRunBody("completed", "failure", 400, 1))
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "400", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusFailed || job.Conclusion != "failure" || job.EndedAt == nil {
+		t.Fatalf("re-opened job = status %q conclusion %q ended %v, want failed/failure/stamped",
+			job.Status, job.Conclusion, job.EndedAt)
+	}
+
+	// A late in_progress delivery re-opens the run to running with the
+	// provisional marker retired (ended_at cleared) — the terminal webhook
+	// can still land afterwards.
+	seedStale(401)
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	postWorkflowRun(t, srv, workflowRunBody("in_progress", "", 401, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "401", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusRunning || job.Conclusion != "" || job.EndedAt != nil {
+		t.Fatalf("re-opened job = status %q conclusion %q ended %v, want running/empty/nil",
+			job.Status, job.Conclusion, job.EndedAt)
+	}
+	// ... and the terminal delivery then completes the reopened row.
+	postWorkflowRun(t, srv, workflowRunBody("completed", "success", 401, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "401", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusSucceeded || job.Conclusion != "success" || job.EndedAt == nil {
+		t.Fatalf("re-opened job after completion = status %q conclusion %q, want succeeded/success",
+			job.Status, job.Conclusion)
+	}
+
+	// A late completed/skipped delivery replaces the marker with the real
+	// skipped outcome (a non-failure terminal, never stale_queued).
+	seedStale(402)
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	postWorkflowRun(t, srv, workflowRunBody("completed", "skipped", 402, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "402", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusCancelled || job.Conclusion != "skipped" {
+		t.Fatalf("re-opened job = status %q conclusion %q, want cancelled/skipped",
+			job.Status, job.Conclusion)
+	}
+
+	// A verdict conclusion survives the reaper (authoritative) and the row
+	// stays terminal: a cancelled verdict row is indistinguishable from a
+	// genuine webhook terminal delivery on a verdict-bearing row, so no
+	// late delivery re-opens it — the monotonic guard refuses the upsert
+	// and the verdict stays.
+	if _, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:       "o/r",
+		Kind:       state.JobKindReview,
+		Status:     state.JobStatusQueued,
+		Conclusion: "APPROVE",
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions", RunID: "403", Attempt: 1,
+		},
+		CreatedAt: time.Now().UTC().Add(-time.Hour),
+		UpdatedAt: time.Now().UTC().Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := srv.ReapStaleQueuedJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("ReapStaleQueuedJobs = (%d, %v), want (1, nil)", n, err)
+	}
+	postWorkflowRun(t, srv, workflowRunBody("completed", "success", 403, 1))
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "403", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != state.JobStatusCancelled || job.Conclusion != "APPROVE" || job.EndedAt == nil {
+		t.Fatalf("verdict-preserved job after late terminal delivery = status %q conclusion %q ended %v, want unchanged cancelled/APPROVE/stamped",
+			job.Status, job.Conclusion, job.EndedAt)
+	}
+}
