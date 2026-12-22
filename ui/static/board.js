@@ -1060,8 +1060,9 @@ function jobRowStatusClass(status) {
 }
 
 // renderJobRow: one execution-history row — status tone, kind, conclusion,
-// workflow (basename), summary, timestamp, and the run link when the ledger
-// captured one.
+// workflow (basename), summary (falling back to the failure reason when the
+// run recorded no summary — issue #825 splits Job.Error out of Job.Summary),
+// timestamp, and the run link when the ledger captured one.
 function renderJobRow(j) {
   const row = el("div", "card-detail-jobs-row");
   const status = String((j && j.status) || "");
@@ -1073,7 +1074,7 @@ function renderJobRow(j) {
   const ref = (j && j.external_ref) || {};
   const workflow = String(ref.workflow || "");
   if (workflow) row.append(el("span", "jobworkflow", workflow.replace(/^.*\//, "")));
-  const summary = String((j && j.summary) || "");
+  const summary = String((j && j.summary) || "") || String((j && j.error) || "");
   if (summary) row.append(el("span", "jobsummary", summary));
   const when = String((j && (j.updated_at || j.created_at)) || "");
   if (when) row.append(el("span", "jobtime", when));

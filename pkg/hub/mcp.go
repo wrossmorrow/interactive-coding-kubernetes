@@ -556,7 +556,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_session_progress",
-			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Additionally, when the hub's JobStore is configured and the session carries a run id, the response includes a jobs array (kind, status, 1-based attempt, conclusion, summary per row, attempt-ascending) with the execution history for the session's run — every attempt of a re-run, so attempt/retry counts come straight from the hub-owned ledger with no GitHub REST calls; the key is omitted fail-open when no job rows match. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Additionally, when the hub's JobStore is configured and the session carries a run id, the response includes a jobs array (kind, status, 1-based attempt, conclusion, summary, error per row, attempt-ascending) with the execution history for the session's run — every attempt of a re-run, so attempt/retry counts come straight from the hub-owned ledger with no GitHub REST calls; the key is omitted fail-open when no job rows match. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -1591,14 +1591,16 @@ type mcpProgressSession struct {
 // mcpProgressJob is one JobStore row enriched into a get_session_progress
 // response (issue #795, Phase 2.1): the compact execution-history projection
 // of one attempt of the caller session's run — kind, status, 1-based
-// attempt, and the bottom-line conclusion/summary — so MCP consumers see the
-// execution history plus attempt/retry counts without transcript spelunking.
+// attempt, and the bottom-line conclusion/summary/failure-reason — so MCP
+// consumers see the execution history plus attempt/retry counts without
+// transcript spelunking.
 type mcpProgressJob struct {
 	Kind       state.JobKind   `json:"kind,omitempty"`
 	Status     state.JobStatus `json:"status,omitempty"`
 	Attempt    int             `json:"attempt,omitempty"`
 	Conclusion string          `json:"conclusion,omitempty"`
 	Summary    string          `json:"summary,omitempty"`
+	Error      string          `json:"error,omitempty"`
 }
 
 const (
@@ -1831,6 +1833,7 @@ func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []
 			Attempt:    j.ExternalRef.Attempt,
 			Conclusion: j.Conclusion,
 			Summary:    j.Summary,
+			Error:      j.Error,
 		})
 	}
 	if len(out) == 0 {
@@ -2165,7 +2168,7 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 	}
 	// Job-history enrichment (issue #795, Phase 2.1): the JobStore rows
 	// for the caller session's run (every attempt of its RunID, kind /
-	// status / attempt / conclusion / summary), so MCP consumers get the
+	// status / attempt / conclusion / summary / error), so MCP consumers get the
 	// execution history plus attempt/retry counts without transcript
 	// spelunking and without any GitHub REST call. Fail-open: no store,
 	// no run id, or no matching rows omit the key entirely.

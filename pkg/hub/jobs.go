@@ -225,7 +225,14 @@ func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Me
 		}
 	}
 	jobError := strings.TrimSpace(meta.Error)
-	jobSummary := archivedAgentSummary(ctx, s.store, strings.TrimSpace(meta.SessionID))
+	// The transcript read is the expensive part of enrichment (full bundle
+	// gunzip), and the update below fills Summary only when empty: skip the
+	// read entirely when the row already carries a summary (e.g. a re-archive
+	// with a metadata-only flush), so the result is never discarded.
+	jobSummary := ""
+	if job.Summary == "" {
+		jobSummary = archivedAgentSummary(ctx, s.store, strings.TrimSpace(meta.SessionID))
+	}
 	taskID := strings.TrimSpace(meta.TaskID)
 	sessionID := strings.TrimSpace(meta.SessionID)
 	if _, uerr := s.jobs.UpdateJob(ctx, job.ID, func(j *state.Job) (*state.Job, error) {
