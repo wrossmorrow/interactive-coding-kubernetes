@@ -168,6 +168,12 @@ type Config struct {
 	// and post a concise close-out (at-most-once guarded by the hub-owned
 	// WaveWrapUpAt stamp). False (default) = unchanged behavior.
 	TasksWaveWrapUp bool
+	// Jobs is the hub-owned execution ledger (issues #793/#797, JobStore
+	// Phase 3.1): the JobRunner dispatch/cancel seam (pkg/hub/jobrunner.go)
+	// persists queued dispatch rows through it. Nil (the default without
+	// --database-url) is the fail-open unconfigured path: dispatch, re-run,
+	// and cancel keep running exactly as before, no ledger rows are written.
+	Jobs state.JobStore
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
 	// POST /internal/sessions/{id}/prompt (issue #532): the ingestor tier
@@ -280,6 +286,11 @@ type Server struct {
 	// prompt to the planner session once every task it authored is
 	// terminal. False = unchanged behavior.
 	tasksWaveWrapUp bool
+
+	// jobs is the hub-owned execution ledger (cfg.Jobs, issues #793/#797):
+	// the JobRunner seam writes queued dispatch rows through it; nil =
+	// fail-open unconfigured (dispatch/cancel proceed, no rows written).
+	jobs state.JobStore
 
 	// waveWrapUpWaitTimeout / waveWrapUpRetryEvery bound the wrap-up
 	// delivery's daemon-wait retry loop (waitForDaemonAndPrompt pattern).
@@ -537,6 +548,7 @@ func NewServer(cfg Config) *Server {
 		eventsCompactPartEvery:   cfg.EventsCompactPartEvery,
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
 		tasks:                    cfg.Tasks,
+		jobs:                     cfg.Jobs,
 		tasksAutoUnblock:         cfg.TasksAutoUnblock,
 		tasksWaveWrapUp:          cfg.TasksWaveWrapUp,
 		waveWrapUpWaitTimeout:    defaultWaveWrapUpWaitTimeout,

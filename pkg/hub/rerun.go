@@ -198,7 +198,17 @@ func (s *Server) evalAutoRerun(ctx context.Context, meta *sessions.Metadata) {
 		log.Printf("auto-rerun: %s: already claimed; skipping", sessionID)
 		return
 	}
-	if err := s.githubPost(ctx, token, runURL+"/rerun", nil, nil); err != nil {
+	// Since issue #797 (JobRunner Phase 3.1) the rerun POST runs through the
+	// provider-agnostic JobRunner seam: the identical API call (nil response
+	// decoding preserved), plus a best-effort queued ledger row for the new
+	// attempt — keyed (github_actions, repo, run_id, run_attempt+1) since
+	// GitHub reuses the run id across re-runs.
+	if _, err := s.githubJobRunner(token).Dispatch(ctx, JobSpec{
+		Kind:       JobKindForSession(meta.SessionKind),
+		Repo:       meta.Repo,
+		RerunRunID: meta.RunID,
+		Attempt:    run.RunAttempt + 1,
+	}); err != nil {
 		var actionErr *boardActionError
 		if errors.As(err, &actionErr) && actionErr.status == http.StatusConflict {
 			// The run is not re-runnable upstream (not completed / already

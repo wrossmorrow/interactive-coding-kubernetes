@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -332,7 +333,16 @@ func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseReques
 			}
 		}
 		inputs := map[string]string{"version": req.TagName, "dry_run": "false"}
-		if err := s.dispatchReleaseWorkflow(ctx, token, req.Repo, workflow, ref, inputs); err != nil {
+		// Since issue #797 (JobRunner Phase 3.1) the dispatch runs through the
+		// provider-agnostic JobRunner seam: identical workflow_dispatch API
+		// call, plus a best-effort queued release-job ledger row.
+		if _, err := s.githubJobRunner(token).Dispatch(ctx, JobSpec{
+			Kind:     state.JobKindRelease,
+			Repo:     req.Repo,
+			Workflow: workflow,
+			Ref:      ref,
+			Inputs:   inputs,
+		}); err != nil {
 			return ReleaseCutResult{}, dispatchCutError(fmt.Errorf("release workflow dispatch failed for %s: %w", req.Repo, err))
 		}
 		return ReleaseCutResult{Dispatched: true, Workflow: workflow}, nil

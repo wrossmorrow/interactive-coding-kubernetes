@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -754,7 +755,15 @@ func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
 		boardError(w, http.StatusBadRequest, "session metadata has no numeric run_id; cannot cancel", id.AccessToken)
 		return
 	}
-	err = s.githubPost(r.Context(), id.AccessToken, s.githubPath(meta.Repo, "actions", "runs", meta.RunID, "cancel"), nil, nil)
+	// Since issue #797 (JobRunner Phase 3.1) the cancel runs through the
+	// provider-agnostic JobRunner seam: the identical cancel POST (202 /
+	// 409 statuses and error chain preserved verbatim for the branches
+	// below). The runner writes no ledger row — the terminal lifecycle
+	// transition belongs to the webhook/archive ingestion path.
+	err = s.githubJobRunner(id.AccessToken).Cancel(r.Context(), JobCancelRef{
+		Repo: meta.Repo,
+		Ref:  &state.JobExternalRef{Provider: string(state.JobProviderGitHubActions), RunID: meta.RunID},
+	})
 	if err == nil {
 		// GitHub accepted the cancel (202). Leave the session active so the
 		// runner's if: always() final archive upload is still accepted.

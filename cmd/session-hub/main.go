@@ -495,6 +495,7 @@ func main() {
 		Tasks:                    taskStore,
 		TasksAutoUnblock:         *tasksAutoUnblock,
 		TasksWaveWrapUp:          *tasksWaveWrapUp,
+		Jobs:                     stores.jobStore,
 		DeploymentIngestToken:    *deploymentIngestToken,
 		InternalDispatchToken:    *internalDispatchToken,
 		WebInternalURL:           webInternalURLTrimmed,
