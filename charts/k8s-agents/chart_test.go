@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
 )
 
 // TestChartMetadata pins issue #489: Chart.yaml must point at the current
@@ -2725,5 +2727,43 @@ func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
 	)
 	if strings.Contains(off, "name: SLACK_USER_MAP") {
 		t.Errorf("listener without userMap and repoScope off must render without SLACK_USER_MAP, got:\n%s", off)
+	}
+}
+
+// TestNotifyFiltersCommentTokens pins issue #847: the notify.filters comment in
+// values.yaml must enumerate the full notify.DefaultFilterTokens set. Operators
+// pinning an explicit allowlist copy this list, so a stale comment silently
+// opts them out of newer event classes (wave_wrapup, release_created, ...).
+func TestNotifyFiltersCommentTokens(t *testing.T) {
+	data, err := os.ReadFile("values.yaml")
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	content := string(data)
+	start := strings.Index(content, "# Recognized tokens:")
+	if start == -1 {
+		t.Fatalf("values.yaml missing the \"# Recognized tokens:\" comment")
+	}
+	// Scan to the end of the comment run for drift: every token must appear
+	// inside the comment block following "Recognized tokens:".
+	var block strings.Builder
+	for _, line := range strings.Split(content[start:], "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#") {
+			break
+		}
+		block.WriteString(strings.ToLower(line))
+		block.WriteString(" ")
+	}
+	comment := block.String()
+	for _, tok := range notify.DefaultFilterTokens {
+		if !strings.Contains(comment, tok) {
+			t.Errorf("values.yaml notify.filters comment is stale: missing token %q "+
+				"(mirror notify.DefaultFilterTokens / docs/OPERATIONS.md), comment:\n%s", tok, comment)
+		}
+	}
+	if !strings.Contains(comment, "docs/operations.md") {
+		t.Errorf("values.yaml notify.filters comment should point at docs/OPERATIONS.md "+
+			"as the authoritative token list, comment:\n%s", comment)
 	}
 }
