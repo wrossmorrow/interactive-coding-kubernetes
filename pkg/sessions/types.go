@@ -243,6 +243,14 @@ type Metadata struct {
 	// ingest path keep it preserved so a repeated finalize cannot re-arm the
 	// rerun.
 	AutoRerunAt string `json:"auto_rerun_at,omitempty"`
+	// WaveWrapUpAt records when the hub delivered the planner wave wrap-up
+	// prompt for a planner session's task wave (issue #778): the RFC3339
+	// timestamp stamped (exactly once, before delivery) when every task the
+	// planner authored reaches a terminal state. Hub-owned at-most-once
+	// guard: daemon flushes never carry it, so mergeHubMetadata keeps it
+	// preserved and duplicate completion signals cannot re-trigger the
+	// wrap-up.
+	WaveWrapUpAt string `json:"wave_wrap_up_at,omitempty"`
 	// Running is a transient runtime flag populated by session-hub responses.
 	Running bool `json:"running,omitempty"`
 }

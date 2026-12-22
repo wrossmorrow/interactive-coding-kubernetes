@@ -112,6 +112,12 @@ func (s *Server) markTaskDoneForIssue(ctx context.Context, repo string, issueNum
 		} else {
 			log.Printf("task lifecycle: task %s closed as %q (not \"completed\"); dependents not auto-unblocked (chain-workflow state_reason gate)", task.ID, strings.TrimSpace(stateReason))
 		}
+		// Wave wrap-up hook (issue #778, flag-gated by cfg.TasksWaveWrapUp):
+		// when this transition completes the planner's wave (every task the
+		// planner authored terminal with at least one done), deliver the
+		// wrap-up prompt. Runs on the actual transition only — repeat close
+		// signals above return updated == nil.
+		s.maybeWaveWrapUp(ctx, updated)
 		return
 	}
 	if alreadyDone && issueCloseSatisfiedDependencies(stateReason) {
@@ -201,6 +207,9 @@ func (s *Server) markTaskDoneForPR(ctx context.Context, repo string, prNumber in
 	}
 	if updated != nil {
 		log.Printf("task lifecycle: task %s done (PR #%d merged)", updated.ID, prNumber)
+		// Wave wrap-up hook (issue #778, flag-gated by cfg.TasksWaveWrapUp):
+		// same CAS-transition-only trigger as the issue-close path above.
+		s.maybeWaveWrapUp(ctx, updated)
 	}
 	return true
 }

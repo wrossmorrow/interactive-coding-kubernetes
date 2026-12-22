@@ -499,6 +499,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			meta.AutoRerunAt = existing.AutoRerunAt
 		}
 
+		// The hub-owned wave wrap-up stamp (issue #778) is sticky the same
+		// way: the archive payload never carries it, so a terminal upload
+		// must not clear the at-most-once guard.
+		if existing != nil && existing.WaveWrapUpAt != "" {
+			meta.WaveWrapUpAt = existing.WaveWrapUpAt
+		}
+
 		// Hub-owned egress denial/escalation fields (issue #362/#363) are
 		// authoritative: recordEgressDenials and clearEgressEscalationRef
 		// write them, and the archive payload carries none of them, so the

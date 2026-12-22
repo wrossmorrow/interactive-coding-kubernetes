@@ -88,6 +88,7 @@ func main() {
 		autoRerunMaxAttemptsFlag = flag.Int("auto-rerun-max-attempts", 2, "total GitHub Actions attempts (the original attempt plus every hub-issued rerun) allowed per run before auto-rerun gives up (issue #556)")
 		boardInterval            = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
 		tasksAutoUnblock         = flag.Bool("tasks-auto-unblock", envBool("TASKS_AUTO_UNBLOCK", false), "opt-in hub-native auto-unblock of queued tasks (issue #733): when a task's linked GitHub issue closes as completed (state_reason == completed, matching the chain workflow's gate), queued dependents whose non-abandoned dependencies are all done get /solve posted on their issue and flip queued → solving (CAS-guarded, idempotent across webhook + poll, inline-retried on transient GitHub failures). false (default) = unchanged behavior: the external chain workflow (.github/workflows/agent-chain-issues.yml) remains the only dispatcher of queued-solve tasks")
+		tasksWaveWrapUp          = flag.Bool("tasks-wave-wrap-up", envBool("SESSION_PLANNER_WAVE_WRAPUP", false), "opt-in planner wave wrap-up (issue #778): when every task a planner session authored reaches a terminal state (done/abandoned) with at least one done, the hub delivers a wrap-up prompt to the planner session — resumed first when paused, skipped when closed — to verify the wave merged, triage [INFO] findings into draft-only follow-ups, and post a concise close-out (at-most-once guarded by the hub-owned WaveWrapUpAt stamp). false (default) = unchanged behavior")
 		githubToken              = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
 		githubAppID              = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
 		githubInstallID          = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
@@ -493,6 +494,7 @@ func main() {
 		DeploymentStore:          deploymentStore,
 		Tasks:                    taskStore,
 		TasksAutoUnblock:         *tasksAutoUnblock,
+		TasksWaveWrapUp:          *tasksWaveWrapUp,
 		DeploymentIngestToken:    *deploymentIngestToken,
 		InternalDispatchToken:    *internalDispatchToken,
 		WebInternalURL:           webInternalURLTrimmed,
@@ -528,6 +530,9 @@ func main() {
 	}
 	if *tasksAutoUnblock {
 		log.Printf("task auto-unblock enabled: issue-close done transitions with state_reason=completed dispatch queued dependents whose deps are all done (--tasks-auto-unblock)")
+	}
+	if *tasksWaveWrapUp {
+		log.Printf("planner wave wrap-up enabled: all-tasks-terminal done transitions deliver a wrap-up prompt to the authoring planner session, resumed when paused (--tasks-wave-wrap-up)")
 	}
 	if ingestorURLEndpoint != "" {
 		log.Printf("webhook proxy enabled (POST /webhooks/github -> %s)", ingestorURLEndpoint)

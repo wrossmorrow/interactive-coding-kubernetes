@@ -159,6 +159,15 @@ type Config struct {
 	// (default) = unchanged behavior; the external chain workflow
 	// (.github/workflows/agent-chain-issues.yml) remains the dispatcher.
 	TasksAutoUnblock bool
+	// TasksWaveWrapUp enables the planner wave wrap-up (issue #778,
+	// --tasks-wave-wrap-up / SESSION_PLANNER_WAVE_WRAPUP): when the last
+	// task a planner session authored reaches done (every wave task
+	// terminal with at least one done), the hub delivers a wrap-up prompt
+	// to the planner — resumed first when paused, skipped when closed — to
+	// verify the wave landed, triage findings into draft-only follow-ups,
+	// and post a concise close-out (at-most-once guarded by the hub-owned
+	// WaveWrapUpAt stamp). False (default) = unchanged behavior.
+	TasksWaveWrapUp bool
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
 	// POST /internal/sessions/{id}/prompt (issue #532): the ingestor tier
@@ -265,6 +274,24 @@ type Server struct {
 	// all done (pkg/hub/taskunblock.go). False = the external chain
 	// workflow stays the only dispatcher (unchanged behavior).
 	tasksAutoUnblock bool
+
+	// tasksWaveWrapUp is the issue #778 flag (cfg.TasksWaveWrapUp): the
+	// wave-completion hook (pkg/hub/wavewrapup.go) delivers a wrap-up
+	// prompt to the planner session once every task it authored is
+	// terminal. False = unchanged behavior.
+	tasksWaveWrapUp bool
+
+	// waveWrapUpWaitTimeout / waveWrapUpRetryEvery bound the wrap-up
+	// delivery's daemon-wait retry loop (waitForDaemonAndPrompt pattern).
+	// Default defaultWaveWrapUpWaitTimeout / defaultWaveWrapUpRetryEvery;
+	// tests shorten them.
+	waveWrapUpWaitTimeout time.Duration
+	waveWrapUpRetryEvery  time.Duration
+
+	// waveWrapUpWG tracks the in-flight wave wrap-up delivery goroutines
+	// (maybeWaveWrapUp detaches them from the webhook/poll request).
+	// Non-observational: production code never reads it; tests wait on it.
+	waveWrapUpWG sync.WaitGroup
 
 	// unblockPostBackoffs are the pauses between the inline /solve post
 	// attempts of dispatchUnblockedTask (issue #743 review): the hook
@@ -505,6 +532,9 @@ func NewServer(cfg Config) *Server {
 		mcpTokens:                normalizeMCPTokens(cfg.MCPTokens),
 		tasks:                    cfg.Tasks,
 		tasksAutoUnblock:         cfg.TasksAutoUnblock,
+		tasksWaveWrapUp:          cfg.TasksWaveWrapUp,
+		waveWrapUpWaitTimeout:    defaultWaveWrapUpWaitTimeout,
+		waveWrapUpRetryEvery:     defaultWaveWrapUpRetryEvery,
 		unblockPostBackoffs:      defaultTaskUnblockPostBackoffs,
 		allowedHosts:             hosts,
 		tokens:                   tm,

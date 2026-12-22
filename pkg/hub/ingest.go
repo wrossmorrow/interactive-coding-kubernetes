@@ -246,6 +246,10 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	// Hub-owned auto-rerun claim (issue #556) is authoritative: daemon
 	// flushes never carry it, so an existing claim must survive every flush.
 	incoming.AutoRerunAt = existing.AutoRerunAt
+	// Hub-owned wave wrap-up stamp (issue #778): stamped exactly once when
+	// the hub delivers a planner wave's wrap-up prompt; daemon flushes never
+	// carry it, so the at-most-once guard must survive every flush.
+	incoming.WaveWrapUpAt = existing.WaveWrapUpAt
 	incoming.WakeupsSinceHumanTurn = existing.WakeupsSinceHumanTurn
 	incoming.LastProcessedReviewID = existing.LastProcessedReviewID
 	incoming.LastReviewSessionID = existing.LastReviewSessionID
