@@ -522,11 +522,31 @@ func (s *Server) handleInternalTurnEnd(w http.ResponseWriter, r *http.Request) {
 	// assistant message from the store. Best-effort fail-open: a read error
 	// leaves full_text empty (the 2 KB summary still ships) and never fails
 	// the 200 response.
+	//
+	// Staleness guard (issue #818): on resumed planner sessions the daemon's
+	// pre-flush can race pi's JSONL write (or the Uploader resume/compaction
+	// offset can skip the new turn's lines), so ReadTranscript may still hold
+	// the PREVIOUS turn's assistant message. req.Summary is the live tail of
+	// the just-finished message (the daemon's capTurnSummary keeps the tail),
+	// so when it is non-empty the uncapped extracted text must end with it;
+	// a mismatch means the transcript is stale — log and publish summary-only
+	// instead of shipping stale earlier-turn text. An empty summary (the
+	// daemon captured nothing) leaves nothing to verify against, so the
+	// current behavior stands.
 	fullText := ""
 	if msgs, err := sessions.ReadTranscript(r.Context(), s.store, id); err != nil {
 		log.Printf("hub: turn-end transcript read for session %s failed (%v); publishing summary-only planner_turn_end", id, err)
 	} else {
-		fullText = latestAssistantText(msgs)
+		// Compare against the UNCAPPED text: latestAssistantText's 24 KB
+		// head cap would slice the summary (a tail excerpt) off long
+		// messages, making HasSuffix fail spuriously. Cap only for the
+		// payload.
+		text := latestAssistantText(msgs)
+		if text != "" && req.Summary != "" && !strings.HasSuffix(text, req.Summary) {
+			log.Printf("WARNING: turn-end transcript for session %s is stale (latest assistant text does not end with the live summary); publishing summary-only planner_turn_end", id)
+		} else {
+			fullText = capOnRuneBoundary(text, maxTurnEndFullTextBytes)
+		}
 	}
 	payload := map[string]any{
 		"type":       "planner_turn_end",
@@ -568,8 +588,9 @@ func capOnRuneBoundary(s string, max int) string {
 }
 
 // latestAssistantText returns the text of the latest non-empty assistant
-// message in the transcript, capped at maxTurnEndFullTextBytes on a rune
-// boundary (issue #641), or "" when the transcript holds no assistant text.
+// message in the transcript (uncapped), or "" when the transcript holds no
+// assistant text. Callers cap the payload themselves (issue #818: the
+// staleness guard must compare against the uncapped tail).
 func latestAssistantText(msgs []map[string]any) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		role, _ := msgs[i]["role"].(string)
@@ -577,7 +598,7 @@ func latestAssistantText(msgs []map[string]any) string {
 			continue
 		}
 		if txt := strings.TrimSpace(extractMessageText(msgs[i])); txt != "" {
-			return capOnRuneBoundary(txt, maxTurnEndFullTextBytes)
+			return txt
 		}
 	}
 	return ""
