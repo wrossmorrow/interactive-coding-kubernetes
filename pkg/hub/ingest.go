@@ -223,6 +223,24 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	if len(incoming.IssueRefs) == 0 && len(existing.IssueRefs) > 0 {
 		incoming.IssueRefs = existing.IssueRefs
 	}
+	// Hub-owned CI run linkage (issue #813): run_id/run_attempt are stamped
+	// onto the session by the archive ingest, and exact-attempt JobStore
+	// matching (enrichArchivedSessionJob/jobStoreRunState) depends on them, so
+	// a daemon flush that omits both must not revert the stored linkage to
+	// empty (fail-open to latest-attempt matching silently loses the row).
+	// First-wins: a non-empty incoming value still updates it. A changed
+	// non-empty incoming run id means the session was re-triggered as a new
+	// run: the stored attempt belongs to the old run, so it must not be
+	// carried over to pin the new run to an attempt row that never existed
+	// (enrichArchivedSessionJob has no latest-attempt fallback on an
+	// exact-attempt lookup miss).
+	runIDChanged := incoming.RunID != "" && incoming.RunID != existing.RunID
+	if incoming.RunID == "" && existing.RunID != "" {
+		incoming.RunID = existing.RunID
+	}
+	if incoming.RunAttempt == 0 && existing.RunAttempt > 0 && !runIDChanged {
+		incoming.RunAttempt = existing.RunAttempt
+	}
 	// Hub-owned task linkage (issue #730): TaskID is stamped solely by the hub
 	// (archive ingest / settings link via the (repo, issue) reverse lookup);
 	// the daemon never legitimately originates task_id, it only round-trips
