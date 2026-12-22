@@ -1267,6 +1267,20 @@ func (n *Notifier) sessionLink(sessionID string) string {
 	return n.publicURL + "/#s/" + sessionID
 }
 
+// sessionDraftLink builds the hub deep link to a session view with the
+// issue-drafts panel selecting one draft ("#s/<id>?draft=<taskID>", the URL
+// form the sessions-view draft panel resolves — issue #815). Same PublicURL
+// gating and URL-safe id validation as sessionLink: the task id is
+// hub-generated, but garbage still fails closed to no link rather than
+// rendering a forged/broken mrkdwn URL.
+func (n *Notifier) sessionDraftLink(sessionID, taskID string) string {
+	base := n.sessionLink(sessionID)
+	if base == "" || !sessionIDPattern.MatchString(taskID) {
+		return ""
+	}
+	return base + "?draft=" + taskID
+}
+
 // taskLink builds the hub deep link to a board task card (the SPA opens
 // tasks at <publicURL>/#task/<repo>/pr:<N> or .../issue:<N>) when a public
 // URL is configured and the session carries a PR or issue anchor. PR wins

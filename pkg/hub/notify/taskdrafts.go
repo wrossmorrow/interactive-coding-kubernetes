@@ -104,12 +104,22 @@ func (n *Notifier) postTaskDraftMessages(ctx context.Context, key, sessionID str
 		}
 		fact := slackifierDraftFact{ordinal: i, title: task.Title, deps: task.ExternalDependsOn}
 		text := renderDraftMessage(i+1, len(tasks), fact, "")
+		// Issue #816: deep-link the compact message to the hub session view
+		// with THIS task's draft selected ("#s/<sessionID>?draft=<taskID>",
+		// the form the sessions-view draft panel resolves). The link rides
+		// inside the draftMessageMaxRunes budget (appendDraftLink) and is
+		// empty without a PublicURL or on an invalid id — then the render is
+		// byte-for-byte the pre-#816 compact shape. It survives re-renders
+		// for free: taskDraftUpdate re-renders from the same task facts.
+		text = appendDraftLink(text, n.sessionDraftLink(sessionID, task.ID), "View full draft")
 		n.deliverTaskDraft(ctx, sessionID, task, text, threadChannel, threadTS)
 	}
 	if len(tasks) > maxDraftMessages {
-		n.deliverTaskDraft(ctx, sessionID, state.Task{},
+		// Overflow note links to the plain session view (issue #816).
+		note := appendDraftLink(
 			fmt.Sprintf("\u2026and %d more drafts \u2014 full chain lives in the session transcript", len(tasks)-maxDraftMessages),
-			threadChannel, threadTS)
+			n.sessionLink(sessionID), "View all drafts")
+		n.deliverTaskDraft(ctx, sessionID, state.Task{}, note, threadChannel, threadTS)
 	}
 }
 
