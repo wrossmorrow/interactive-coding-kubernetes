@@ -135,6 +135,21 @@ func jobStatusIsTerminal(s state.JobStatus) bool {
 	return false
 }
 
+// isSessionOutcomeConclusion reports whether c is one of the provisional
+// session-derived outcome conclusions ("success"/"failure" — the only values
+// enrichArchivedSessionJob derives from a session's exit code and error when
+// no verdict is present). It is deliberately disjoint from both the review
+// verdict vocabulary (REQUEST_CHANGES, APPROVE, READY, HOLD, …) and the rest
+// of the GitHub conclusion vocabulary (cancelled, neutral, skipped,
+// timed_out, stale, action_required): on a non-terminal job row a stored
+// conclusion of "success"/"failure" can only have come from archive
+// enrichment (webhookJobRun only stamps conclusions on terminal deliveries),
+// so mergeWorkflowRunJob treats it as provisional and lets the completed
+// webhook's authoritative conclusion supersede it.
+func isSessionOutcomeConclusion(c string) bool {
+	return c == "success" || c == "failure"
+}
+
 // jobStatusRankOf is the hub-side monotonic lifecycle rank of s (queued 0,
 // running 1, any terminal 2, unknown -1): the webhook merge advances a job
 // only when the incoming status ranks strictly higher (mirroring the store's
