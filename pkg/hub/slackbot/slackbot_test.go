@@ -2582,6 +2582,12 @@ func TestSubmitSuffixBlockedWithQueueLabelFailure(t *testing.T) {
 	if !strings.Contains(got, "NOT queued") {
 		t.Fatalf("submitSuffix(%+v) = %q, want the queued-solve label failure surfaced alongside the blockers", sub, got)
 	}
+	// The #833 contract: the not-queued branches must keep the manual re-run
+	// guidance — pin the retained string so dropping the else-branch text
+	// fails the test even if "NOT queued" survives.
+	if !strings.Contains(got, "re-run !submit after they close") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the retained manual re-run guidance on the label-failure path", sub, got)
+	}
 	// Control: a plain blocked submission must not claim a label failure.
 	plain := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9", BlockedBy: `task-dep ("Dep", submitted)`}
 	if got := submitSuffix(plain); strings.Contains(got, "NOT queued") {
@@ -2619,6 +2625,22 @@ func TestSubmitSuffixBlockedReusedNotQueued(t *testing.T) {
 	}
 	if strings.Contains(got, "automatically") {
 		t.Fatalf("submitSuffix(%+v) = %q, a blocked re-dispatch is not queued and must not claim auto-dispatch", sub, got)
+	}
+}
+
+// TestSubmitSuffixBlockedReusedQueued: a solve-mode re-dispatch refusal on
+// the reuse branch can carry Queued: true from the ledger's QueuedDispatched
+// (pkg/hub/tasksubmit.go reuse branch). The issue genuinely carries the
+// queued-solve label, so the queued auto-dispatch wording is accurate here
+// (issue #836 review) — pin it and pin that no manual re-run is asked for.
+func TestSubmitSuffixBlockedReusedQueued(t *testing.T) {
+	sub := hub.PlannerDraftSubmission{Title: "Target", IssueNumber: 12, HTMLURL: "https://github.com/o/r/issues/12", Reused: true, Queued: true, BlockedBy: `task-dep ("Dep", submitted)`}
+	got := submitSuffix(sub)
+	if !strings.Contains(got, "queued") || !strings.Contains(got, "automatically") {
+		t.Fatalf("submitSuffix(%+v) = %q, want the queued auto-dispatch wording", sub, got)
+	}
+	if strings.Contains(got, "re-run !submit") {
+		t.Fatalf("submitSuffix(%+v) = %q, a queued blocked re-dispatch must not ask for a manual re-run", sub, got)
 	}
 }
 
