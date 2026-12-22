@@ -2711,7 +2711,7 @@ func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected render with auth.repoScope=true and a Socket Mode listener without notify.slack.userMap to fail, got:\n%s", out)
 	}
-	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.userMap when auth.repoScope=true") {
+	if !strings.Contains(string(out), "notify.slack.appTokenSecret requires notify.slack.userMap") {
 		t.Errorf("expected the repoScope/Slack listener userMap guard error, got:\n%s", out)
 	}
 	// With userMap set, the same render succeeds and carries SLACK_USER_MAP.
@@ -2729,6 +2729,79 @@ func TestRepoScopeSlackListenerRequiresUserMap(t *testing.T) {
 	if strings.Contains(off, "name: SLACK_USER_MAP") {
 		t.Errorf("listener without userMap and repoScope off must render without SLACK_USER_MAP, got:\n%s", off)
 	}
+}
+
+// TestUsersListSatisfiesSlackListenerGuards proves the #852 review fix: the
+// two pre-existing fail-closed Socket Mode listener guards (appTokenSecret
+// requires an allowlist; repoScope requires a GitHub-login mapping) consult
+// the resolved users: union, so a users:-only onboarding renders instead of
+// hard-failing — while the guards still fail closed when both surfaces are
+// empty.
+func TestUsersListSatisfiesSlackListenerGuards(t *testing.T) {
+	// Guard 1: users-only allowlist feeds SLACK_ALLOWED_USERS, so the
+	// appTokenSecret/allowedUsers guard must pass without the flat field.
+	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+users:
+  - github: alice
+    slack: U0123ABC
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+`)
+	hub := ingestorDoc(t, out, "Deployment", "name: session-hub\n")
+	if !strings.Contains(hub, "name: SLACK_ALLOWED_USERS") || !strings.Contains(hub, `value: "U0123ABC"`) {
+		t.Errorf("users-only listener render must carry SLACK_ALLOWED_USERS=U0123ABC, got:\n%s", hub)
+	}
+
+	// Guard 2: users-only userMap satisfies the repoScope guard; SLACK_USER_MAP
+	// must render the users[].slack→users[].github pair.
+	scoped := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+  repoScope: true
+wakeup:
+  githubAppSecretName: gh-app
+sandbox:
+  githubApp:
+    appId: 42
+    installationId: 7
+users:
+  - github: alice
+    slack: U0123ABC
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+    allowedUsers: U1
+`)
+	if !strings.Contains(scoped, "name: SESSION_AUTH_REPO_SCOPE") || !strings.Contains(scoped, `value: "U0123ABC:alice"`) {
+		t.Errorf("users-only repoScope listener render must carry SESSION_AUTH_REPO_SCOPE and SLACK_USER_MAP=U0123ABC:alice, got:\n%s", scoped)
+	}
+
+	// Both surfaces empty still fails closed on each guard.
+	expectChartRenderFail(t, `
+auth:
+  mode: proxy-headers
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+`, "notify.slack.appTokenSecret requires notify.slack.allowedUsers")
+	expectChartRenderFail(t, `
+auth:
+  mode: proxy-headers
+  repoScope: true
+wakeup:
+  githubAppSecretName: gh-app
+notify:
+  slack:
+    appTokenSecret: slack-app
+    channel: C123
+    allowedUsers: U1
+`, "notify.slack.appTokenSecret requires notify.slack.userMap")
 }
 
 // TestNotifyFiltersCommentTokens pins issue #847: the notify.filters comment in

@@ -61,8 +61,9 @@ app.kubernetes.io/component: ingestor
          adminUsers:        list of GitHub logins (SESSION_AUTH_ADMIN_USERS)
          slackAllowedUsers: comma-joined Slack member IDs (SLACK_ALLOWED_USERS)
          slackUserMap:      comma-joined memberID:login pairs (SLACK_USER_MAP)
-       With `users:` empty the output is exactly what the flat fields render
-       today, so existing installs upgrade byte-identically. */}}
+       With `users:` empty the output matches the flat fields' env values
+       (entries are trimmed/deduped in normalization, functionally identical
+       in Go), so existing installs upgrade unchanged. */}}
 {{- define "k8s-agents.usersResolved" -}}
 {{- $users := .Values.users | default list -}}
 {{- $flatAllowed := .Values.auth.allowedUsers | default list -}}

@@ -592,7 +592,8 @@ auth:
 # Unified user onboarding list (issue #852): one entry per person replaces
 # hand-editing four independent flat fields across three shapes. Each entry
 # merges into the env renders below — nothing new is wired, so with this list
-# empty the render is byte-identical to today's flat-field output:
+# empty the render produces the same env values as today's flat-field output
+# (lists are trimmed/deduped while merging, functionally identical in Go):
 #   users[].github → SESSION_AUTH_ALLOWED_USERS (union with auth.allowedUsers)
 #   users[].admin  → SESSION_AUTH_ADMIN_USERS (union with auth.adminUsers)
 #   users[].slack  → SLACK_ALLOWED_USERS (union with notify.slack.allowedUsers)

@@ -164,8 +164,8 @@
 {{- if and .botTokenSecret (not .channel) }}
 {{ fail "notify.slack.botTokenSecret requires notify.slack.channel: the Bot Token notifier posts via chat.postMessage, which needs a target channel" }}
 {{- end }}
-{{- if and .appTokenSecret (not .allowedUsers) }}
-{{ fail "notify.slack.appTokenSecret requires notify.slack.allowedUsers: the Socket Mode listener is fail-closed and rejects every command without an allowlist" }}
+{{- if and .appTokenSecret (not (or .allowedUsers $usersResolved.slackAllowedUsers)) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.allowedUsers (or a users: entry with slack): the Socket Mode listener is fail-closed and rejects every command without an allowlist" }}
 {{- end }}
 {{- if and .appTokenSecret (not (or .channel .listenerChannel)) }}
 {{ fail "notify.slack.appTokenSecret requires notify.slack.channel (or notify.slack.listenerChannel): the Go listener binds its channel to SLACK_CHANNEL and stays fully inert without one" }}
@@ -207,8 +207,8 @@
        cleanly yet reject 100% of commands. Same silently-broken-listener
        shape as the guards above, so refuse it at render time. */}}
 {{- with .Values.notify.slack }}
-{{- if and $.Values.auth.repoScope .appTokenSecret (not .userMap) }}
-{{ fail "notify.slack.appTokenSecret requires notify.slack.userMap when auth.repoScope=true: the repo-scope authorizer denies every Slack sender without a GitHub-login mapping (the hub only logs a startup WARNING), so the Socket Mode listener would render cleanly yet reject 100% of commands" }}
+{{- if and $.Values.auth.repoScope .appTokenSecret (not (or .userMap $usersResolved.slackUserMap)) }}
+{{ fail "notify.slack.appTokenSecret requires notify.slack.userMap (or users: entries pairing github+slack) when auth.repoScope=true: the repo-scope authorizer denies every Slack sender without a GitHub-login mapping (the hub only logs a startup WARNING), so the Socket Mode listener would render cleanly yet reject 100% of commands" }}
 {{- end }}
 {{- end }}
 {{- /* Issue #534 review: SESSION_HUB_WEB_INTERNAL_URL alone makes every
