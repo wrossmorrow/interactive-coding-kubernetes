@@ -169,7 +169,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 		// deliver rooted/threaded the overview under key before this runs,
 		// so a re-rooted overview's fresh ts is picked up here; no mapping
 		// means the drafts root as top-level messages.
-		ch, ts, ok, err := n.threads.Lookup(ctx, key)
+		ch, ts, _, ok, err := n.threads.Lookup(ctx, key)
 		switch {
 		case err != nil:
 			n.logThreadErr("thread lookup", err)
@@ -218,7 +218,7 @@ func (n *Notifier) postDraftMessages(ctx context.Context, key string, f fields, 
 					// Reaction seam (issue #647): record this draft message's
 					// (channel, ts) under "<sessionID>#draft:<i>#<fp>".
 					ch := firstNonEmpty(res.Channel, threadChannel)
-					if perr := n.threads.Put(ctx, seamKey, ch, res.TS); perr != nil {
+					if perr := n.threads.Put(ctx, seamKey, ch, res.TS, ""); perr != nil {
 						n.logThreadErr("thread record", perr)
 					}
 				}

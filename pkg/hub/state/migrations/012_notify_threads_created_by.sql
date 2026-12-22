@@ -1,0 +1,11 @@
+-- 012_notify_threads_created_by.sql — thread-creator column for
+-- notify_threads (issue #786). The Slack Socket/Slash listeners know the
+-- invoking member (sp.UserID) when they record a thread mapping via
+-- threads.Put, but the table carried no user column, so by the time a
+-- pr_review or needs-attention event arrives the originating Slack user is
+-- unrecoverable and the notifier cannot @-mention the human the pipeline
+-- needs. NULL keeps pre-#786 rows (and notifier-authored roots, which
+-- record no creator) distinguishable from an empty creator; the Go stores
+-- scan NULL as "". DDL is IF NOT EXISTS per the 001/002 convention
+-- (idempotent if applied twice).
+ALTER TABLE notify_threads ADD COLUMN IF NOT EXISTS created_by TEXT;

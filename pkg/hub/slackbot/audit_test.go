@@ -93,8 +93,8 @@ func TestAuditHappyPathWithTag(t *testing.T) {
 		_, ok := th.get("sess-audit")
 		return ok
 	})
-	if entry, _ := th.get("sess-audit"); entry != [2]string{"C1", "111.222"} {
-		t.Fatalf("thread mapping = %v, want (C1, 111.222)", entry)
+	if entry, _ := th.get("sess-audit"); entry != [3]string{"C1", "111.222", "U1"} {
+		t.Fatalf("thread mapping = %v, want (C1, 111.222, creator U1)", entry)
 	}
 	waitFor(t, "in-thread link reply", func() bool {
 		for _, p := range slack.snapshot() {

@@ -137,7 +137,7 @@ func newRootSummaryHarness(t *testing.T, evtLog events.EventLog) (*Notifier, *sl
 	t.Helper()
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(context.Background(), "s1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(context.Background(), "s1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
@@ -425,7 +425,7 @@ func TestRootSummaryChatUpdateSkipsStaleRoot(t *testing.T) {
 			// the update is skipped, not retried.
 			stub, srv := newSlackStub(t, `{"ok":false,"error":"`+slackErr+`"}`)
 			threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-			if err := threads.Put(context.Background(), "s1", "C1", "100.0001"); err != nil {
+			if err := threads.Put(context.Background(), "s1", "C1", "100.0001", ""); err != nil {
 				t.Fatal(err)
 			}
 			n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
@@ -512,7 +512,7 @@ func TestRootSummaryRehydrateRebuildsRootAfterRestart(t *testing.T) {
 
 	// The thread mapping survives the restart (Postgres backing in prod).
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	stub, srv := newSlackStub(t)
@@ -565,7 +565,7 @@ func TestRootSummaryRehydrateClosesReplayGap(t *testing.T) {
 		Payload: issueCreatedPayload(7, "Gap event", "s1", false, false)}}
 
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	stub, srv := newSlackStub(t)
@@ -610,7 +610,7 @@ func TestRootSummaryRehydrateOrderingKeepsMergedDone(t *testing.T) {
 		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
 
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	stub, srv := newSlackStub(t)
@@ -825,7 +825,7 @@ func TestRehydrateCursorLeapfrogStillDeliversPostHorizonAlert(t *testing.T) {
 			Payload: issueCreatedPayload(8, "Mid-window", "s2", false, false)}}
 
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	stub, srv := newSlackStub(t)
@@ -873,7 +873,7 @@ func TestStartDoesNotBlockOnUnreachableSlack(t *testing.T) {
 	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
 		Payload: issueCreatedPayload(5, "First", "s1", false, false)})
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
-	if err := threads.Put(ctx0, "s1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(ctx0, "s1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 

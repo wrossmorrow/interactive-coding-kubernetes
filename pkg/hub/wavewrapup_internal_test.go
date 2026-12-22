@@ -427,7 +427,7 @@ func TestWaveWrapClosedForkInheritsThreadMapping(t *testing.T) {
 	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
 	threads := notify.NewMemoryThreadStore(time.Hour)
 	srv.notifyThreadStore = threads
-	if err := threads.Put(ctx, "sess-wave", "C-wave", "111.222"); err != nil {
+	if err := threads.Put(ctx, "sess-wave", "C-wave", "111.222", ""); err != nil {
 		t.Fatal(err)
 	}
 	seedWaveTask(t, tasks, "task-cf-1", 1, state.TaskStatusSolving)
@@ -437,7 +437,7 @@ func TestWaveWrapClosedForkInheritsThreadMapping(t *testing.T) {
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
 	}
-	ch, tsRef, ok, err := threads.Lookup(ctx, sp.spawnSpecs()[0].SessionID)
+	ch, tsRef, _, ok, err := threads.Lookup(ctx, sp.spawnSpecs()[0].SessionID)
 	if err != nil {
 		t.Fatal(err)
 	}

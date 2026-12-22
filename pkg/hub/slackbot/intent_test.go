@@ -197,7 +197,7 @@ func TestIntentSubmitAllAndSolve(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{subs: []hub.PlannerDraftSubmission{
 		{Title: "Fix widget race", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1", Solve: true},
@@ -238,7 +238,7 @@ func TestIntentChatForwardsPrompt(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-8", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-8", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{}
 	llm := newIntentLLM(t, `{"intent":"chat","indices":[],"mode":"none"}`)
@@ -265,7 +265,7 @@ func TestIntentLongNonActionMessageSkipsClassifier(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-7", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-7", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{}
 	llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0],"mode":"none"}`)
@@ -308,7 +308,7 @@ func TestIntentAdversarialClassificationsFailSafe(t *testing.T) {
 			slack := &slackFake{}
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
-			_ = th.Put(context.Background(), "sess-6", "C1", "333.444")
+			_ = th.Put(context.Background(), "sess-6", "C1", "333.444", "")
 			disp := &fakeDispatch{}
 			selector := &fakeSelector{}
 			llm := newIntentLLM(t, answer)
@@ -332,7 +332,7 @@ func TestIntentTransportFailuresForward(t *testing.T) {
 		slack := &slackFake{}
 		srv := newFakeServer(t, slack)
 		th := newMemThreads()
-		_ = th.Put(context.Background(), "sess-5", "C1", "333.444")
+		_ = th.Put(context.Background(), "sess-5", "C1", "333.444", "")
 		disp := &fakeDispatch{}
 		selector := &fakeSelector{}
 		llm := newIntentLLM(t, "")
@@ -353,7 +353,7 @@ func TestIntentTransportFailuresForward(t *testing.T) {
 		slack := &slackFake{}
 		srv := newFakeServer(t, slack)
 		th := newMemThreads()
-		_ = th.Put(context.Background(), "sess-4", "C1", "333.444")
+		_ = th.Put(context.Background(), "sess-4", "C1", "333.444", "")
 		disp := &fakeDispatch{}
 		selector := &fakeSelector{}
 		llm := newIntentLLM(t, "")
@@ -377,7 +377,7 @@ func TestIntentTransportFailuresForward(t *testing.T) {
 		slack := &slackFake{}
 		srv := newFakeServer(t, slack)
 		th := newMemThreads()
-		_ = th.Put(context.Background(), "sess-3", "C1", "333.444")
+		_ = th.Put(context.Background(), "sess-3", "C1", "333.444", "")
 		disp := &fakeDispatch{}
 		selector := &fakeSelector{}
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -395,7 +395,7 @@ func TestIntentTransportFailuresForward(t *testing.T) {
 		slack := &slackFake{}
 		srv := newFakeServer(t, slack)
 		th := newMemThreads()
-		_ = th.Put(context.Background(), "sess-2", "C1", "333.444")
+		_ = th.Put(context.Background(), "sess-2", "C1", "333.444", "")
 		disp := &fakeDispatch{}
 		selector := &fakeSelector{}
 		llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0],"mode":"none"}`)
@@ -417,7 +417,7 @@ func TestIntentNoDraftsForwards(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-1", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-1", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{}
 	llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0],"mode":"none"}`)
@@ -448,7 +448,7 @@ func TestIntentDisabledWithoutConfig(t *testing.T) {
 			slack := &slackFake{}
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
-			_ = th.Put(context.Background(), "sess-0", "C1", "333.444")
+			_ = th.Put(context.Background(), "sess-0", "C1", "333.444", "")
 			disp := &fakeDispatch{}
 			selector := &fakeSelector{}
 			llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0],"mode":"solve"}`)
@@ -480,7 +480,7 @@ func TestIntentTokenNeverLogged(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-t", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-t", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{}
 	llm := newIntentLLM(t, `{"intent":"chat","indices":[],"mode":"none"}`)
@@ -547,14 +547,14 @@ func TestIntentConfirmationUsesOriginatingThread(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-r", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-r", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{
 		subs: []hub.PlannerDraftSubmission{
 			{Title: "Fix widget race", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1"},
 		},
 	}
-	selector.onSubmit = func() { _ = th.Put(context.Background(), "sess-r", "C2", "999.999") }
+	selector.onSubmit = func() { _ = th.Put(context.Background(), "sess-r", "C2", "999.999", "") }
 	llm := newIntentLLM(t, `{"intent":"submit_drafts","indices":[0],"mode":"none"}`)
 	l := newIntentListener(t, srv.URL, &fakeDraftReader{drafts: threeDrafts()}, selector, llm.srvURL, "m", disp, th)
 	driveThreadReply(t, l, disp, selector, "submit the drafts")
@@ -582,7 +582,7 @@ func TestIntentConfirmationSurfacesPerDraftVerdicts(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-qv", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-qv", "C1", "333.444", "")
 	disp := &fakeDispatch{}
 	selector := &fakeSelector{subs: []hub.PlannerDraftSubmission{
 		{Title: "Fix widget race", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1", Queued: true},

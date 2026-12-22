@@ -134,8 +134,8 @@ func (s *slackStub) expectQuiet(t *testing.T) {
 // roots without breaking delivery.
 type brokenThreadStore struct{}
 
-func (brokenThreadStore) Lookup(context.Context, string) (string, string, bool, error) {
-	return "", "", false, errors.New("store down")
+func (brokenThreadStore) Lookup(context.Context, string) (string, string, string, bool, error) {
+	return "", "", "", false, errors.New("store down")
 }
 func (brokenThreadStore) LookupByThread(context.Context, string, string) (string, bool, error) {
 	return "", false, errors.New("store down")
@@ -143,7 +143,7 @@ func (brokenThreadStore) LookupByThread(context.Context, string, string) (string
 func (brokenThreadStore) LookupAllByThread(context.Context, string, string) ([]string, error) {
 	return nil, errors.New("store down")
 }
-func (brokenThreadStore) Put(context.Context, string, string, string) error {
+func (brokenThreadStore) Put(context.Context, string, string, string, string) error {
 	return errors.New("store down")
 }
 
@@ -153,7 +153,7 @@ type recordingThreadStore struct {
 	puts   atomic.Int64
 }
 
-func (s *recordingThreadStore) Lookup(ctx context.Context, key string) (string, string, bool, error) {
+func (s *recordingThreadStore) Lookup(ctx context.Context, key string) (string, string, string, bool, error) {
 	return s.memory.Lookup(ctx, key)
 }
 
@@ -165,9 +165,9 @@ func (s *recordingThreadStore) LookupAllByThread(ctx context.Context, channel, t
 	return s.memory.LookupAllByThread(ctx, channel, threadTS)
 }
 
-func (s *recordingThreadStore) Put(ctx context.Context, key, channel, threadTS string) error {
+func (s *recordingThreadStore) Put(ctx context.Context, key, channel, threadTS, createdBy string) error {
 	s.puts.Add(1)
-	return s.memory.Put(ctx, key, channel, threadTS)
+	return s.memory.Put(ctx, key, channel, threadTS, createdBy)
 }
 
 // TestSessionEventsThreadIntoRoot is the core issue #505 behavior: the first
@@ -314,7 +314,7 @@ func TestStaleThreadTsRerootOnFinalAttemptNotDropped(t *testing.T) {
 	// Pre-seed a stale mapping so the first event threads immediately and
 	// burns the retry budget exactly as the review scenario describes.
 	store := newMemoryThreadStore(time.Hour, time.Now)
-	if err := store.Put(context.Background(), "s1", "C1", "111.0001"); err != nil {
+	if err := store.Put(context.Background(), "s1", "C1", "111.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "egress_denied", func(c *Config) {
@@ -570,36 +570,36 @@ func TestMemoryThreadStoreTTLAndBound(t *testing.T) {
 	s := newMemoryThreadStore(time.Hour, now)
 	ctx := context.Background()
 
-	if _, _, ok, err := s.Lookup(ctx, "k"); err != nil || ok {
+	if _, _, _, ok, err := s.Lookup(ctx, "k"); err != nil || ok {
 		t.Fatalf("absent lookup = (%v, %v), want (false, nil)", ok, err)
 	}
-	if err := s.Put(ctx, "k", "C1", "111.222"); err != nil {
+	if err := s.Put(ctx, "k", "C1", "111.222", ""); err != nil {
 		t.Fatal(err)
 	}
-	if ch, ts, ok, err := s.Lookup(ctx, "k"); err != nil || !ok || ch != "C1" || ts != "111.222" {
+	if ch, ts, _, ok, err := s.Lookup(ctx, "k"); err != nil || !ok || ch != "C1" || ts != "111.222" {
 		t.Fatalf("lookup = (%q, %q, %v, %v), want (C1, 111.222, true, nil)", ch, ts, ok, err)
 	}
 	// Overwrite (re-root refresh).
-	if err := s.Put(ctx, "k", "C2", "333.444"); err != nil {
+	if err := s.Put(ctx, "k", "C2", "333.444", ""); err != nil {
 		t.Fatal(err)
 	}
-	if ch, ts, _, _ := s.Lookup(ctx, "k"); ch != "C2" || ts != "333.444" {
+	if ch, ts, _, _, _ := s.Lookup(ctx, "k"); ch != "C2" || ts != "333.444" {
 		t.Fatalf("after overwrite = (%q, %q), want (C2, 333.444)", ch, ts)
 	}
 	// TTL expiry.
 	clock.Add(int64(2 * time.Hour / time.Second))
-	if _, _, ok, _ := s.Lookup(ctx, "k"); ok {
+	if _, _, _, ok, _ := s.Lookup(ctx, "k"); ok {
 		t.Fatal("expired entry must read as absent")
 	}
 	// Prune on overflow: fill past the bound, then any Put sweeps expired keys.
 	big := newMemoryThreadStore(time.Hour, now)
 	for i := 0; i <= maxThreadKeys; i++ {
-		if err := big.Put(ctx, fmt.Sprintf("k%d", i), "C", "t"); err != nil {
+		if err := big.Put(ctx, fmt.Sprintf("k%d", i), "C", "t", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	clock.Add(int64(2 * time.Hour / time.Second)) // everything expired
-	if err := big.Put(ctx, "fresh", "C", "t"); err != nil {
+	if err := big.Put(ctx, "fresh", "C", "t", ""); err != nil {
 		t.Fatal(err)
 	}
 	big.mu.Lock()
@@ -607,6 +607,42 @@ func TestMemoryThreadStoreTTLAndBound(t *testing.T) {
 	big.mu.Unlock()
 	if got > 1 {
 		t.Fatalf("post-overflow map size = %d, want 1 (expired entries pruned)", got)
+	}
+}
+
+// TestMemoryThreadStorePutKeepsOldCreatorOnEmpty pins the #791-review fix:
+// a Put with an empty creator must not clobber a stored non-empty one (a
+// fresh-root re-Put after a Lookup error would otherwise discard the
+// session's mention target), while a non-empty creator still overwrites
+// (last-write-wins for real creator updates).
+func TestMemoryThreadStorePutKeepsOldCreatorOnEmpty(t *testing.T) {
+	s := newMemoryThreadStore(time.Hour, time.Now)
+	ctx := context.Background()
+
+	if err := s.Put(ctx, "s1", "C1", "100.0001", "U786AUTH"); err != nil {
+		t.Fatal(err)
+	}
+	// Empty creator must not erase the stored mention target.
+	if err := s.Put(ctx, "s1", "C1", "100.0002", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ts, creator, ok, err := s.Lookup(ctx, "s1"); err != nil || !ok ||
+		ts != "100.0002" || creator != "U786AUTH" {
+		t.Fatalf("lookup after empty-creator Put = (%q, %q, %v, %v), want (100.0002, U786AUTH, true, nil)", ts, creator, ok, err)
+	}
+	// A real creator update still wins.
+	if err := s.Put(ctx, "s1", "C1", "100.0003", "U999NEW"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, creator, _, _ := s.Lookup(ctx, "s1"); creator != "U999NEW" {
+		t.Fatalf("creator after non-empty overwrite = %q, want U999NEW", creator)
+	}
+	// A key that never had a creator stays creatorless on empty Puts.
+	if err := s.Put(ctx, "s2", "C1", "200.0001", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, creator, ok, _ := s.Lookup(ctx, "s2"); !ok || creator != "" {
+		t.Fatalf("creatorless key = (%q, %v), want (\"\", true)", creator, ok)
 	}
 }
 
@@ -623,10 +659,10 @@ func TestMemoryThreadStoreLookupByThread(t *testing.T) {
 	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key != "" {
 		t.Fatalf("absent reverse lookup = (%q, %v, %v), want (\"\", false, nil)", key, ok, err)
 	}
-	if err := s.Put(ctx, "k1", "C1", "111.222"); err != nil {
+	if err := s.Put(ctx, "k1", "C1", "111.222", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Put(ctx, "k2", "C2", "999.888"); err != nil {
+	if err := s.Put(ctx, "k2", "C2", "999.888", ""); err != nil {
 		t.Fatal(err)
 	}
 	if key, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || !ok || key != "k1" {
@@ -659,7 +695,7 @@ func TestMemoryThreadStoreLookupAllByThread(t *testing.T) {
 	// The issue #593 shape: planner session key, then the issue:/pr:
 	// planner-thread aliases, in that write order.
 	for _, k := range []string{"s-1", "issue:o/r#1", "pr:o/r#2"} {
-		if err := s.Put(ctx, k, "C1", "111.222"); err != nil {
+		if err := s.Put(ctx, k, "C1", "111.222", ""); err != nil {
 			t.Fatal(err)
 		}
 		clock.Add(60)
@@ -702,7 +738,7 @@ func TestMemoryThreadStoreLookupByThreadPrefersSessionKey(t *testing.T) {
 	s := newMemoryThreadStore(time.Hour, time.Now)
 	ctx := context.Background()
 	for _, k := range []string{"pr:o/r#42", "issue:o/r#7", "sess-9"} {
-		if err := s.Put(ctx, k, "C1", "111.222"); err != nil {
+		if err := s.Put(ctx, k, "C1", "111.222", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -714,10 +750,10 @@ func TestMemoryThreadStoreLookupByThreadPrefersSessionKey(t *testing.T) {
 	}
 
 	s2 := newMemoryThreadStore(time.Hour, time.Now)
-	if err := s2.Put(ctx, "pr:o/r#42", "C1", "111.222"); err != nil {
+	if err := s2.Put(ctx, "pr:o/r#42", "C1", "111.222", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.Put(ctx, "issue:o/r#7", "C1", "111.222"); err != nil {
+	if err := s2.Put(ctx, "issue:o/r#7", "C1", "111.222", ""); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 50; i++ {

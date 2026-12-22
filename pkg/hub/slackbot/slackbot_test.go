@@ -142,26 +142,26 @@ func (f *fakeTokens) Token(context.Context) (string, error) { return f.token, f.
 type memThreads struct {
 	mu    sync.Mutex
 	order []string             // first-insertion order (oldest first); re-Put does not reorder
-	m     map[string][2]string // key -> (channel, threadTS)
+	m     map[string][3]string // key -> (channel, threadTS, createdBy)
 }
 
-func newMemThreads() *memThreads { return &memThreads{m: map[string][2]string{}} }
+func newMemThreads() *memThreads { return &memThreads{m: map[string][3]string{}} }
 
-func (s *memThreads) Put(_ context.Context, key, channel, threadTS string) error {
+func (s *memThreads) Put(_ context.Context, key, channel, threadTS, createdBy string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.m[key]; !ok {
 		s.order = append(s.order, key)
 	}
-	s.m[key] = [2]string{channel, threadTS}
+	s.m[key] = [3]string{channel, threadTS, createdBy}
 	return nil
 }
 
-func (s *memThreads) Lookup(_ context.Context, key string) (string, string, bool, error) {
+func (s *memThreads) Lookup(_ context.Context, key string) (string, string, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.m[key]
-	return e[0], e[1], ok, nil
+	return e[0], e[1], e[2], ok, nil
 }
 
 func (s *memThreads) LookupByThread(_ context.Context, channel, threadTS string) (string, bool, error) {
@@ -204,7 +204,7 @@ func (s *memThreads) LookupAllByThread(_ context.Context, channel, threadTS stri
 	return keys, nil
 }
 
-func (s *memThreads) get(key string) ([2]string, bool) {
+func (s *memThreads) get(key string) ([3]string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.m[key]
@@ -563,7 +563,7 @@ func TestBotMessagesIgnored(t *testing.T) {
 	srv := newFakeServer(t, slack)
 	d := &fakeDispatch{}
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U1")
 	acks := drive(t, l, "events_api", "e-bot", eventsAPI(messageEvent{
 		BotID: "B1", User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "self talk",
@@ -631,8 +631,8 @@ func TestPlanHappyPath(t *testing.T) {
 		return ok
 	})
 	entry, _ := th.get("sess-42")
-	if entry != [2]string{"C1", "111.222"} {
-		t.Fatalf("thread mapping = %v, want (C1, 111.222)", entry)
+	if entry != [3]string{"C1", "111.222", "U1"} {
+		t.Fatalf("thread mapping = %v, want (C1, 111.222, creator U1)", entry)
 	}
 	waitFor(t, "in-thread link reply", func() bool {
 		for _, p := range slack.snapshot() {
@@ -859,8 +859,8 @@ func TestPlanRecordsThreadBeforeDaemonWait(t *testing.T) {
 		return ok
 	})
 	entry, _ := th.get("sess-early")
-	if entry != [2]string{"C1", "111.222"} {
-		t.Fatalf("thread mapping = %v, want (C1, 111.222)", entry)
+	if entry != [3]string{"C1", "111.222", "U1"} {
+		t.Fatalf("thread mapping = %v, want (C1, 111.222, creator U1)", entry)
 	}
 	// The in-thread outcome reply can only land after the daemon wait ends
 	// (10s away), so its absence proves the mapping preceded the wait.
@@ -948,7 +948,7 @@ func TestSolveBareThreadResolution(t *testing.T) {
 	ghSrv := httptest.NewServer(gh.handler(t))
 	defer ghSrv.Close()
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333")
+	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333", "")
 	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
 	drive(t, l, "slash_commands", "e-bare", slashPayloadFor("U1", "/solve", "", "222.333"))
 	waitFor(t, "thread-resolved github comment", func() bool { return len(gh.snapshot()) == 1 })
@@ -968,7 +968,7 @@ func TestSolveBareIssueThreadResolution(t *testing.T) {
 	ghSrv := httptest.NewServer(gh.handler(t))
 	defer ghSrv.Close()
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "333.222")
+	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "333.222", "")
 	l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
 	drive(t, l, "slash_commands", "e-bare-issue", slashPayloadFor("U1", "/solve", "", "333.222"))
 	waitFor(t, "thread-resolved github comment", func() bool { return len(gh.snapshot()) == 1 })
@@ -1035,7 +1035,7 @@ func TestBangSolveBareThreadResolution(t *testing.T) {
 			ghSrv := httptest.NewServer(gh.handler(t))
 			defer ghSrv.Close()
 			th := newMemThreads()
-			_ = th.Put(context.Background(), tc.key, "C1", "222.333")
+			_ = th.Put(context.Background(), tc.key, "C1", "222.333", "")
 			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
 			drive(t, l, "events_api", "e-bang-"+tc.key, eventsAPI(messageEvent{
 				User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!solve please hurry",
@@ -1063,7 +1063,7 @@ func TestBangSolveRejectedForNonAllowlistedUser(t *testing.T) {
 	ghSrv := httptest.NewServer(gh.handler(t))
 	defer ghSrv.Close()
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "222.333")
+	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "222.333", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, ghSrv.URL, d, th, &fakeTokens{token: "ghs_test"}, "U1")
 	acks := drive(t, l, "events_api", "e-bang-deny", eventsAPI(messageEvent{
@@ -1091,7 +1091,7 @@ func TestBangCommandRegressionPlainTextForwards(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-plain", eventsAPI(messageEvent{
@@ -1190,7 +1190,7 @@ func TestBangCreateBareThreadResolution(t *testing.T) {
 			ghSrv := httptest.NewServer(gh.handler(t))
 			defer ghSrv.Close()
 			th := newMemThreads()
-			_ = th.Put(context.Background(), tc.key, "C1", "222.333")
+			_ = th.Put(context.Background(), tc.key, "C1", "222.333", "")
 			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
 			drive(t, l, "events_api", "e-bang-create-"+tc.key, eventsAPI(messageEvent{
 				User: "U1", Channel: "C1", ThreadTS: "222.333", TS: "222.334", Text: "!create Title from thread",
@@ -1221,7 +1221,7 @@ func TestBangCreateUnresolvableThreadUsage(t *testing.T) {
 			defer ghSrv.Close()
 			th := newMemThreads()
 			if tc.threadKey != "" {
-				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666", "")
 			}
 			l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
 			drive(t, l, "events_api", "e-create-usage-"+tc.threadKey, eventsAPI(messageEvent{
@@ -1253,7 +1253,7 @@ func TestBangCommandsOnAliasedPlanThread(t *testing.T) {
 		th := newMemThreads()
 		// Insertion order stands in for updated_at: oldest first.
 		for _, k := range []string{"s-1", "issue:o/r#1", "pr:o/r#2"} {
-			if err := th.Put(context.Background(), k, "C1", "222.333"); err != nil {
+			if err := th.Put(context.Background(), k, "C1", "222.333", ""); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1334,7 +1334,7 @@ func TestBangCommandsOnAliasedPlanThread(t *testing.T) {
 		ghSrv := httptest.NewServer(gh.handler(t))
 		defer ghSrv.Close()
 		th := newMemThreads()
-		_ = th.Put(context.Background(), "s-1", "C1", "777.888")
+		_ = th.Put(context.Background(), "s-1", "C1", "777.888", "")
 		l := newTestListener(t, srv.URL, ghSrv.URL, &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1")
 		drive(t, l, "events_api", "e-session-only-solve", eventsAPI(messageEvent{
 			User: "U1", Channel: "C1", ThreadTS: "777.888", TS: "777.889", Text: "!solve do it",
@@ -1390,7 +1390,7 @@ func TestBangCreateRejectedForNonAllowlistedUser(t *testing.T) {
 	ghSrv := httptest.NewServer(gh.handler(t))
 	defer ghSrv.Close()
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "222.333")
+	_ = th.Put(context.Background(), "issue:o/r#7", "C1", "222.333", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, ghSrv.URL, d, th, &fakeTokens{token: "ghs_test"}, "U1")
 	acks := drive(t, l, "events_api", "e-create-deny", eventsAPI(messageEvent{
@@ -1417,7 +1417,7 @@ func TestBangCreateishForwardsAsPrompt(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-createish", eventsAPI(messageEvent{
@@ -1522,7 +1522,7 @@ func TestThreadReplyForwarding(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	var logMu sync.Mutex
@@ -1564,7 +1564,7 @@ func TestThreadReplyPausedSessionGetsResumeLink(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{promptErrs: []error{&hub.DispatchError{Status: http.StatusConflict, Message: "session is paused; resume it before prompting"}}}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-paused", eventsAPI(messageEvent{
@@ -1599,7 +1599,7 @@ func TestThreadReplyAutoResumePausedDeliversPrompt(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{promptErrs: []error{inactivePausedErr(), nil}}
 	l := newAutoResumeListener(t, srv.URL, d, th)
 	drive(t, l, "events_api", "e-autoresume", eventsAPI(messageEvent{
@@ -1651,7 +1651,7 @@ func TestThreadReplyAutoResumeFailureGetsResumeLink(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{
 		promptErrs: []error{inactivePausedErr()},
 		resumeErrs: []error{&hub.DispatchError{Status: http.StatusConflict, Message: "cannot rejoin closed session; fork it instead"}},
@@ -1695,7 +1695,7 @@ func TestThreadReplyAutoResumeClosedAndUnknown(t *testing.T) {
 			slack := &slackFake{}
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
-			_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+			_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 			d := &fakeDispatch{promptErrs: []error{tc.err}}
 			l := newAutoResumeListener(t, srv.URL, d, th)
 			drive(t, l, "events_api", "e-"+tc.name, eventsAPI(messageEvent{
@@ -1728,7 +1728,7 @@ func TestThreadReplyIgnoredForPRThreadsAndUnknownUsers(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "pr:o/r#3", "C1", "444.555")
+	_ = th.Put(context.Background(), "pr:o/r#3", "C1", "444.555", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	// PR-keyed thread: never forwarded to a session.
@@ -1891,7 +1891,7 @@ func TestThreadReplyPostFailureIsLogged(t *testing.T) {
 	slack := &slackFake{fail: true}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{promptErrs: []error{errors.New("daemon unavailable")}}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	var mu sync.Mutex
@@ -1994,8 +1994,8 @@ func newAuthzHarness(t *testing.T, userMap string, az *fakeAuthorizer) *authzHar
 	ghSrv := httptest.NewServer(gh.handler(t))
 	t.Cleanup(ghSrv.Close)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333")
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333", "")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{nextSession: "sess-new"}
 	h := &authzHarness{d: d, th: th, slack: slack, gh: gh, az: az, srv: srv.URL}
 	h.l = newTestListenerCfg(t, srv.URL, ghSrv.URL, d, th, &fakeTokens{token: "ghs_test"}, "U1,U2", func(c *Config) {
@@ -2290,7 +2290,7 @@ func TestBangSubmitSubmitsDraftsAndReplies(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
 		{Title: "First issue", IssueNumber: 1, HTMLURL: "https://github.com/o/r/issues/1", Solve: true},
 		{Title: "Second issue", IssueNumber: 2, HTMLURL: "https://github.com/o/r/issues/2"},
@@ -2333,7 +2333,7 @@ func TestBangSubmitQueueMode(t *testing.T) {
 			slack := &slackFake{}
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
-			_ = th.Put(context.Background(), "sess-7", "C1", "111.222")
+			_ = th.Put(context.Background(), "sess-7", "C1", "111.222", "")
 			d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
 				{Title: "Queued issue", IssueNumber: 4, HTMLURL: "https://github.com/o/r/issues/4", Queued: true},
 			}}
@@ -2384,7 +2384,7 @@ func TestBangSubmitErrorPaths(t *testing.T) {
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
 			if tc.threadKey != "" {
-				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666", "")
 			}
 			d := &fakeDraftSubmitter{}
 			l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
@@ -2417,7 +2417,7 @@ func TestBangSubmitPartialResultsReportError(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-5", "C1", "666.777")
+	_ = th.Put(context.Background(), "sess-5", "C1", "666.777", "")
 	d := &fakeDraftSubmitter{
 		subs: []hub.PlannerDraftSubmission{
 			{Title: "Created one", IssueNumber: 9, HTMLURL: "https://github.com/o/r/issues/9"},
@@ -2446,7 +2446,7 @@ func TestBangSubmitishForwardsAsPrompt(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-3", "C1", "888.999")
+	_ = th.Put(context.Background(), "sess-3", "C1", "888.999", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-submitish", eventsAPI(messageEvent{
@@ -2518,7 +2518,7 @@ func TestBangSubmitReportsReusedIssues(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-4", "C1", "444.555")
+	_ = th.Put(context.Background(), "sess-4", "C1", "444.555", "")
 	d := &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
 		{Title: "Parent issue", IssueNumber: 7, HTMLURL: "https://github.com/o/r/issues/7", Reused: true},
 	}}
@@ -2545,7 +2545,7 @@ func TestBangSubmitReportsBlockedRedispatch(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-8", "C1", "888.111")
+	_ = th.Put(context.Background(), "sess-8", "C1", "888.111", "")
 	l := newTestListener(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1")
 	l.drafts = &fakeDraftSubmitter{subs: []hub.PlannerDraftSubmission{
 		// BlockedBy embeds raw task titles: markup in a title must be escaped
@@ -2619,7 +2619,7 @@ func TestBangCloseClosesSessionAndReplies(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{}
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1", func(c *Config) {
 		c.PublicURL = "https://hub.example"
@@ -2651,7 +2651,7 @@ func TestBangCloseReportsFailures(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "777.888")
+	_ = th.Put(context.Background(), "sess-9", "C1", "777.888", "")
 	d := &fakeDispatch{closeErrs: []error{&hub.DispatchError{Status: http.StatusNotFound, Message: "session not found"}}}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-close-err", eventsAPI(messageEvent{
@@ -2683,7 +2683,7 @@ func TestBangCloseErrorPaths(t *testing.T) {
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
 			if tc.threadKey != "" {
-				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666", "")
 			}
 			d := &fakeDispatch{}
 			l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
@@ -2747,7 +2747,7 @@ func TestBangCloseishForwardsAsPrompt(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-3", "C1", "888.999")
+	_ = th.Put(context.Background(), "sess-3", "C1", "888.999", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-closeish", eventsAPI(messageEvent{
@@ -2792,7 +2792,7 @@ func TestBangPausePausesSessionAndReplies(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
 	d := &fakeDispatch{}
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1", func(c *Config) {
 		c.PublicURL = "https://hub.example"
@@ -2826,7 +2826,7 @@ func TestBangPauseResumeLinkWordingWhenAutoResumeOff(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "444.555")
+	_ = th.Put(context.Background(), "sess-9", "C1", "444.555", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-pause-norez", eventsAPI(messageEvent{
@@ -2849,7 +2849,7 @@ func TestBangPauseReportsFailures(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-9", "C1", "777.888")
+	_ = th.Put(context.Background(), "sess-9", "C1", "777.888", "")
 	d := &fakeDispatch{pauseErrs: []error{&hub.DispatchError{Status: http.StatusNotFound, Message: "session not found"}}}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-pause-err", eventsAPI(messageEvent{
@@ -2881,7 +2881,7 @@ func TestBangPauseErrorPaths(t *testing.T) {
 			srv := newFakeServer(t, slack)
 			th := newMemThreads()
 			if tc.threadKey != "" {
-				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666", "")
 			}
 			d := &fakeDispatch{}
 			l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
@@ -2945,7 +2945,7 @@ func TestBangPauseyForwardsAsPrompt(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-3", "C1", "888.999")
+	_ = th.Put(context.Background(), "sess-3", "C1", "888.999", "")
 	d := &fakeDispatch{}
 	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
 	drive(t, l, "events_api", "e-pausey", eventsAPI(messageEvent{

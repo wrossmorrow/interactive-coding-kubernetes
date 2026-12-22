@@ -103,7 +103,7 @@ func TestDraftFanOutOverviewPlusOneMessagePerDraft(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, threads := draftStubNotifier(t, evtLog, "planner_turn_end")
 	ctx := context.Background()
-	if err := threads.Put(ctx, "s1", "C1", tsAt(99)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
 		t.Fatal(err)
 	}
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",
@@ -322,7 +322,7 @@ func TestDraftFanOutSeamKeysFollowHubOrdinals(t *testing.T) {
 		}
 		waitForMapping(t, threads, draftseam.Key("s1", i+1, draftseam.TitleFingerprint(title)), "C1", wantTS)
 	}
-	if _, _, ok, err := threads.Lookup(context.Background(), draftseam.Key("s1", 0, draftseam.TitleFingerprint("untitled"))); ok || err != nil {
+	if _, _, _, ok, err := threads.Lookup(context.Background(), draftseam.Key("s1", 0, draftseam.TitleFingerprint("untitled"))); ok || err != nil {
 		t.Fatalf("untitled block gained a seam entry: ok=%v err=%v", ok, err)
 	}
 }
@@ -370,7 +370,7 @@ func TestDraftFanOutSummaryOnlyFailsClosed(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		key := draftseam.Key("s1", i, draftseam.TitleFingerprint("Draft issue "+strconv.Itoa(i+1)))
-		if _, _, ok, err := threads.Lookup(context.Background(), key); ok || err != nil {
+		if _, _, _, ok, err := threads.Lookup(context.Background(), key); ok || err != nil {
 			t.Fatalf("summary-only turn recorded a seam entry: ok=%v err=%v", ok, err)
 		}
 	}
