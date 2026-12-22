@@ -1,0 +1,23 @@
+{{- /* ClusterIP front-door for the bundled oauth2-proxy (issue #853): the
+       ingress/gateway in front of the hub targets this Service (the hub
+       Service itself stays ClusterIP-only). Deliberately not labeled with
+       the hub Service's selector labels — see k8s-agents.oauth2ProxyName
+       in _helpers.tpl. */}}
+{{- if (((.Values.oauth2Proxy).enabled) | default false) }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "k8s-agents.oauth2ProxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "k8s-agents.oauth2ProxyLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "k8s-agents.oauth2ProxySelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 4180
+      targetPort: http
+      protocol: TCP
+{{- end }}

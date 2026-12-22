@@ -48,6 +48,29 @@ app.kubernetes.io/component: ingestor
      default-value k8s-agents releases sharing one sandbox namespace do not
      collide on decision-point ServiceAccount/Role/RoleBinding/ConfigMap
      names. */}}
+{{- /* Opt-in bundled oauth2-proxy (issue #853): name of the front-end
+       Deployment / Service. Deliberately NOT labeled with the hub's
+       app.kubernetes.io/name selector label: the hub Deployment's selector
+       must never match oauth2-proxy pods (same rationale as
+       k8s-agents.ingestorName — two controllers may not claim the same
+       pods). */}}
+{{- define "k8s-agents.oauth2ProxyName" -}}
+{{- printf "%s-oauth2-proxy" (include "k8s-agents.fullname" .) -}}
+{{- end -}}
+
+{{- define "k8s-agents.oauth2ProxyLabels" -}}
+app.kubernetes.io/name: {{ include "k8s-agents.oauth2ProxyName" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: k8s-agents
+app.kubernetes.io/component: oauth2-proxy
+{{- end -}}
+
+{{- define "k8s-agents.oauth2ProxySelectorLabels" -}}
+app.kubernetes.io/name: {{ include "k8s-agents.oauth2ProxyName" . }}
+app.kubernetes.io/component: oauth2-proxy
+{{- end -}}
+
 {{- define "k8s-agents.envoySandboxPrefix" -}}
 {{- printf "%s-%s" .Release.Name (include "k8s-agents.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
