@@ -782,8 +782,10 @@ func runStageRank(status string) int {
 // or skewed timestamp. A completed cached run is never regressed: an
 // out-of-order queued/in_progress delivery (or a completed delivery lacking a
 // conclusion the cached run has) is discarded. Same-run equal/earlier-stage
-// deliveries never replace the cached entry. Distinct runs still supersede
-// only on strictly newer CreatedAt.
+// deliveries never replace the cached entry. Once both runs are completed, a
+// strictly newer payload (e.g. a re-run whose Postgres CreatedAt postdates
+// the first attempt) may still supersede the cached verdict. Distinct runs
+// supersede only on strictly newer CreatedAt.
 func boardRunProgresses(c, r ActionsRunInfo) bool {
 	sameRun := c.CreatedAt == r.CreatedAt || (c.HTMLURL != "" && c.HTMLURL == r.HTMLURL)
 	if !sameRun && c.CreatedAt >= r.CreatedAt {
@@ -795,9 +797,14 @@ func boardRunProgresses(c, r ActionsRunInfo) bool {
 		return false
 	}
 	if c.Status == "completed" {
-		// Both completed: let the incoming run fill an empty cached
-		// conclusion, but never drop one it already carries.
-		return c.Conclusion == "" && r.Conclusion != ""
+		// Both completed: the cached verdict wins for an equal/older
+		// delivery (or one carrying no conclusion); a strictly newer
+		// payload (e.g. a re-run) supersedes, and an empty cached
+		// conclusion is filled from whatever arrives.
+		if c.Conclusion == "" {
+			return r.Conclusion != ""
+		}
+		return r.Conclusion != "" && r.CreatedAt > c.CreatedAt
 	}
 	if runStageRank(r.Status) > runStageRank(c.Status) {
 		return true

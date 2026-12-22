@@ -327,6 +327,43 @@ func TestMergeBoardRunsProgression(t *testing.T) {
 		t.Fatalf("empty-conclusion completed dropped existing conclusion: %+v", got)
 	}
 
+	// Re-run supersede: a cached completed/failure (e.g. attempt 1) is
+	// superseded by a strictly newer completed payload with a conclusion
+	// (e.g. the JobStore attempt-2 row, whose Postgres CreatedAt postdates
+	// the first attempt's GitHub created_at), so a successful auto-rerun
+	// repairs the board instead of staying red forever.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "failure",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: "2026-01-01T00:00:01Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Conclusion != "success" {
+		t.Fatalf("strictly newer completed did not supersede: %+v", got)
+	}
+	// An equal-age completed delivery must not flip the cached verdict.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "failure",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "completed", Conclusion: "success",
+			HTMLURL: urlRun, CreatedAt: base,
+		}},
+	)
+	if len(got) != 1 || got[0].Conclusion != "failure" {
+		t.Fatalf("equal-age completed flipped cached verdict: %+v", got)
+	}
+
 	// Inputs are not mutated; new workflow keys still append.
 	cur := []ActionsRunInfo{cachedRun}
 	in := []ActionsRunInfo{{
