@@ -195,9 +195,11 @@ func (u *Uploader) AdjustOffset(sessionKey string, offset int64) {
 // the resumed run's new turns (the hub-side turn-end staleness guard of
 // issue #818 sees pre-resume text). Rebasing replaces the compacted base
 // with the rehydrated local prefix — the authoritative transcript from this
-// point on — and re-seeds the tracked offset/hash state to the prefix
-// length, so subsequent parts always start at offsets >= the new base
-// length and are always fetched. No-op (and no writes) when no compacted
+// point on — deletes every stored part whose offset lands at/above the
+// rebased base length (its bytes are already inside the prefix; leaving it
+// would make ReadRawJSONL append them a second time), and re-seeds the
+// tracked offset/hash state to the prefix length, so subsequent parts always
+// start at offsets >= the new base length and are always fetched. No-op (and no writes) when no compacted
 // object exists or the prefix is not shorter than it, because then the
 // resumed run's part offsets cannot collide with the stored stream. Errors
 // are returned to the caller, which logs and fails open (the resume must
@@ -239,6 +241,23 @@ func (u *Uploader) RebaseResumedPrefix(ctx context.Context, sessionKey string) e
 	}
 	if err := u.store.Put(ctx, CompactedKey(sessionKey), gz, PartContentType); err != nil {
 		return fmt.Errorf("rebase compacted base for %s: %w", sessionKey, err)
+	}
+	// The rehydrated prefix (data) already contains the bytes of every stored
+	// part (the local file was read back via ReadRawJSONL, which folds the
+	// old base plus all at/above-base parts before the header rewrite). Parts
+	// whose offset lands at/above the rebased base length are not shadowed by
+	// ReadRawJSONL's "offset < baseLen" filter and would be appended a second
+	// time (duplicating their lines in ReadTranscript, which a later
+	// ComposeSession would bake into the base permanently), so drop them —
+	// mirroring compactClosedStream's compose-then-delete discipline. Errors
+	// are ignored: like the rest of the resume path this cleanup is
+	// best-effort.
+	if keys, err := u.store.List(ctx, PartsPrefix(sessionKey)); err == nil {
+		for _, k := range keys {
+			if off, ok := ParsePartOffset(k); ok && off >= int64(len(data)) {
+				_ = u.store.Delete(ctx, k)
+			}
+		}
 	}
 	st.LastOffset = int64(len(data))
 	st.hash = sha256.New()

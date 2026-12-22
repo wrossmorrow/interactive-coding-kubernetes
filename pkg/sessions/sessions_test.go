@@ -358,7 +358,11 @@ func TestModelConfigFromStateThinkingLevel(t *testing.T) {
 // the compacted base with the rehydrated prefix, so the new turns are always
 // fetched. The no-compaction variant pins that a store without a compacted
 // base has no offset collision: the rebase must be a no-op and the transcript
-// must stay fresh regardless.
+// must stay fresh regardless. The compacted-tail variant pins that parts
+// whose offset lands at/above the shortened rebased base length are deleted
+// by the rebase — their bytes are already inside the rebased base, and
+// ReadRawJSONL would otherwise re-append them (duplicating lines, which a
+// later ComposeSession bakes into the base permanently).
 func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 	const (
 		longCWD  = "/home/runner/_work/interactive-coding-kubernetes/interactive-coding-kubernetes"
@@ -391,20 +395,17 @@ func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 		return ""
 	}
 
-	for _, composed := range []bool{false, true} {
-		name := "no-compaction"
-		if composed {
-			name = "compacted"
-		}
-		t.Run(name, func(t *testing.T) {
+	const tailLine = `{"type":"note","n":1}` + "\n"
+	for _, mode := range []string{"no-compaction", "compacted", "compacted-tail"} {
+		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			store, err := NewDirStore(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
-			path := writeFile(t, dir, testSessionID+".jsonl",
-				`{"type":"session","id":"`+testSessionID+`","cwd":"`+longCWD+`"}`+"\n"+messageLine(turn1Msg))
+			initial := `{"type":"session","id":"` + testSessionID + `","cwd":"` + longCWD + `"}` + "\n" + messageLine(turn1Msg)
+			path := writeFile(t, dir, testSessionID+".jsonl", initial)
 
 			// First run: flush turn 1, then optionally compact (the close /
 			// archive paths write compacted.jsonl.gz).
@@ -413,8 +414,20 @@ func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 			if _, err := u1.Flush(ctx, ref); err != nil {
 				t.Fatal(err)
 			}
-			if composed {
+			if mode != "no-compaction" {
 				if err := ComposeSession(ctx, store, testSessionID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "compacted-tail" {
+				// A small trailing part beyond the compacted base whose length
+				// is smaller than the header delta below: after the rebase its
+				// offset lands at/above the new base length and ReadRawJSONL
+				// would append it a second time unless the rebase deletes it.
+				if err := os.WriteFile(path, []byte(initial+tailLine), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := u1.Flush(ctx, ref); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -440,10 +453,24 @@ func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 			if err := u2.RebaseResumedPrefix(ctx, testSessionID); err != nil {
 				t.Fatal(err)
 			}
-			if !composed {
+			if mode == "no-compaction" {
 				// No compacted base existed: the rebase must not invent one.
 				if _, err := store.Get(ctx, CompactedKey(testSessionID)); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("rebase without a compacted base must be a no-op, get err = %v", err)
+				}
+			}
+			if mode == "compacted-tail" {
+				// The trailing part's offset is at/above the rebased base length
+				// and its bytes are already inside the rehydrated prefix: the
+				// rebase must have deleted it.
+				keys, err := store.List(ctx, PartsPrefix(testSessionID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, k := range keys {
+					if off, ok := ParsePartOffset(k); ok && off >= int64(len(rewritten)) {
+						t.Fatalf("rebase left surviving part %s at offset %d >= rebased base length %d", k, off, len(rewritten))
+					}
 				}
 			}
 
@@ -461,6 +488,17 @@ func TestResumeRebaseShortenedPrefixAfterCompaction(t *testing.T) {
 			}
 			if got := latestAssistant(t, msgs); got != turn2Msg {
 				t.Fatalf("latest assistant text = %q, want the post-resume turn %q (transcript stale)", got, turn2Msg)
+			}
+			if mode == "compacted-tail" {
+				// The tail line must appear exactly once in the reconstructed
+				// stream: no duplicate from the pre-rebase surviving part.
+				rawStream, err := ReadRawJSONL(ctx, store, testSessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := bytes.Count(rawStream, []byte(tailLine)); n != 1 {
+					t.Fatalf("tail line appears %d times in the reconstructed stream, want exactly 1", n)
+				}
 			}
 		})
 	}
