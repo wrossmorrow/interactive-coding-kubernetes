@@ -169,7 +169,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
   egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
-  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskJobs = null, repoJobs = null, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
+  plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskJobs = null, repoJobs = null, holdRepoJobs = false, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
   const second = secondMeta ? { ...baseMeta, ...secondMeta } : null;
   // When set, transcript fetches for the boot session wait on the gate
@@ -227,6 +227,15 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // releaseTaskSubmit() resolves it (used to mutate picker state while a
   // task-backed submit is in flight, issue #713 review).
   let taskSubmitGate = null;
+  // When armed (holdRepoJobs option), GET /api/jobs awaits this gate until
+  // releaseRepoJobs() resolves it — used to hold a repo-window hydration in
+  // flight while a per-task jobs read settles (issue #804 review: the
+  // repo-window subset must not clobber complete per-task rows).
+  let repoJobsGate = null;
+  if (holdRepoJobs) {
+    let resolve;
+    repoJobsGate = { promise: new Promise((r) => { resolve = r; }), resolve };
+  }
   // Issue #734 review: transient-failure counter for the planner tasks read
   // — the first plannerTasksTransientFails GETs reject (network down) so
   // tests can exercise the retry/backoff path. plannerTaskGets counts every
@@ -539,6 +548,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ jobs: Array.isArray(spec) ? spec : [] });
     }
     if (url.split("?")[0] === "/api/jobs" && method === "GET") {
+      if (repoJobsGate) await repoJobsGate.promise;
       const spec = typeof repoJobs === "function" ? repoJobs(url) : repoJobs;
       if (spec === "404") return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: "not found" }) };
       return ok({ jobs: Array.isArray(spec) ? spec : [] });
@@ -851,6 +861,12 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (!boardGate) return;
       const g = boardGate;
       boardGate = null;
+      g.resolve();
+    },
+    releaseRepoJobs() {
+      if (!repoJobsGate) return;
+      const g = repoJobsGate;
+      repoJobsGate = null;
       g.resolve();
     },
     releaseBoardPage() {
@@ -3089,6 +3105,44 @@ test("card detail renders JobStore execution history for the card's task", async
   assert.equal(findChildrenByClass(box, "card-detail-jobs-row").length, 2, "one row per ledger entry");
   const jobCall = env.calls.find((c) => c.url.split("?")[0] === "/api/tasks/t1/jobs" && c.method === "GET");
   assert.ok(jobCall, "the per-task jobs read fired for the card's task id");
+});
+
+// Issue #804 review: the repo-wide window hydration (GET /api/jobs?repo=) is
+// a capped newest-first subset — it must never clobber the complete per-task
+// history a per-task read already cached. Here the per-task rows settle first
+// (3 rows), then a late repo window covering only 1 of them lands: the detail
+// keeps the full history instead of undercounting the task's runs.
+test("repo jobs window does not clobber a fuller cached per-task history", async () => {
+  const perTask = [
+    { id: "j1", repo: "owner/repo", task_id: "t1", kind: "solve", status: "succeeded", created_at: "2025-01-02T01:00:00Z", updated_at: "2025-01-02T02:00:00Z" },
+    { id: "j2", repo: "owner/repo", task_id: "t1", kind: "review", status: "failed", created_at: "2025-01-02T03:00:00Z", updated_at: "2025-01-02T04:00:00Z" },
+    { id: "j3", repo: "owner/repo", task_id: "t1", kind: "review", status: "succeeded", created_at: "2025-01-02T05:00:00Z", updated_at: "2025-01-02T06:00:00Z" },
+  ];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "in_review", title: "Wire the chip" }],
+    taskJobs: perTask,
+    repoJobs: [perTask[0]], // subset window: only the newest row
+    holdRepoJobs: true,     // the repo window stays in flight until released
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => {
+    const b = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+    return b && findChildrenByClass(b, "card-detail-jobs-row").length === 3;
+  }, { what: "per-task rows painted" });
+  // The per-task read has settled; now the held repo window lands. Its
+  // settle repaints the open detail from the shared cache (hydrateJobs →
+  // renderActiveBoardView), so give the fetch/microtask/repaint chain a
+  // deterministic window to complete before asserting — a bulk overwrite of
+  // jobsByTask by the subset window would surface on this repaint.
+  env.releaseRepoJobs();
+  await waitFor(() => env.calls.some((c) => c.url.split("?")[0] === "/api/jobs"), { what: "repo jobs read fired" });
+  await new Promise((r) => setTimeout(r, 100));
+  const box = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+  assert.ok(box, "the job history section is still rendered");
+  assert.equal(findChildrenByClass(box, "card-detail-jobs-row").length, 3, "complete per-task history survives the repo-window hydration");
 });
 
 // Issue #796: an empty ledger renders an explicit "no recorded runs" line —

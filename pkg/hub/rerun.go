@@ -143,8 +143,9 @@ type rerunRunState struct {
 // jobStoreRunState resolves the run's status, conclusion, and attempt count
 // from the JobStore's latest attempt of (github_actions, repo, runID), so a
 // configured hub skips the GitHub REST run lookup entirely. It reports false
-// when the JobStore is unconfigured, the row is absent, or the store errors —
-// every miss falls open to the REST path (the dev/local behavior is unchanged).
+// when the JobStore is unconfigured, the row is absent, the store errors, or
+// the row is still non-terminal — every miss falls open to the REST path (the
+// dev/local behavior is unchanged).
 func (s *Server) jobStoreRunState(ctx context.Context, meta *sessions.Metadata) (rerunRunState, bool) {
 	if s.jobs == nil {
 		return rerunRunState{}, false
@@ -170,8 +171,22 @@ func (s *Server) jobStoreRunState(ctx context.Context, meta *sessions.Metadata) 
 	case state.JobStatusCancelled:
 		out.Status = "completed"
 		out.Conclusion = "cancelled"
-	default: // queued / running: not completed yet
-		out.Status = string(job.Status)
+	default:
+		// queued / running (issue #804 review): a covered-but-non-terminal
+		// row is not authoritative evidence about the workflow's outcome.
+		// The completed workflow_run webhook that flips the row terminal is
+		// emitted strictly after the job ends — hence after this session's
+		// archive upload — so on a correctly-configured hub the ledger can
+		// legitimately read non-terminal precisely at the moment this
+		// evaluation runs, and nothing re-evaluates the session afterwards
+		// (maybeAutoRerun's sole trigger is the archive finalize). Treating
+		// that as an authoritative skip would silently forfeit the one
+		// allowed rerun, so fall open to the REST lookup, which at least
+		// returns GitHub's current state. (A provisional Conclusion stamped
+		// by enrichArchivedSessionJob is deliberately not trusted here: it
+		// is a session-derived guess the webhook supersedes.)
+		log.Printf("auto-rerun: %s: JobStore row for run %s is %q (non-terminal); falling back to REST", meta.SessionID, meta.RunID, job.Status)
+		return rerunRunState{}, false
 	}
 	return out, true
 }

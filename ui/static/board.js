@@ -977,9 +977,13 @@ function fetchRepoJobs(repo) {
       }
       const jobs = data && Array.isArray(data.jobs) ? data.jobs : [];
       jobsRepoRows.set(repo, jobs);
-      // Group by task_id so the card/Flow surfaces can key off a task. Tasks
-      // are repo-scoped, so this grouping owns each task id it covers; a
-      // later per-task fetch may refine one task's rows further.
+      // Group by task_id so the card/Flow surfaces can key off a task. The
+      // repo window is a capped, newest-first SUBSET of the ledger: it must
+      // never clobber the complete per-task history a fetchJobsForTask read
+      // already cached (issue #804 review — otherwise the Flow run badge and
+      // card detail would undercount a task's runs). Fill only when the task
+      // has no cached rows yet, or the window is strictly larger than what is
+      // already cached.
       const byTask = new Map();
       for (const j of jobs) {
         const tid = String((j && j.task_id) || "").trim();
@@ -987,7 +991,12 @@ function fetchRepoJobs(repo) {
         if (!byTask.has(tid)) byTask.set(tid, []);
         byTask.get(tid).push(j);
       }
-      for (const [tid, rows] of byTask) jobsByTask.set(tid, rows);
+      for (const [tid, rows] of byTask) {
+        const existing = jobsByTask.get(tid);
+        if (!Array.isArray(existing) || rows.length > existing.length) {
+          jobsByTask.set(tid, rows);
+        }
+      }
       jobsRepoFetchedAt.set(repo, Date.now());
       jobsRepoRetryAt.delete(repo);
     })

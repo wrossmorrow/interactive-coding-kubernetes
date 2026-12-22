@@ -472,3 +472,38 @@ func TestAutoRerunJobStoreMissFallsBackToREST(t *testing.T) {
 		t.Fatalf("AutoRerunAt claim not recorded: %+v", meta)
 	}
 }
+
+// TestAutoRerunJobStoreNonTerminalFallsBackToREST: the covered JobStore row
+// is still queued/running at decision time — the completed workflow_run
+// webhook that flips it terminal lands strictly after the session's archive
+// upload, so the ledger can legitimately read non-terminal exactly when the
+// evaluation runs, and nothing re-evaluates the session afterwards. The
+// non-terminal row must NOT be an authoritative skip: the REST lookup takes
+// over and the one allowed rerun still fires (issue #804 review).
+func TestAutoRerunJobStoreNonTerminalFallsBackToREST(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{GETBodies: map[string]any{
+		"GET " + rerunRunPath: map[string]any{"status": "completed", "run_attempt": 1},
+	}}
+	jobs := state.NewMemoryJobStore()
+	seedJobRow(t, jobs, state.JobStatusRunning, 1) // covered but non-terminal
+	srv, store := newAutoRerunServerWithJobs(t, newRerunFakeGitHub(t, gh), []string{"review"}, 2, jobs)
+	postAutoRerunArchive(t, srv, map[string]any{"verdict": ""})
+
+	if !waitForAutoRerunRequest(t, gh, http.MethodPost, rerunRerunPath) {
+		t.Fatal("no rerun POST issued for a non-terminal JobStore row; the evaluation was forfeited")
+	}
+	sawRunLookup := false
+	for _, r := range gh.recorded() {
+		if r.Method == http.MethodGet && r.Path == rerunRunPath {
+			sawRunLookup = true
+		}
+	}
+	if !sawRunLookup {
+		t.Fatal("REST run lookup missing on the non-terminal fallback path")
+	}
+	meta := readRerunStoredMetadata(t, store, rerunSessionID)
+	if meta.AutoRerunAt == "" {
+		t.Fatalf("AutoRerunAt claim not recorded: %+v", meta)
+	}
+}
