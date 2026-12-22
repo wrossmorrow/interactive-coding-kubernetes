@@ -152,6 +152,37 @@ func jobStatusRank(s JobStatus) int {
 	}
 }
 
+// JobConclusionStaleQueued is the provisional conclusion the hub's
+// stale-queued reaper (ReapStaleQueuedJobs, issue #831) stamps on queued
+// rows it cancels when the run's real outcome was never delivered. Unlike
+// a webhook/archive terminal conclusion it is not an observation of the
+// run: a later lifecycle delivery may re-open such a row (see
+// checkJobUpsertStatusTransition), so it never permanently records the
+// run's outcome.
+const JobConclusionStaleQueued = "stale_queued"
+
+// jobStaleQueuedReaped reports whether j is a stale-queued reaper
+// cancellation: a provisional close with no terminal observation behind
+// it, which the next lifecycle delivery for the run may re-open.
+func jobStaleQueuedReaped(j *Job) bool {
+	return j != nil && j.Status == JobStatusCancelled && j.Conclusion == JobConclusionStaleQueued
+}
+
+// checkJobUpsertStatusTransition guards the upsert merge path. Normally
+// the merged status may not regress (checkJobStatusTransition), but a
+// reaper-cancelled row (JobConclusionStaleQueued) is provisional — its
+// real outcome was never observed — so the delivery's observed status is
+// allowed to replace it.
+func checkJobUpsertStatusTransition(existing, merged *Job) error {
+	if jobStaleQueuedReaped(existing) {
+		if jobStatusRank(merged.Status) < 0 {
+			return fmt.Errorf("state: unknown job status %q", merged.Status)
+		}
+		return nil
+	}
+	return checkJobStatusTransition(existing.Status, merged.Status)
+}
+
 // checkJobStatusTransition reports whether moving a job from → to is a legal
 // lifecycle step: strictly forward, or an identical repeated status (an
 // idempotent webhook redelivery). Terminal → terminal with a different
@@ -400,7 +431,9 @@ func (s *MemoryJobStore) CreateJob(_ context.Context, job *Job) (*Job, error) {
 // in-memory analogue of the Postgres store's advisory-lock transaction);
 // an absent key runs merge on the create path with a nil existing and
 // inserts the job merge returns (a merge returning ErrJobCreateVetoed
-// drops the delivery with no row written).
+// drops the delivery with no row written). The merged status normally may
+// not regress, except on a reaper-cancelled row (JobConclusionStaleQueued)
+// whose provisional close may be re-opened to the delivery's observation.
 func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -471,7 +504,7 @@ func (s *MemoryJobStore) UpsertByExternalRef(_ context.Context, job *Job, merge 
 	if merged.ID != "" && merged.ID != existing.ID {
 		return nil, fmt.Errorf("state: merge result job id %q does not match %q", merged.ID, existing.ID)
 	}
-	if err := checkJobStatusTransition(existing.Status, merged.Status); err != nil {
+	if err := checkJobUpsertStatusTransition(existing, merged); err != nil {
 		return nil, err
 	}
 	out := *merged
@@ -883,7 +916,10 @@ RETURNING ` + jobSelectCols
 // the row is updated — or, when the key is absent, merge runs on the
 // create path with a nil existing and the job it returns is inserted (a
 // merge returning ErrJobCreateVetoed drops the delivery with no row
-// written; a lost unique race still maps to ErrJobConflict).
+// written; a lost unique race still maps to ErrJobConflict). The merged
+// status normally may not regress, except on a reaper-cancelled row
+// (JobConclusionStaleQueued) whose provisional close may be re-opened to
+// the delivery's observation.
 func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, merge func(existing, incoming *Job) (*Job, error)) (*Job, error) {
 	if job == nil {
 		return nil, errors.New("state: UpsertByExternalRef requires non-nil job")
@@ -963,7 +999,7 @@ func (s *PostgresJobStore) UpsertByExternalRef(ctx context.Context, job *Job, me
 	if merged.ID != "" && merged.ID != existing.ID {
 		return nil, fmt.Errorf("state: merge result job id %q does not match %q", merged.ID, existing.ID)
 	}
-	if err := checkJobStatusTransition(existing.Status, merged.Status); err != nil {
+	if err := checkJobUpsertStatusTransition(existing, merged); err != nil {
 		return nil, err
 	}
 	m := *merged

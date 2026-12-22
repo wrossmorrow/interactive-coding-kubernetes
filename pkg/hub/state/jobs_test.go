@@ -984,3 +984,87 @@ func TestJobStoreListJobsQueuedOlderThanParity(t *testing.T) {
 		}
 	})
 }
+
+// TestJobStoreUpsertStaleQueuedReopen covers the reaper-cancellation re-open
+// path (issue #831 review): a reaper-cancelled row (cancelled +
+// JobConclusionStaleQueued) is a provisional close with no terminal
+// observation behind it, so a later lifecycle delivery may re-open it to
+// any known status via the upsert merge, while a plain cancelled row (a
+// real terminal observation) still rejects status regression.
+func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
+	runJobStoreParity(t, func(t *testing.T, st JobStore) {
+		ctx := context.Background()
+		runID := uuid.NewString()
+
+		seed := func(status JobStatus, conclusion string) string {
+			job := itestJob(JobKindReview, status)
+			job.Conclusion = conclusion
+			job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID + job.TaskID, Attempt: 1}
+			created, err := st.UpsertByExternalRef(ctx, job, func(_, in *Job) (*Job, error) { return in, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			return created.ID
+		}
+
+		// Reaper-cancelled row: provisional stale_queued close.
+		reapedID := seed(JobStatusQueued, "")
+		reaped, err := st.UpdateJob(ctx, reapedID, func(j *Job) (*Job, error) {
+			j.Status = JobStatusCancelled
+			j.Conclusion = JobConclusionStaleQueued
+			return j, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reaped.Status != JobStatusCancelled || reaped.Conclusion != JobConclusionStaleQueued {
+			t.Fatalf("reaped row = status %q conclusion %q", reaped.Status, reaped.Conclusion)
+		}
+
+		// A late lifecycle delivery re-opens it: the delivery's terminal
+		// status and conclusion replace the provisional close (no
+		// regression error on the reaped row).
+		reopened, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:       "itest/jobs",
+			Kind:       JobKindReview,
+			Status:     JobStatusSucceeded,
+			Conclusion: "success",
+			ExternalRef: &JobExternalRef{
+				Provider: "github_actions", RunID: reaped.ExternalRef.RunID, Attempt: 1,
+			},
+		}, func(existing, incoming *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = incoming.Status
+			merged.Conclusion = incoming.Conclusion
+			return &merged, nil
+		})
+		if err != nil {
+			t.Fatalf("re-open upsert on a reaped row must succeed, got %v", err)
+		}
+		if reopened.ID != reapedID || reopened.Status != JobStatusSucceeded || reopened.Conclusion != "success" {
+			t.Fatalf("re-opened row = id %q status %q conclusion %q, want %s/succeeded/success",
+				reopened.ID, reopened.Status, reopened.Conclusion, reapedID)
+		}
+
+		// Control: a real cancelled terminal observation (different
+		// conclusion, not the reaper marker) still rejects regression.
+		plainID := seed(JobStatusCancelled, "neutral")
+		if _, err := st.UpsertByExternalRef(ctx, &Job{
+			Repo:   "itest/jobs",
+			Kind:   JobKindReview,
+			Status: JobStatusRunning,
+			ExternalRef: &JobExternalRef{
+				Provider: "github_actions", RunID: reaped.ExternalRef.RunID, Attempt: 1,
+			},
+		}, func(existing, _ *Job) (*Job, error) {
+			merged := copyJob(*existing)
+			merged.Status = JobStatusRunning // cancelled → running: regression
+			return &merged, nil
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("regression onto a plain cancelled row = %v, want ErrJobStatusRegression", err)
+		}
+		if plainID == "" {
+			t.Fatal("seed failed")
+		}
+	})
+}

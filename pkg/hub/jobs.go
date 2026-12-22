@@ -108,9 +108,11 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 // mergeWorkflowRunJob folds an incoming workflow_run delivery into the
 // stored job for the same natural key: the status only advances (the first
 // terminal observation wins — the store's monotonic guard rejects any
-// regression, and a repeated identical delivery is an idempotent no-op),
-// timestamps keep their first observation, and metadata fields are filled
-// from whichever payload carries them. The one field with precedence rules
+// regression, and a repeated identical delivery is an idempotent no-op;
+// the one exception is a provisional reaper cancellation, which any later
+// lifecycle delivery re-opens — see the re-open path below), timestamps
+// keep their first observation, and metadata fields are filled from
+// whichever payload carries them. The one field with precedence rules
 // is Conclusion: see the merge block below. On the create path (existing
 // nil — the delivery is the first observation for the natural key) merge
 // decides whether the row is created at all: a terminal skipped completion
@@ -144,32 +146,53 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 	// deliveries), so it is session-derived and subject to the precedence
 	// rule below.
 	storedStatus := existing.Status
-	if jobStatusRankOf(incoming.Status) > jobStatusRankOf(existing.Status) {
+	if existing.Status == state.JobStatusCancelled && existing.Conclusion == jobStaleQueuedConclusion {
+		// Re-open path (issue #831 review): the stored row is a provisional
+		// stale-queued reaper cancellation whose real outcome was never
+		// delivered, so this lifecycle delivery supersedes it — the status
+		// follows the delivery (the store's monotonic guard is lifted for
+		// reaped rows; see state.UpsertByExternalRef), the provisional
+		// stale_queued conclusion is retired in favour of the delivery's
+		// conclusion (a terminal delivery's conclusion is the run's real
+		// outcome; a non-terminal delivery leaves the conclusion empty so
+		// enrichment / the terminal webhook can re-derive it), and ended_at
+		// tracks the delivery — cleared while the run is open again,
+		// otherwise the delivery's own end stamp.
 		out.Status = incoming.Status
+		out.EndedAt = incoming.EndedAt
+		if incoming.Conclusion != "" {
+			out.Conclusion = incoming.Conclusion
+		} else {
+			out.Conclusion = ""
+		}
+	} else {
+		if jobStatusRankOf(incoming.Status) > jobStatusRankOf(existing.Status) {
+			out.Status = incoming.Status
+		}
+		if out.EndedAt == nil {
+			out.EndedAt = incoming.EndedAt
+		}
+		// Conclusion precedence (issue #794 review): the archive normally lands
+		// BEFORE the completed workflow_run webhook fires (agentrunner uploads at
+		// the end of the agent step, ahead of the run's remaining steps), so a
+		// non-terminal row usually carries a conclusion already stamped by
+		// enrichArchivedSessionJob. When the incoming delivery carries a
+		// conclusion (terminal webhooks only), it wins over that session-derived
+		// fill — a provisional session outcome ("success"/"failure" derived from
+		// the session's exit code/error) is not the workflow's authoritative
+		// outcome (a post-archive step failure or a concurrency cancellation
+		// would otherwise be discarded forever) — while a session verdict stays
+		// authoritative over the workflow conclusion. Conclusions already
+		// recorded on a terminal row (first terminal observation wins) and every
+		// non-outcome stored value are never overwritten.
+		if incoming.Conclusion != "" {
+			if out.Conclusion == "" || (!jobStatusIsTerminal(storedStatus) && isSessionOutcomeConclusion(out.Conclusion)) {
+				out.Conclusion = incoming.Conclusion
+			}
+		}
 	}
 	if out.StartedAt == nil {
 		out.StartedAt = incoming.StartedAt
-	}
-	if out.EndedAt == nil {
-		out.EndedAt = incoming.EndedAt
-	}
-	// Conclusion precedence (issue #794 review): the archive normally lands
-	// BEFORE the completed workflow_run webhook fires (agentrunner uploads at
-	// the end of the agent step, ahead of the run's remaining steps), so a
-	// non-terminal row usually carries a conclusion already stamped by
-	// enrichArchivedSessionJob. When the incoming delivery carries a
-	// conclusion (terminal webhooks only), it wins over that session-derived
-	// fill — a provisional session outcome ("success"/"failure" derived from
-	// the session's exit code/error) is not the workflow's authoritative
-	// outcome (a post-archive step failure or a concurrency cancellation
-	// would otherwise be discarded forever) — while a session verdict stays
-	// authoritative over the workflow conclusion. Conclusions already
-	// recorded on a terminal row (first terminal observation wins) and every
-	// non-outcome stored value are never overwritten.
-	if incoming.Conclusion != "" {
-		if out.Conclusion == "" || (!jobStatusIsTerminal(storedStatus) && isSessionOutcomeConclusion(out.Conclusion)) {
-			out.Conclusion = incoming.Conclusion
-		}
 	}
 	if out.SessionID == "" {
 		out.SessionID = incoming.SessionID
@@ -506,8 +529,10 @@ const (
 	// are cancelled per pass (the remainder ages into the next sweep).
 	jobStaleQueuedLimit = 200
 	// jobStaleQueuedConclusion distinguishes reaper cancellations from
-	// webhook/archive-driven terminal outcomes on read surfaces.
-	jobStaleQueuedConclusion = "stale_queued"
+	// webhook/archive-driven terminal outcomes on read surfaces. Shared with
+	// the store (state.JobConclusionStaleQueued), whose upsert guard uses it
+	// to re-open a reaped row when a late lifecycle delivery lands.
+	jobStaleQueuedConclusion = state.JobConclusionStaleQueued
 )
 
 // StartJobReaper launches the stale-queued job reaper loop (issue #831) and
@@ -554,7 +579,12 @@ func StartJobReaper(ctx context.Context, s *Server) func() {
 // with the distinguishing stale_queued conclusion and an end time, so the
 // jobs read surfaces (GET /api/tasks/{id}/jobs, GET /api/jobs) and
 // get_session_progress stop surfacing an execution that is "running"
-// forever. Returns the number of rows cancelled by this sweep.
+// forever. The cancellation is provisional, not a terminal observation: the
+// stale_queued conclusion marks the row as reaper-cancelled, and a
+// genuinely long-queued run's later lifecycle delivery re-opens it
+// (mergeWorkflowRunJob re-open path + the store's upsert guard exemption),
+// so the run's real outcome is never lost. Returns the number of rows
+// cancelled by this sweep.
 //
 // Each cancellation re-checks the stored status and updated_at inside the
 // store's UpdateJob critical section, so a lifecycle delivery or enrichment
