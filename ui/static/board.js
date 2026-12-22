@@ -761,7 +761,10 @@ function invalidateTaskSummaries(plannerSessionId) {
     if (inflight && typeof inflight.then === "function") {
       inflight.then(() => {
         dropTaskSummaryCache(sid);
-        if (typeof refreshDraftsPanel === "function") void refreshDraftsPanel();
+        // Issue #815 review: only the panel for the CURRENT selection needs
+        // refreshing — submitting another planner's drafts (e.g. from the
+        // factory view) must not trigger a redundant panel fetch/repaint.
+        if (typeof refreshDraftsPanel === "function" && sid === H.currentId) void refreshDraftsPanel();
       }).catch(() => {});
     }
     return;
@@ -775,8 +778,10 @@ function invalidateTaskSummaries(plannerSessionId) {
   // holds its own copy of these rows, and the topbar "Issue drafts" modal
   // submits from within that view — re-run the panel load so the just-
   // invalidated rows flip status chip and gain the issue link without a
-  // re-select/reload. Guarded so loads outside app.js are unaffected.
-  if (typeof refreshDraftsPanel === "function") void refreshDraftsPanel();
+  // re-select/reload. Guarded so loads outside app.js are unaffected, and
+  // (issue #815 review) to the current selection only — submitting another
+  // planner's drafts never repaints a panel that is not being viewed.
+  if (typeof refreshDraftsPanel === "function" && sid === H.currentId) void refreshDraftsPanel();
 }
 
 // ── card-level task resolution (issue #747) ────────────────

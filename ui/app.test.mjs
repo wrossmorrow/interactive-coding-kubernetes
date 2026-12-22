@@ -7952,6 +7952,82 @@ test("a submit during an in-flight tasks fetch still repaints the drafts panel (
   assert.equal(findChildrenByClass(list, "draft-ref")[0].href, "https://github.com/owner/repo/issues/42", "the submitted row links the created issue");
 });
 
+// Issue #815 review (escalated): background repaints of the drafts panel — an
+// SSE session_updated repaint and a submit-invalidation refresh — ran
+// applyDraftSelection() with no staged deep link, which resolved '' and
+// silently cleared the in-app selection (and jumped the scroll). Background
+// repaints must preserve the selection while its row still exists and never
+// scroll; only an explicit hash landing without ?draft= deselects.
+test("a draft selection survives SSE and submit-invalidation repaints without scrolling (issue #815 review)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  // A live planner session (running + active, like the boot meta): firing
+  // updates must not read as a session-death/re-select path.
+  const plannerMeta = { session_id: "sess_1", session_name: "test-session", session_kind: "planner", repo: "owner/repo", running: true, status: "active" };
+  const env = await bootApp({ plannerTasks: tasks, metaOverride: { ...plannerMeta, updated_at: "ts-1" } });
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 2, { what: "the draft rows" });
+  // Instrument renderDraftsPanel to record the scrollToSelected argument of
+  // each repaint (classic-script function declarations are mutable global
+  // bindings, so the panel's callers observe the wrapper).
+  vm.runInContext(`
+    globalThis.__draftRenders = [];
+    const __origRenderDraftsPanel = renderDraftsPanel;
+    renderDraftsPanel = function (scrollToSelected) {
+      __draftRenders.push(scrollToSelected === true);
+      return __origRenderDraftsPanel.apply(null, arguments);
+    };
+  `, env.context);
+  // In-app selection: click the second row (the click path scrolls).
+  findChildrenByClass(list, "draft-row")[1].click();
+  assert.equal(vm.runInContext("H.draftId", env.context), "t2", "the clicked row is selected");
+  const rendersAfterClick = vm.runInContext("__draftRenders.length", env.context);
+  // A session_updated SSE repaint (bumped updated_at) re-reads the panel:
+  // the selection must survive and the repaint must not scroll.
+  env.fireHubEvent({ type: "session_updated", session: { ...plannerMeta, updated_at: "ts-2" } });
+  await waitFor(() => vm.runInContext(`__draftRenders.length > ${rendersAfterClick}`, env.context), { what: "the SSE repaint", timeoutMs: 3000 });
+  assert.equal(vm.runInContext("H.draftId", env.context), "t2", "the selection survives the SSE repaint");
+  assert.equal(findChildrenByClass(list, "selected").length, 1, "the selected row keeps its accent after the SSE repaint");
+  // A submit-invalidation repaint: same guarantees (the topbar modal's
+  // submit path invalidates this planner's cache from this very view).
+  vm.runInContext("invalidateTaskSummaries('sess_1')", env.context);
+  await waitFor(() => vm.runInContext(`__draftRenders.length > ${rendersAfterClick + 1}`, env.context), { what: "the invalidation repaint", timeoutMs: 3000 });
+  assert.equal(vm.runInContext("H.draftId", env.context), "t2", "the selection survives the invalidation repaint");
+  const scrolls = vm.runInContext(`JSON.stringify(__draftRenders.slice(${rendersAfterClick}))`, env.context);
+  assert.equal(scrolls, JSON.stringify([false, false]), `background repaints never scroll: ${scrolls}`);
+  // The invalidateTaskSummaries guard: submitting another planner's drafts
+  // (factory view) must not trigger a redundant panel fetch/repaint.
+  const rendersBeforeOther = vm.runInContext("__draftRenders.length", env.context);
+  vm.runInContext("invalidateTaskSummaries('sess_other')", env.context);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(vm.runInContext("__draftRenders.length", env.context), rendersBeforeOther, "another session's invalidation never repaints the panel");
+});
+
+test("clearing the ?draft= hash param via hashchange deselects (issue #815 review)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const env = await bootApp({ hash: "#s/sess_1?draft=t2", plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "selected").length === 1, { what: "the deep-linked selection" });
+  assert.equal(vm.runInContext("H.draftId", env.context), "t2", "the deep-linked draft is selected");
+  // Back navigation from "#s/<id>?draft=t2" to "#s/<id>": the bare hash on
+  // the already-selected session explicitly deselects (no scroll).
+  env.location.hash = "#s/sess_1";
+  env.fireHashChange();
+  assert.equal(vm.runInContext("H.draftId", env.context), "", "the bare hash deselects the draft");
+  assert.equal(findChildrenByClass(list, "selected").length, 0, "no row keeps the accent after the deselect");
+  assert.equal(findChildrenByClass(list, "draft-row").length, 2, "the rows themselves are untouched");
+  // A later background repaint keeps the deselected state (it must not
+  // resurrect a selection the hash explicitly cleared).
+  env.fireHubEvent({ type: "session_updated", session: { session_id: "sess_1", session_name: "test-session", session_kind: "planner", running: true, status: "active", updated_at: "ts-2" } });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(vm.runInContext("H.draftId", env.context), "", "the deselect survives background repaints");
+});
+
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
   const cardA = {
     ...plannerCard,

@@ -1218,10 +1218,22 @@ function handleAppHashChange() {
     // selectSession rewrites the hash and consumes the staged id once the
     // panel's drafts have loaded; for the already-selected session the panel
     // consumes it right away (a no-op until draftsReady).
-    H.pendingDraftId = String(parsed.params.draft || "");
+    const wantDraft = String(parsed.params.draft || "");
+    H.pendingDraftId = wantDraft;
     H.pendingDraftSession = String(parsed.sessionId || "");
     if (parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
-    else applyDraftSelection();
+    else if (wantDraft) applyDraftSelection();
+    else {
+      // A bare "#s/<id>" hashchange on the already-selected session — the
+      // Back navigation away from "#s/<id>?draft=t2" — explicitly deselects
+      // (issue #815 review): the background-repaint path in
+      // applyDraftSelection() must preserve the selection, so an explicit
+      // hash landing WITHOUT a ?draft= param clears it here and repaints
+      // without scrolling.
+      H.pendingDraftSession = "";
+      H.draftId = "";
+      renderDraftsPanel(false);
+    }
   }
   // A hashchange landing on this view with query params (Back/Forward between
   // filter states, an edited URL, or a cross-view deep link like
@@ -1538,16 +1550,31 @@ function selectDraft(draftId) {
   }
 }
 
-// applyDraftSelection resolves the staged deep-link draft (if any) against
-// the loaded panel rows and repaints. A no-op until the session's drafts have
-// loaded (draftsReady), so the staged id survives selectSession's own hash
-// rewrite and any intermediate hashchange.
+// applyDraftSelection reconciles the panel's selection with its loaded rows
+// and repaints. A no-op until the session's drafts have loaded (draftsReady),
+// so the staged id survives selectSession's own hash rewrite and any
+// intermediate hashchange. Two modes (issue #815 review):
+// - Explicit deep link (pendingDraftId staged): resolve the requested id
+//   against the rows and repaint WITH scroll — the deep-link/click path may
+//   jump the panel to the selected row.
+// - Background repaint (no staged deep link — an SSE session_updated repaint
+//   or a submit-invalidation refresh): preserve H.draftId while its row still
+//   exists (clearing it only when the row vanished) and repaint WITHOUT scroll,
+//   so background repaints never wipe the selection or jump the scroll.
 function applyDraftSelection() {
   if (!H.draftsReady) return;
   const want = String(H.pendingDraftId || "");
-  H.pendingDraftId = ""; H.pendingDraftSession = "";
-  H.draftId = resolveDraftSelection(H.drafts, want);
-  renderDraftsPanel(true);
+  if (want) {
+    H.pendingDraftId = ""; H.pendingDraftSession = "";
+    H.draftId = resolveDraftSelection(H.drafts, want);
+    renderDraftsPanel(true);
+    return;
+  }
+  if (H.draftId) {
+    const rows = Array.isArray(H.drafts) ? H.drafts : [];
+    if (!rows.some((d) => d && String(d.id || "") === H.draftId)) H.draftId = "";
+  }
+  renderDraftsPanel(false);
 }
 
 // refreshDraftsPanel loads the current session's drafts (planner sessions
