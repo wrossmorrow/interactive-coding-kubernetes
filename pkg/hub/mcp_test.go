@@ -2035,9 +2035,11 @@ func TestMCPDerivedTokenClosedGateFailsOpenObservably(t *testing.T) {
 // get_session_progress (issue #795, Phase 2.1): the response carries the
 // hub-owned job rows for the caller session's RunID (kind, status, 1-based
 // attempt, conclusion, summary — attempt-ascending across re-runs), both
-// through the task-stamped ListJobsByTask path and the repo-window
-// ListJobsByRepo path, while rows from other runs/tasks/repos stay out.
-// Fail-open: no JobStore, no run id, or no matching rows omit the jobs key.
+// through the task-stamped caller path (run-scoped ListJobsByRun unioned
+// with ListJobsByTask) and the run-scoped path for untasked callers, while
+// rows from other runs/tasks/repos stay out. Unstamped earlier attempts of
+// a task-stamped run resolve via the run-scoped query. Fail-open: no
+// JobStore, no run id, or no matching rows omit the jobs key.
 func TestMCPGetSessionProgressJobs(t *testing.T) {
 	t.Parallel()
 	store := newStore(t)
@@ -2077,6 +2079,14 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 		SessionID: "sess-jobs-cap", SessionKind: sessions.KindWriteBranch,
 		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{903},
 		RunID: "9500", TaskID: "t-prog-jobs",
+	})
+	// Task-stamped caller whose earlier attempts carry NO task stamp (only
+	// the latest attempt is stamped, as in archive enrichment): the
+	// run-scoped ListJobsByRun must still resolve every attempt.
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-drift", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{905},
+		RunID: "9200", TaskID: "t-prog-jobs",
 	})
 	// Repo-window caller whose run row is older than 100 newer repo rows
 	// (busy-repo window exercise).
@@ -2122,6 +2132,11 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Unstamped earlier attempts of run 9200: attempts 1-2 keep task_id
+	// empty; only the latest attempt carries the task stamp.
+	seedJob("", "9200", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake")
+	seedJob("", "9200", 2, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake 2")
+	seedJob("t-prog-jobs", "9200", 3, state.JobKindSolve, state.JobStatusSucceeded, "success", "stamped recovery")
 	capBase := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for attempt := 1; attempt <= 12; attempt++ {
 		seedJobWith(capBase.Add(time.Duration(attempt)*time.Minute), "t-prog-jobs", "9500", attempt, state.JobKindSolve, state.JobStatusSucceeded, "success", fmt.Sprintf("attempt %d", attempt))
@@ -2183,6 +2198,25 @@ func TestMCPGetSessionProgressJobs(t *testing.T) {
 	}
 	if strings.Contains(txt, "9002") || strings.Contains(txt, "compile error") {
 		t.Fatalf("rows from other runs/tasks leaked: %s", txt)
+	}
+
+	// Task-stamped path with unstamped earlier attempts: every attempt of
+	// run 9200 must resolve (ListJobsByRun covers the attempts that never
+	// got a task_id stamp), attempt-ascending.
+	txt, isErr = call(7, "sess-jobs-drift")
+	if isErr {
+		t.Fatalf("get_session_progress (task-stamped, unstamped attempts) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal drift progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 3 {
+		t.Fatalf("drift jobs = %+v, want all 3 attempts of run 9200 including the unstamped ones", resp.Jobs)
+	}
+	if resp.Jobs[0].Attempt != 1 || resp.Jobs[0].Summary != "unstamped flake" ||
+		resp.Jobs[1].Attempt != 2 || resp.Jobs[2].Attempt != 3 || resp.Jobs[2].Summary != "stamped recovery" {
+		t.Errorf("drift jobs = %+v, want attempts 1..3 ascending", resp.Jobs)
 	}
 
 	// Repo-window path (no task stamp): the session's run row appears.

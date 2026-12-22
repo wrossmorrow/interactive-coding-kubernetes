@@ -1756,14 +1756,17 @@ func mcpProgressSessions(ms []sessions.Metadata) ([]mcpProgressSession, bool) {
 // (issue #795, Phase 2.1): every attempt of the session's RunID in the
 // session's repo, attempt-ascending. Rows come from the hub-owned JobStore
 // only — zero GitHub REST calls. Source: the run-scoped ListJobsByRun for
-// the session's RunID, else every job of the session's TaskID via
-// ListJobsByTask; both are then filtered to the github_actions natural key
-// matching meta.RunID. The mcpProgressMaxJobs cap keeps the NEWEST attempts
-// (out is attempt-ascending, so the cap drops the low end): the newest rows
-// carry the current status and final conclusion. Fail-open: a nil store, a
-// missing run id/repo, a store error, or no matching rows return nil (the
-// response omits the jobs key entirely — legacy payloads stay
-// byte-identical).
+// the session's RunID, UNIONED with every job of the session's TaskID via
+// ListJobsByTask when the session carries a task stamp (task_id is only
+// stamped on some attempts — e.g. archive enrichment stamps only the latest
+// attempt — so the task query is a union member, never the sole source).
+// The union is then filtered to the github_actions natural key matching
+// meta.RunID. The mcpProgressMaxJobs cap keeps the NEWEST attempts (out is
+// attempt-ascending, so the cap drops the low end): the newest rows carry
+// the current status and final conclusion. Fail-open: a nil store, a
+// missing run id/repo, a store error on every source, or no matching rows
+// return nil (the response omits the jobs key entirely — legacy payloads
+// stay byte-identical).
 func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []mcpProgressJob {
 	if s.jobs == nil || meta == nil {
 		return nil
@@ -1773,19 +1776,45 @@ func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []
 	if runID == "" || repo == "" {
 		return nil
 	}
-	var rows []state.Job
-	var err error
-	if taskID := strings.TrimSpace(meta.TaskID); taskID != "" {
-		rows, err = s.jobs.ListJobsByTask(ctx, taskID)
-	} else {
-		// Run-scoped query (not a bounded repo window): every attempt of the
-		// run resolves even on repos whose newer rows would push the session's
-		// own attempts past a newest-first scan window.
-		rows, err = s.jobs.ListJobsByRun(ctx, string(state.JobProviderGitHubActions), repo, runID)
+	// Run-scoped query (not a bounded repo window): every attempt of the run
+	// resolves even on repos whose newer rows would push the session's own
+	// attempts past a newest-first scan window, and even when earlier attempts
+	// never got a task_id stamp (the hub stamps task_id only on branch-stitched
+	// rows and on the latest attempt during archive enrichment).
+	runRows, runErr := s.jobs.ListJobsByRun(ctx, string(state.JobProviderGitHubActions), repo, runID)
+	if runErr != nil {
+		log.Printf("mcp: job history for session %s: %v", meta.SessionID, runErr)
 	}
-	if err != nil {
-		log.Printf("mcp: job history for session %s: %v", meta.SessionID, err)
+	// Task-scoped union member: ListJobsByTask adds rows the run-scoped query
+	// would miss only if a row's repo casing drifted (this filter is
+	// EqualFold; ListJobsByRun's repo match is exact). Dedup by job id keeps
+	// the union idempotent.
+	var taskRows []state.Job
+	if taskID := strings.TrimSpace(meta.TaskID); taskID != "" {
+		var taskErr error
+		taskRows, taskErr = s.jobs.ListJobsByTask(ctx, taskID)
+		if taskErr != nil {
+			log.Printf("mcp: job history for session %s: %v", meta.SessionID, taskErr)
+		}
+	}
+	if runErr != nil && len(taskRows) == 0 {
+		// Neither source contributed rows: fail open rather than report a
+		// partial history.
 		return nil
+	}
+	rows := runRows
+	if len(taskRows) > 0 {
+		seen := make(map[string]bool, len(rows))
+		for _, j := range rows {
+			seen[j.ID] = true
+		}
+		for _, j := range taskRows {
+			if seen[j.ID] {
+				continue
+			}
+			seen[j.ID] = true
+			rows = append(rows, j)
+		}
 	}
 	out := make([]mcpProgressJob, 0)
 	for i := range rows {
