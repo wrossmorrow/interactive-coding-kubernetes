@@ -93,6 +93,19 @@ const (
 	maxLoggedBodyBytes     int64 = 4 << 10
 )
 
+// DefaultFilterTokens is the recognized filter-token set. An empty
+// configuration enables every token here, and cmd/session-hub builds the
+// shipped --notify-filters fallback from this same list, so the production
+// default allowlist cannot drift from the empty-config behavior (issue #845
+// review: wave_wrapup was missing from the flag default and silently never
+// posted in default installs). Do not add filter constants without appending
+// them here as well.
+var DefaultFilterTokens = []string{
+	FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated,
+	FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated,
+	FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated, FilterWaveWrapUp,
+}
+
 // notifyRepoPattern mirrors pkg/hub boardRepoPattern: an "owner/name" repo
 // slug safe to interpolate into a github.com URL (the hub is GitHub-only).
 var notifyRepoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -382,7 +395,7 @@ func parseFilters(raw string) map[string]bool {
 	f := map[string]bool{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		for _, tok := range []string{FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated, FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated, FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated, FilterWaveWrapUp} {
+		for _, tok := range DefaultFilterTokens {
 			f[tok] = true
 		}
 		return f

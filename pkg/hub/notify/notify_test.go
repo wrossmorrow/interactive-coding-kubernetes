@@ -4677,6 +4677,45 @@ func TestWaveWrapUpFilterGating(t *testing.T) {
 	recBad.expectQuiet(t)
 }
 
+// TestParseFiltersDefaultSet pins the shipped default allowlist (issue #845
+// review): parseFilters("") — and thus the flag default in cmd/session-hub,
+// which is built from the same DefaultFilterTokens list — must enable every
+// recognized filter, including wave_wrapup. If a future token is added to
+// the notifier but not to DefaultFilterTokens, this test fails.
+func TestParseFiltersDefaultSet(t *testing.T) {
+	want := []string{
+		FilterNeedsAttention, FilterClosed, FilterEgressDenied, FilterDeploymentUpdated,
+		FilterPROpened, FilterPRReview, FilterPRMerged, FilterIssueCreated,
+		FilterSolveStarted, FilterPlannerTurnEnd, FilterReleaseCreated, FilterWaveWrapUp,
+	}
+	f := parseFilters("")
+	for _, tok := range want {
+		if !f[tok] {
+			t.Errorf("empty-config filter set missing %q (default installs would silently skip it)", tok)
+		}
+	}
+	for tok := range f {
+		found := false
+		for _, w := range want {
+			if tok == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("unexpected token %q in the default filter set", tok)
+		}
+	}
+	// The explicit full-list form must behave identically to the empty
+	// config (the form cmd/session-hub passes as its flag fallback).
+	explicit := parseFilters(strings.Join(DefaultFilterTokens, ","))
+	for tok := range f {
+		if !explicit[tok] {
+			t.Errorf("explicit DefaultFilterTokens list missing %q; the shipped --notify-filters fallback would not enable it", tok)
+		}
+	}
+}
+
 // TestWaveWrapUpThreadsUnderPlannerSessionKey: the close-out replies into
 // the planner session's recorded thread (the /plan root), so the wave's
 // completion signal lands in the conversation the wave belongs to.
