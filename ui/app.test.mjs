@@ -7816,6 +7816,52 @@ test("hash-driven draft deep links on an already-selected session select the dra
   assert.equal(env.element("#tb-title").textContent, env.meta.session_name, "same-session selection keeps the session");
 });
 
+test("genuine session switch repaints the drafts panel before the new session's drafts load (issue #815 review)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const second = { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "planner" };
+  const env = await bootApp({ plannerTasks: tasks, metaOverride: { session_kind: "planner" }, secondMeta: second, sessionsList: [{ ...baseMeta }, { ...second }] });
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 2, { what: "two draft rows" });
+  // Switch while the new session's drafts fetch is still in flight: the panel
+  // must not keep the previous session's (dead-but-clickable) rows visible.
+  env.holdPlannerTasks();
+  vm.runInContext("selectSession('sess_2', true)", env.context);
+  assert.equal(findChildrenByClass(list, "draft-row").length, 0, "stale rows are cleared synchronously with the state");
+  assert.equal(env.element("#drafts-panel").hidden, true, "panel hidden until the new session's drafts load");
+  env.releasePlannerTasks();
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 2, { what: "new session's rows repaint" });
+});
+
+test("a staged draft deep link is dropped when a different session is selected before its load resolves (issue #815 review)", async () => {
+  const second = { session_id: "sess_2", session_name: "second-sess", running: false, status: "active", session_kind: "planner" };
+  const env = await bootApp({
+    secondMeta: second,
+    sessionsList: [{ ...baseMeta }, { ...second }],
+    plannerTasks: (gets, url) => (url.includes("sess_2")
+      ? [{ id: "t2", title: "Deep", body: "b2", status: "draft" }]
+      : [{ id: "t9", title: "S1 draft", body: "b1", status: "draft" }]),
+  });
+  await waitFor(() => vm.runInContext("H.draftsReady === true", env.context), { what: "sess_1 drafts load" });
+  // Deep link to sess_2?draft=t2: the id is staged while the session's tasks
+  // fetch is still in flight (held by the gate below).
+  env.holdPlannerTasks();
+  env.location.hash = "#s/sess_2?draft=t2";
+  env.fireHashChange();
+  assert.equal(vm.runInContext("H.pendingDraftId", env.context), "t2", "the deep link stages the draft id");
+  // Before sess_2's load resolves the user clicks over to sess_1: the staged
+  // id belongs to sess_2 and must not leak into sess_1's hash or selection.
+  vm.runInContext("selectSession('sess_1', true)", env.context);
+  assert.equal(env.location.hash, "s/sess_1", "the new session's hash carries no leaked draft param");
+  assert.equal(vm.runInContext("H.pendingDraftId", env.context), "", "the staged id is dropped with the superseded target");
+  env.releasePlannerTasks();
+  await waitFor(() => vm.runInContext("H.draftsReady === true", env.context) && vm.runInContext("H.currentId", env.context) === "sess_1", { what: "sess_1 drafts reload" });
+  assert.equal(vm.runInContext("H.draftId", env.context), "", "no draft is silently selected on the new session");
+  assert.equal(env.location.hash, "s/sess_1", "the hash still carries no draft param");
+});
+
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
   const cardA = {
     ...plannerCard,

@@ -74,6 +74,7 @@ const H = {
   drafts: [],          // the current session's drafts (TaskStore rows or transcript markers)
   draftId: "",         // draft id selected in the panel ("" = none selected)
   pendingDraftId: "",  // draft id staged from a "#s/<id>?draft=<task_id>" deep link
+  pendingDraftSession: "",  // the session the staged draft id was staged for
   draftsReady: false,  // the current session's drafts have loaded (guards pending consumption)
 };
 
@@ -1217,6 +1218,7 @@ function handleAppHashChange() {
     // panel's drafts have loaded; for the already-selected session the panel
     // consumes it right away (a no-op until draftsReady).
     H.pendingDraftId = String(parsed.params.draft || "");
+    H.pendingDraftSession = String(parsed.sessionId || "");
     if (parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
     else applyDraftSelection();
   }
@@ -1297,13 +1299,23 @@ async function selectSession(id, force = false, claim = null) {
   if (H.currentId !== id) {
     openCellKeys.clear(); liveToolCache.clear(); // issue #771: same per-session scoping as openCellKeys
     // Issue #815: drafts belong to the previous session — drop the panel rows
-    // so a late load can never paint them over the new selection.
+    // so a late load can never paint them over the new selection, and repaint
+    // now: otherwise the stale rows stay clickable under the new session
+    // until refreshDraftsPanel() resolves (its GET can be a full round trip).
     H.drafts = []; H.draftId = ""; H.draftsReady = false;
+    renderDraftsPanel();
   }
   H.currentId = id;
   // Issue #815: preserve a staged "#s/<id>?draft=<task_id>" deep-link param
   // across the hash rewrite so the URL stays shareable while the panel's
-  // drafts load; the panel resolves/clears it via applyDraftSelection().
+  // drafts load; the panel resolves/clears it via applyDraftSelection(). The
+  // staged id names the session it was staged for (pendingDraftSession): a
+  // switch to any other session makes the param meaningless — drop it here so
+  // the rewrite below cannot leak it into the new session's hash.
+  if (H.pendingDraftId && H.pendingDraftSession !== id) {
+    H.pendingDraftId = "";
+    H.pendingDraftSession = "";
+  }
   location.hash = "s/" + id + (H.pendingDraftId ? "?draft=" + encodeURIComponent(H.pendingDraftId) : "");
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
   auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
@@ -1316,7 +1328,7 @@ async function selectSession(id, force = false, claim = null) {
     notice("error", "Session not found");
     // Issue #815: the deep link names a session we could not load — drop the
     // staged draft (no panel can resolve it) and hide any stale rows.
-    H.pendingDraftId = "";
+    H.pendingDraftId = ""; H.pendingDraftSession = "";
     H.drafts = []; H.draftId = "";
     renderDraftsPanel();
     return;
@@ -1515,7 +1527,7 @@ function selectDraft(draftId) {
   if (!id) return;
   const found = (Array.isArray(H.drafts) ? H.drafts : []).some((d) => String(d.id || "") === id);
   if (!found) return;
-  H.pendingDraftId = "";
+  H.pendingDraftId = ""; H.pendingDraftSession = "";
   H.draftId = id;
   renderDraftsPanel(true);
   if (H.currentId) {
@@ -1532,7 +1544,7 @@ function selectDraft(draftId) {
 function applyDraftSelection() {
   if (!H.draftsReady) return;
   const want = String(H.pendingDraftId || "");
-  H.pendingDraftId = "";
+  H.pendingDraftId = ""; H.pendingDraftSession = "";
   H.draftId = resolveDraftSelection(H.drafts, want);
   renderDraftsPanel(true);
 }
@@ -2721,6 +2733,7 @@ async function restoreInitialSession() {
     // so selectSession's hash rewrite preserves it and the panel selects it
     // once the rows have loaded.
     H.pendingDraftId = String(parsed.params.draft || "");
+    H.pendingDraftSession = String(hashId || "");
     await selectSession(hashId, true, claim);
     return;
   }
