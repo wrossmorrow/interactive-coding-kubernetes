@@ -1501,8 +1501,11 @@ function paintSessionTabBar() {
   const tabs = $("#session-tabs");
   if (!tabs) return;
   const n = (Array.isArray(H.drafts) ? H.drafts : []).filter((d) => d && (d.title || d.body)).length;
-  // Zero drafts cannot hold the Drafts tab: fall back to the transcript.
-  if (H.tab === "drafts" && !n) H.tab = "transcript";
+  // Zero drafts cannot hold the Drafts tab: route the downgrade through
+  // setSessionTab so the transcript/#working surfaces flip back visible
+  // (a bare H.tab rewrite would strand the view on an all-hidden pane).
+  // No recursion: setSessionTab re-enters here with H.tab already "transcript".
+  if (H.tab === "drafts" && !n) { setSessionTab("transcript"); return; }
   tabs.hidden = !n;
   const onDrafts = H.tab === "drafts";
   const d = $("#tab-drafts");

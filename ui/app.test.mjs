@@ -8139,6 +8139,36 @@ test("session switch resets to the Transcript tab unless the new hash carries ?d
   assert.equal(env.element("#tab-drafts").textContent, "Drafts (1)", "the tab counts the new session's drafts");
 });
 
+// Issue #835 review: a drafts refresh that resolves to zero rows while the
+// Drafts tab is active (e.g. a transient TaskStore 404 plus an empty/rewritten
+// transcript fallback) downgrades the tab — and must flip the hidden surfaces
+// back so the view never strands on a blank pane.
+test("a drafts repaint resolving to zero rows restores the Transcript surfaces (issue #835 review)", async () => {
+  const markerBody = { messages: [{ role: "assistant", content: markedDraftMessage }] };
+  const env = await bootApp({
+    hash: "#s/sess_1",
+    metaOverride: { session_kind: "planner" },
+    plannerTasks: "404",
+    transcriptResponses: [markerBody, { messages: [] }],
+  });
+  await waitFor(() => env.element("#session-tabs").hidden === false, { what: "the tab bar" });
+  assert.equal(env.element("#tab-drafts").textContent, "Drafts (2)", "the marker-fallback drafts load");
+  env.element("#tab-drafts").click();
+  assert.equal(vm.runInContext("H.tab", env.context), "drafts", "the Drafts tab is active");
+  assert.equal(env.element("#transcript").hidden, true, "the transcript is hidden on the Drafts tab");
+  // SSE session_updated with a bumped updated_at repaints the panel; the
+  // refresh now resolves [] and the zero-drafts downgrade must run the full
+  // setSessionTab surface flip, not just rewrite H.tab.
+  env.fireHubEvent({ type: "session_updated", session: { session_id: "sess_1", session_name: "test-session", session_kind: "planner", running: true, status: "active", updated_at: "ts-2" } });
+  await waitFor(() => env.element("#session-tabs").hidden === true, { what: "the tab bar to hide" });
+  await waitFor(() => vm.runInContext("H.draftsReady", env.context) === true && (vm.runInContext("H.drafts", env.context) || []).length === 0, { what: "the empty drafts repaint" });
+  assert.equal(vm.runInContext("H.tab", env.context), "transcript", "the Drafts tab downgrades to Transcript");
+  assert.equal(env.element("#transcript").hidden, false, "the transcript is restored, not stranded hidden");
+  assert.equal(env.element("#working").hidden, true, "the working row follows the streaming state");
+  assert.equal(env.element("#jump").hidden, true, "the jump pill stays hidden");
+  assert.equal(env.element("#drafts-panel").hidden, true, "the drafts panel hides with zero drafts");
+});
+
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
   const cardA = {
     ...plannerCard,
