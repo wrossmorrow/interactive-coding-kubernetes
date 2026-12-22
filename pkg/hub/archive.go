@@ -378,10 +378,14 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// are stamped onto the session by the first archive that carries them,
 		// and a re-archive payload omitting them must not revert the stored run
 		// linkage (exact-attempt JobStore matching would silently drop the row).
+		// A changed non-empty incoming run id means the session was
+		// re-triggered as a new run: the stored attempt belongs to the old
+		// run and must not be carried over (mirror mergeHubMetadata).
+		runIDChanged := meta.RunID != "" && existing != nil && meta.RunID != existing.RunID
 		if meta.RunID == "" && existing != nil && existing.RunID != "" {
 			meta.RunID = existing.RunID
 		}
-		if meta.RunAttempt == 0 && existing != nil && existing.RunAttempt > 0 {
+		if meta.RunAttempt == 0 && existing != nil && existing.RunAttempt > 0 && !runIDChanged {
 			meta.RunAttempt = existing.RunAttempt
 		}
 		// Same invariant for the repo-qualified issue_refs list (issue #399):

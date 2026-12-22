@@ -201,6 +201,31 @@ func TestAgentrunnerArchivePreservesRunLinkage(t *testing.T) {
 	if meta.RunAttempt != 3 {
 		t.Fatalf("RunAttempt = %d, want 3", meta.RunAttempt)
 	}
+
+	// Re-archive with a *different* non-empty run id and no attempt must not
+	// carry over the stale stored attempt: it belongs to the old run and would
+	// pin the new run to an attempt row that never existed (exact-attempt
+	// JobStore matching has no latest-attempt fallback on a miss).
+	w3 := httptest.NewRecorder()
+	h.ServeHTTP(w3, buildArchiveRequest(t, "sink-secret-token", map[string]any{"run_id": "555000", "run_attempt": 0}))
+	if w3.Code != http.StatusOK {
+		t.Fatalf("re-archive status = %d, want 200 (%s)", w3.Code, w3.Body.String())
+	}
+
+	metaBytes3, err := store.Get(context.Background(), sessions.MetadataKey("ar-review-1234"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta3 sessions.Metadata
+	if err := json.Unmarshal(metaBytes3, &meta3); err != nil {
+		t.Fatal(err)
+	}
+	if meta3.RunID != "555000" {
+		t.Fatalf("RunID = %q, want %q", meta3.RunID, "555000")
+	}
+	if meta3.RunAttempt != 0 {
+		t.Fatalf("RunAttempt = %d, want 0 (stale attempt from the old run must not be preserved)", meta3.RunAttempt)
+	}
 }
 
 // TestAgentrunnerArchiveDuplicateIssuePRDrop verifies that an ingested archive

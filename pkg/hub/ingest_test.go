@@ -448,6 +448,34 @@ func TestDaemonFlushPreservesRunLinkage(t *testing.T) {
 			t.Fatalf("RunAttempt = %d, want 2", got.RunAttempt)
 		}
 	})
+
+	t.Run("flush with a different non-empty run id drops the stale attempt", func(t *testing.T) {
+		seed := sessions.Metadata{
+			SessionID:   "sess-run-c",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			Repo:        "wrossmorrow/k8s-agents",
+			Branch:      "feat/run-c",
+			RunID:       "111",
+			RunAttempt:  1,
+		}
+		got := flush(t, seed, map[string]any{
+			"session_id":   seed.SessionID,
+			"session_kind": "interactive",
+			"status":       "active",
+			"repo":         "wrossmorrow/k8s-agents",
+			"branch":       "feat/run-c",
+			"run_id":       "333",
+		})
+		if got.RunID != "333" {
+			t.Fatalf("RunID = %q, want %q", got.RunID, "333")
+		}
+		// The stored attempt belongs to the old run; carrying it over would
+		// pin the new run to an attempt row that never existed.
+		if got.RunAttempt != 0 {
+			t.Fatalf("RunAttempt = %d, want 0 (stale attempt from the old run must not be preserved)", got.RunAttempt)
+		}
+	})
 }
 
 // TestDaemonMetricsObjectUpload verifies that PUT metrics.jsonl.gz succeeds
