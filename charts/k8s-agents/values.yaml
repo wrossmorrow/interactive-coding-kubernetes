@@ -589,6 +589,41 @@ auth:
   adminUsers: []
   repoCacheTTL: ""           # e.g. 5m
 
+# Opt-in bundled oauth2-proxy (issue #853): a small GitHub-OAuth front end
+# for the hub's public listener, so multi-user onboarding behind
+# auth.mode=proxy-headers is self-contained inside this chart — no separate
+# OAuth proxy to provision. Default false renders nothing at all (the helm
+# output stays byte-identical to the pre-#853 chart). When enabled:
+#   - oauth2Proxy.existingSecret is REQUIRED: an existing Secret in the
+#     release namespace with keys client-id, client-secret and cookie-secret
+#     (wired via secretKeyRef as OIDC_CLIENT_ID / OIDC_CLIENT_SECRET /
+#     OIDC_COOKIE_SECRET; credentials are never inlined into values). The
+#     render fails when it is missing.
+#   - A user gate is REQUIRED (fail-closed): either oauth2Proxy.githubOrg
+#     (rendered as --github-org) or at least one GitHub identity across the
+#     unified users: list / auth.allowedUsers (rendered as an anchored
+#     --github-user alternation regex, e.g. (alice|bob)). A render with
+#     neither fails — an ungated front end would admit any GitHub login.
+#   - The HMAC-verified webhook receiver (POST /webhooks/github) is exempted
+#     from auth via --skip-auth-route so GitHub deliveries still arrive.
+#   - With networkPolicy.enabled the hub NetworkPolicy gains one ingress
+#     rule admitting oauth2-proxy pods (component selector, release
+#     namespace) on service.port.
+# Point your ingress/gateway at the session-hub-oauth2-proxy Service (:4180),
+# not the hub Service.
+oauth2Proxy:
+  enabled: false
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    # Pin a version; empty uses the chart default tag.
+    tag: ""
+  # Name of an existing Secret with keys client-id, client-secret,
+  # cookie-secret. REQUIRED when enabled (render fails otherwise).
+  existingSecret: ""
+  # Optional GitHub org allowlist (--github-org), an alternative to the
+  # per-user allowlist derived from users: + auth.allowedUsers.
+  githubOrg: ""
+
 # Unified user onboarding list (issue #852): one entry per person replaces
 # hand-editing four independent flat fields across three shapes. Each entry
 # merges into the env renders below — nothing new is wired, so with this list

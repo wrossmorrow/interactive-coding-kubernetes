@@ -13,6 +13,10 @@
 {{- $internalNamespaces = concat $internalNamespaces (list .Release.Namespace) }}
 {{- end }}
 {{- $internalNamespaces = uniq $internalNamespaces }}
+{{- /* Opt-in bundled oauth2-proxy (issue #853): when enabled, the hub gains
+       one extra ingress rule admitting oauth2-proxy pods in the release
+       namespace (podSelector on the component labels, not namespace-wide). */}}
+{{- $oauth2ProxyEnabled := (((.Values.oauth2Proxy).enabled) | default false) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -26,7 +30,7 @@ spec:
       {{- include "k8s-agents.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
-  {{- if or .Values.networkPolicy.publicIngressNamespaces $internalNamespaces }}
+  {{- if or .Values.networkPolicy.publicIngressNamespaces $internalNamespaces $oauth2ProxyEnabled }}
   ingress:
     {{- if .Values.networkPolicy.publicIngressNamespaces }}
     - from:
@@ -49,6 +53,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.service.internalPort | default .Values.service.port }}
+    {{- end }}
+    {{- if $oauth2ProxyEnabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "k8s-agents.oauth2ProxySelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
     {{- end }}
   {{- end }}
   {{- if (((.Values.hub).ingestor).enabled | default false) }}

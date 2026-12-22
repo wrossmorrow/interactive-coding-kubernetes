@@ -3062,3 +3062,155 @@ func TestUsersListRenderGuards(t *testing.T) {
 		})
 	}
 }
+
+// TestOauth2ProxyDisabledByDefault pins the issue #853 opt-in guarantee:
+// with oauth2Proxy.enabled unset (default), the render carries no
+// oauth2-proxy Deployment/Service at all and the hub NetworkPolicy gains no
+// oauth2-proxy ingress rule — byte-identical to the pre-#853 chart.
+func TestOauth2ProxyDisabledByDefault(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "oauth2-proxy") {
+		t.Errorf("default render must not mention oauth2-proxy, got:\n%s", out)
+	}
+	np := networkPolicyBlock(t, renderChart(t, "--set", "networkPolicy.enabled=true"))
+	if strings.Contains(np, "component: oauth2-proxy") {
+		t.Errorf("hub NetworkPolicy must not admit oauth2-proxy pods when the component is disabled, got:\n%s", np)
+	}
+	// Explicitly disabling must be identical to leaving it unset.
+	off := renderChartValues(t, "oauth2Proxy:\n  enabled: false\n")
+	if strings.Contains(off, "oauth2-proxy") {
+		t.Errorf("oauth2Proxy.enabled=false render must not mention oauth2-proxy, got:\n%s", off)
+	}
+}
+
+// TestOauth2ProxyEnabledTopology proves the opt-in render: the bundled
+// oauth2-proxy Deployment + ClusterIP Service carry the expected args, the
+// credentials wire exclusively through secretKeyRef env (never inline), and
+// with networkPolicy.enabled=true the hub NetworkPolicy gains one
+// podSelector-scoped ingress rule for the oauth2-proxy pods on service.port.
+func TestOauth2ProxyEnabledTopology(t *testing.T) {
+	out := renderChartValues(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: oauth2-creds
+  githubOrg: myorg
+networkPolicy:
+  enabled: true
+`)
+	dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	_ = ingestorDoc(t, out, "Service", "name: session-hub-oauth2-proxy\n")
+
+	// Dedicated identity: never the hub's selector labels.
+	if strings.Contains(dep, "app.kubernetes.io/name: session-hub\n") {
+		t.Errorf("oauth2-proxy must not reuse the hub name selector label, got:\n%s", dep)
+	}
+	for _, want := range []string{
+		"app.kubernetes.io/component: oauth2-proxy",
+		"--provider=github",
+		"--oidc-issuer-url=https://github.com/login/oauth",
+		"--pass-user-headers=true",
+		"--proxy-websockets=true",
+		"--skip-auth-route=POST=^/webhooks/github$",
+		"--github-org=myorg",
+		"http://session-hub:8787",
+		"path: /ping",
+		"readOnlyRootFilesystem: true",
+		"runAsNonRoot: true",
+		"type: RuntimeDefault",
+		"- ALL",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("oauth2-proxy Deployment missing %q, got:\n%s", want, dep)
+		}
+	}
+	// Credentials only via secretKeyRef env from the existing Secret.
+	for _, want := range []string{
+		"name: OIDC_CLIENT_ID",
+		"name: OIDC_CLIENT_SECRET",
+		"name: OIDC_COOKIE_SECRET",
+		"name: oauth2-creds",
+		"key: client-id",
+		"key: client-secret",
+		"key: cookie-secret",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("oauth2-proxy Deployment missing %q, got:\n%s", want, dep)
+		}
+	}
+	if strings.Contains(dep, "--client-id=") || strings.Contains(dep, "--client-secret=") || strings.Contains(dep, "--cookie-secret=") {
+		t.Errorf("oauth2-proxy credentials must never be inline args, got:\n%s", dep)
+	}
+	// NetworkPolicy: hub policy admits the oauth2-proxy pods (podSelector on
+	// the component labels, same release namespace) on service.port.
+	np := networkPolicyBlock(t, out)
+	if !strings.Contains(np, "component: oauth2-proxy") {
+		t.Errorf("hub NetworkPolicy must admit oauth2-proxy pods when networkPolicy.enabled + oauth2Proxy.enabled, got:\n%s", np)
+	}
+	if !strings.Contains(np, "podSelector:") {
+		t.Errorf("oauth2-proxy ingress rule must be podSelector-based, got:\n%s", np)
+	}
+}
+
+// TestOauth2ProxyUserGateDerivation pins the fail-closed user gate:
+// --github-org from oauth2Proxy.githubOrg, or an anchored --github-user
+// alternation regex derived from users:[].github merged with
+// auth.allowedUsers; a render with neither source fails.
+func TestOauth2ProxyUserGateDerivation(t *testing.T) {
+	// Org gate wins as the explicit source.
+	out := renderChartValues(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+users:
+  - github: alice
+`)
+	if dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n"); !strings.Contains(dep, "--github-org=acme") || strings.Contains(dep, "--github-user") {
+		t.Errorf("expected --github-org=acme and no --github-user, got:\n%s", dep)
+	}
+	// No org: derive the anchored alternation from users: + auth.allowedUsers.
+	out = renderChartValues(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+auth:
+  allowedUsers: [root]
+users:
+  - github: alice
+  - github: bob
+`)
+	dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if !strings.Contains(dep, "--github-user=(root|alice|bob)") {
+		t.Errorf("expected --github-user=(root|alice|bob), got:\n%s", dep)
+	}
+	// auth.allowedUsers alone is enough.
+	out = renderChartValues(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+auth:
+  allowedUsers: [solo]
+`)
+	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if !strings.Contains(dep, "--github-user=(solo)") {
+		t.Errorf("expected --github-user=(solo), got:\n%s", dep)
+	}
+	// Neither source: fail closed.
+	expectChartRenderFail(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+`, "requires a user gate")
+}
+
+// TestOauth2ProxyEnabledRequiresExistingSecret pins the render-time guard:
+// enabling the component without the credentials Secret fails with a
+// message naming oauth2Proxy.existingSecret.
+func TestOauth2ProxyEnabledRequiresExistingSecret(t *testing.T) {
+	expectChartRenderFail(t, `
+oauth2Proxy:
+  enabled: true
+users:
+  - github: alice
+`, "oauth2Proxy.existingSecret")
+}
