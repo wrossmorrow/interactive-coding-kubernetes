@@ -195,7 +195,7 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		t.Fatalf("MCP RO token on /internal/archive = %d, want 401", wArchive.Code)
 	}
 
-	// 3. Protocol handshake: initialize, notifications/initialized (202), tools/list (8 tools).
+	// 3. Protocol handshake: initialize, notifications/initialized (202), tools/list (all read-only tools).
 	recInit := mcpPost(t, h, tokRepoA, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{"protocolVersion": "2025-03-26"},
@@ -223,8 +223,8 @@ func TestMCPAuthRepoScopeAndReadOnlyTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recTools.Body.Bytes(), &tl)
-	if len(tl.Result.Tools) != 9 {
-		t.Fatalf("expected 9 MCP tools, got %d", len(tl.Result.Tools))
+	if len(tl.Result.Tools) != 10 {
+		t.Fatalf("expected 10 MCP tools, got %d", len(tl.Result.Tools))
 	}
 
 	// 4. list_sessions: allowed repo succeeds & sorts newest-first; cross-repo is denied.
@@ -2375,5 +2375,285 @@ func TestMCPGetSessionProgressJobsTrimToFit(t *testing.T) {
 	}
 	if len(resp.Jobs) == 10 {
 		t.Fatalf("oversized summaries (40KB of job rows) should force at least one trim under the envelope cap")
+	}
+}
+
+// TestMCPGetReleaseStatus pins the read-only get_release_status tool
+// (issue #849): registered with read-only annotations, fail-closed on
+// cross-repo requests, hub-owned-state-only shaping (jobs from the
+// JobStore filtered to release/deploy/ci kinds and an optional RFC3339
+// since cutoff; deployments from the DeploymentStore matched on Tag or
+// Version with the live workload overlay; latest_tag omitted when the tag
+// source is unconfigured), and fail-open omission of the jobs/deployments
+// keys when their stores are nil.
+func TestMCPGetReleaseStatus(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepo = "mcp_release_status_token_secret"
+		repoA   = "wrossmorrow/release-status"
+	)
+	ctx := context.Background()
+	jobs := state.NewMemoryJobStore()
+	deps, err := state.NewFileDeploymentStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	seedJob := func(runID string, kind state.JobKind, status state.JobStatus, createdAt time.Time, workflow string) {
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, Kind: kind, Status: status, Conclusion: "success",
+			CreatedAt: createdAt, UpdatedAt: createdAt, StartedAt: &createdAt,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: runID, Attempt: 2,
+				Workflow: workflow, URL: "https://github.com/runs/" + runID,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedJob("8001", state.JobKindRelease, state.JobStatusSucceeded, base.Add(2*time.Hour), ".github/workflows/release.yml")
+	seedJob("8002", state.JobKindCI, state.JobStatusSucceeded, base.Add(time.Hour), ".github/workflows/ci.yml")
+	// Before the since cutoff below: excluded when since is given.
+	seedJob("8003", state.JobKindDeploy, state.JobStatusSucceeded, base.Add(10*time.Minute), ".github/workflows/deploy.yml")
+	// Non-release kind: never reported.
+	seedJob("8004", state.JobKindSolve, state.JobStatusSucceeded, base.Add(3*time.Hour), ".github/workflows/agent-solve-issue.yml")
+
+	seedDeployment := func(tag, version, environment, status string) {
+		doc, _ := json.Marshal(hub.DeploymentRecord{
+			Repo: repoA, Tag: tag, Version: version, Environment: environment,
+			Status: status, RunURL: "https://github.com/runs/deploy-" + environment,
+			UpdatedAt: base.Add(time.Hour).Format(time.RFC3339),
+		})
+		if err := deps.Save(ctx, repoA, tag, environment, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedDeployment("v1.2.3", "", "prod", hub.DeploymentStatusVerified)
+	// Matched by Version rather than Tag.
+	seedDeployment("v1.3.0", "v1.2.3", "staging", hub.DeploymentStatusVerified)
+	// Neither Tag nor Version matches the requested tag: excluded.
+	seedDeployment("v9.9.9", "", "prod", hub.DeploymentStatusFailed)
+
+	srv := hub.NewServer(hub.Config{
+		Store:           store,
+		Spawner:         spawner,
+		Jobs:            jobs,
+		DeploymentStore: deps,
+		WorkloadSource: fakeWorkloadSource{workloads: []hub.WorkloadStatus{
+			{
+				Repo: repoA, Environment: "prod", Namespace: "apps", Kind: "deployment", Name: "release-status",
+				RunningVersion: "v1.2.3", Health: hub.WorkloadHealthHealthy,
+				ReadyReplicas: 2, DesiredReplicas: 2, ObservedAt: base.Add(3 * time.Hour).Format(time.RFC3339),
+			},
+		}},
+		MCPTokens: []hub.MCPToken{
+			{ID: "release-ro", Token: tokRepo, Repos: []string{repoA}},
+		},
+	})
+	h := srv.Routes()
+	call := func(id int, args map[string]any) (string, bool) {
+		rec := mcpPost(t, h, tokRepo, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "get_release_status", "arguments": args},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+
+	// 1. Registered in tools/list with a read-only annotation.
+	recTools := mcpPost(t, h, tokRepo, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if recTools.Code != http.StatusOK {
+		t.Fatalf("tools/list = %d: %s", recTools.Code, recTools.Body.String())
+	}
+	var tl struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations struct {
+					ReadOnlyHint bool `json:"readOnlyHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recTools.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	registered := false
+	for _, tool := range tl.Result.Tools {
+		if tool.Name == "get_release_status" {
+			registered = true
+			if !tool.Annotations.ReadOnlyHint {
+				t.Fatal("get_release_status missing readOnlyHint annotation")
+			}
+		}
+	}
+	if !registered {
+		t.Fatal("get_release_status not registered in tools/list")
+	}
+
+	// 2. Cross-repo request fails closed.
+	txt, isErr := call(2, map[string]any{"repo": "wrossmorrow/someone-else", "tag": "v1.2.3"})
+	if !isErr || !strings.Contains(txt, "access denied") {
+		t.Fatalf("cross-repo get_release_status = (isErr=%v, text=%s), want a fail-closed error", isErr, txt)
+	}
+
+	// 3. Happy path with a since cutoff: jobs are kind+cutoff scoped (the
+	// deploy row predates the cutoff, the solve row is not a release kind),
+	// deployments match on Tag or Version, the prod record carries the
+	// live workload overlay, and latest_tag is omitted (no task watcher).
+	txt, isErr = call(3, map[string]any{
+		"repo": repoA, "tag": "v1.2.3", "since": base.Add(30 * time.Minute).Format(time.RFC3339),
+	})
+	if isErr {
+		t.Fatalf("get_release_status unexpected error: %s", txt)
+	}
+	var resp struct {
+		Repo string `json:"repo"`
+		Tag  string `json:"tag"`
+		Jobs []struct {
+			Kind      string `json:"kind"`
+			Workflow  string `json:"workflow"`
+			Status    string `json:"status"`
+			Attempt   int    `json:"attempt"`
+			URL       string `json:"url"`
+			StartedAt string `json:"started_at"`
+		} `json:"jobs"`
+		Deployments []struct {
+			Tag         string `json:"tag"`
+			Version     string `json:"version"`
+			Environment string `json:"environment"`
+			Status      string `json:"status"`
+			RunURL      string `json:"run_url"`
+			UpdatedAt   string `json:"updated_at"`
+			Workloads   []struct {
+				Namespace       string `json:"namespace"`
+				Kind            string `json:"kind"`
+				Name            string `json:"name"`
+				Health          string `json:"health"`
+				ReadyReplicas   int32  `json:"ready_replicas"`
+				DesiredReplicas int32  `json:"desired_replicas"`
+			} `json:"workloads"`
+		} `json:"deployments"`
+		LatestTag string `json:"latest_tag"`
+	}
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal get_release_status: %v; text=%s", err, txt)
+	}
+	if resp.Repo != repoA || resp.Tag != "v1.2.3" {
+		t.Fatalf("unexpected echo of repo/tag: %s", txt)
+	}
+	if len(resp.Jobs) != 2 {
+		t.Fatalf("want 2 job rows (release + ci; deploy pre-cutoff, solve wrong kind), got %d: %s", len(resp.Jobs), txt)
+	}
+	for _, j := range resp.Jobs {
+		if j.Workflow == "" || j.Status == "" || j.Attempt != 2 || j.URL == "" || j.StartedAt == "" {
+			t.Errorf("job row missing projected field: %+v", j)
+		}
+	}
+	if len(resp.Deployments) != 2 {
+		t.Fatalf("want 2 deployment records (tag match + version match), got %d: %s", len(resp.Deployments), txt)
+	}
+	seenProd, seenVersion := false, false
+	for _, d := range resp.Deployments {
+		if d.Status != hub.DeploymentStatusVerified || d.RunURL == "" || d.UpdatedAt == "" {
+			t.Errorf("deployment record missing projected field: %+v", d)
+		}
+		switch d.Environment {
+		case "prod":
+			seenProd = true
+			if d.Tag != "v1.2.3" {
+				t.Errorf("prod record tag = %q, want v1.2.3", d.Tag)
+			}
+			if len(d.Workloads) != 1 || d.Workloads[0].Namespace != "apps" ||
+				d.Workloads[0].Kind != "deployment" || d.Workloads[0].Name != "release-status" ||
+				d.Workloads[0].Health != hub.WorkloadHealthHealthy ||
+				d.Workloads[0].ReadyReplicas != 2 || d.Workloads[0].DesiredReplicas != 2 {
+				t.Errorf("prod record missing the live workload overlay: %+v", d)
+			}
+		case "staging":
+			seenVersion = true
+			if d.Version != "v1.2.3" {
+				t.Errorf("version-match record version = %q, want v1.2.3", d.Version)
+			}
+			if len(d.Workloads) != 0 {
+				t.Errorf("staging record must not carry the prod workload overlay: %+v", d)
+			}
+		default:
+			t.Errorf("unexpected deployment environment %q in response: %s", d.Environment, txt)
+		}
+	}
+	if !seenProd || !seenVersion {
+		t.Fatalf("missing expected deployment records: %+v", resp.Deployments)
+	}
+	if resp.LatestTag != "" {
+		t.Errorf("latest_tag must be omitted when the tag source is unconfigured, got %q", resp.LatestTag)
+	}
+
+	// 4. Without since, the pre-cutoff deploy row is included.
+	txt, isErr = call(4, map[string]any{"repo": repoA, "tag": "v1.2.3"})
+	if isErr {
+		t.Fatalf("get_release_status (no since) unexpected error: %s", txt)
+	}
+	var noSince struct {
+		Jobs []struct {
+			Kind string `json:"kind"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal([]byte(txt), &noSince); err != nil {
+		t.Fatalf("unmarshal get_release_status (no since): %v; text=%s", err, txt)
+	}
+	if len(noSince.Jobs) != 3 {
+		t.Fatalf("want 3 job rows without since (deploy now included), got %d: %s", len(noSince.Jobs), txt)
+	}
+
+	// 5. Invalid since is rejected.
+	_, isErr = call(5, map[string]any{"repo": repoA, "tag": "v1.2.3", "since": "not-an-rfc3339"})
+	if !isErr {
+		t.Fatal("invalid since must fail closed")
+	}
+}
+
+// TestMCPGetReleaseStatusNilStoresFailOpen pins the fail-open omission of
+// the jobs/deployments/latest_tag keys when the JobStore and
+// DeploymentStore are unconfigured (issue #849): the tool still answers
+// with the repo/tag echo instead of erroring.
+func TestMCPGetReleaseStatusNilStoresFailOpen(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepo = "mcp_release_status_nils_token_secret"
+		repoA   = "wrossmorrow/release-status-nil"
+	)
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "release-ro-nil", Token: tokRepo, Repos: []string{repoA}},
+		},
+	})
+	txt, isErr := decodeMCPToolText(t, mcpPost(t, srv.Routes(), tokRepo, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "get_release_status",
+			"arguments": map[string]any{"repo": repoA, "tag": "v0.0.1"},
+		},
+	}))
+	if isErr {
+		t.Fatalf("get_release_status with nil stores unexpected error: %s", txt)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal get_release_status: %v; text=%s", err, txt)
+	}
+	for _, key := range []string{"jobs", "deployments", "latest_tag"} {
+		if _, ok := resp[key]; ok {
+			t.Errorf("%s key must be omitted fail-open when its store is nil: %s", key, txt)
+		}
+	}
+	if resp["repo"] != repoA || resp["tag"] != "v0.0.1" {
+		t.Errorf("unexpected response shape: %s", txt)
 	}
 }

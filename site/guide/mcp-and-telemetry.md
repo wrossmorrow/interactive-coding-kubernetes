@@ -44,6 +44,7 @@ prior runs without write access.
 | `get_session_patch` | The session's combined workspace patch. |
 | `search_session_transcript` | Bounded substring search with snippet context. |
 | `get_session_progress` | Board-status outcome for a session's linked issues/PRs: PR state/merged/review_state, checks, automerge-policy verdict, main build, and linked review/fix sessions; each item also pivots on its Task when linked (`task_id`, `task_status`, `external_ref`), and planner sessions list their Tasks (newest-first, capped with a `tasks_truncated` flag); item and task counts are capped with `items_truncated`/`tasks_truncated` flags (fail-open with `board_available:false` when the board surface is unconfigured, and task fields are omitted when no task matches). |
+| `get_release_status` | Release-artifact status for a repo tag from hub-owned state only (zero GitHub REST calls): release/deploy/ci job rows from the JobStore (repo+kind+cutoff scoped — job rows carry no tag column), post-release deployment records matching the tag (Tag or Version) with their live workload health overlay, and the newest known tag from the board cache. Keys are omitted fail-open when their store is unconfigured. |
 
 ### Response caps
 

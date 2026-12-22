@@ -49,6 +49,53 @@ func TestClassifyWorkflowKind(t *testing.T) {
 	}
 }
 
+// TestClassifyWorkflowKindOnTagRelease pins the issue #849 release-tag
+// carve-out: containers*.yml/chart*.yml classify as JobKindRelease only in
+// release-tag context (a "release" trigger, or a push whose head ref is a
+// version-style tag); outside it, classification is unchanged (containers
+// stays untracked, chart stays dropped), and the carve-out never overrides
+// other untracked substrings.
+func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		path, name, trigger, headRef string
+		want                         state.JobKind
+		ok                           bool
+	}{
+		// Release-tag context: the artifact-workflow carve-out.
+		{".github/workflows/containers.yml", "", "push", "v0.0.74", state.JobKindRelease, true},
+		{".github/workflows/chart.yml", "", "push", "v1.2.3-rc1", state.JobKindRelease, true},
+		{".github/workflows/containers.yml", "", "release", "", state.JobKindRelease, true},
+		{".github/workflows/chart.yml", "", "release", "main", state.JobKindRelease, true},
+		{".github/workflows/containers-publish.yml", "", "push", "v2.0.0", state.JobKindRelease, true},
+		// Outside release-tag context: unchanged classification.
+		{".github/workflows/containers.yml", "", "push", "main", "", false},
+		{".github/workflows/containers.yml", "", "", "", "", false},
+		{".github/workflows/chart.yml", "", "push", "main", "", false},
+		{".github/workflows/chart.yml", "", "push", "feature/chart-redraw", "", false},
+		// Non-version head refs are never tag context.
+		{".github/workflows/containers.yml", "", "push", "vnext", "", false},
+		{".github/workflows/chart.yml", "", "push", "v", "", false},
+		// Other triggers are never release context (head ref irrelevant).
+		{".github/workflows/containers.yml", "", "schedule", "v1.0.0", "", false},
+		// Existing release-rule workflows are unchanged.
+		{".github/workflows/release-notes.yml", "", "release", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/release.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/release.yml", "", "push", "main", state.JobKindRelease, true},
+		// The carve-out does not override other untracked substrings or
+		// non-carve-out untracked/postponed entries.
+		{".github/workflows/containers-automerge.yml", "", "release", "v1.0.0", "", false},
+		{".github/workflows/pages.yml", "", "push", "v1.0.0", "", false},
+	}
+	for _, c := range cases {
+		got, ok := classifyWorkflowKindOnTagRelease(c.path, c.name, c.trigger, c.headRef)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("classifyWorkflowKindOnTagRelease(%q, %q, %q, %q) = (%q, %t), want (%q, %t)",
+				c.path, c.name, c.trigger, c.headRef, got, ok, c.want, c.ok)
+		}
+	}
+}
+
 func TestWorkflowRunJobStatus(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

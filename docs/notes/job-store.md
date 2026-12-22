@@ -200,7 +200,7 @@ Focus on executions that already have deep hub integrations today:
 
 ### Postponed / Extensible
 
-- Capturing additional repo workflows (e.g. `pages`, `containers`, lint-only workflows) or attaching repo-level workflow → `JobKind` overrides can be added later once Phase 1 proves out in production.
+- Capturing additional repo workflows (e.g. `pages`, lint-only workflows) or attaching repo-level workflow → `JobKind` overrides can be added later once Phase 1 proves out in production. Exception (issue #849): `containers*.yml` and `chart*.yml` carve into `release` in **release-tag context only** (a `release` trigger, or a push whose head ref is a version-style tag), so the artifact half of a release cut leaves Job rows; `containers.yml` on non-tag pushes stays untracked.
 
 ---
 
