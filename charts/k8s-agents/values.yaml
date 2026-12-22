@@ -55,6 +55,17 @@ hub:
     image:
       repository: ""
       tag: ""
+  # Opt-in planner wave wrap-up (issue #807): when a planning wave finishes,
+  # the hub wraps it up by resuming paused sessions (task done while paused)
+  # and forking sessions whose tasks closed, so planning waves do not stall
+  # waiting on a human to nudge each session. Default false renders no
+  # SESSION_PLANNER_WAVE_WRAPUP env var, keeping the render byte-identical to
+  # the pre-#807 chart (matching the hub's envBool default of off). In the
+  # split topology (hub.ingestor.enabled) the task-done transitions run on
+  # the ingestor, which has no Spawner: wrap-up deliveries are delegated to
+  # the web tier via webInternalUrl + webInternalDispatchTokenSecret, so the
+  # render fails when plannerWaveWrapUp=true without webInternalUrl.
+  plannerWaveWrapUp: false
 
 image:
   repository: ghcr.io/wrossmorrow/k8s-agents-session-hub

@@ -1489,6 +1489,78 @@ func TestAutoRerunKindsRequireGitHubApp(t *testing.T) {
 	}
 }
 
+// TestPlannerWaveWrapUpUnsetRenderUnchanged proves (issue #807) the gate-off
+// guarantee: with no plannerWaveWrapUp value set, no SESSION_PLANNER_WAVE_WRAPUP
+// env var appears anywhere in the rendered manifests, so the render stays
+// byte-identical to the pre-#807 chart (wave wrap-up off, matching the hub's
+// envBool default).
+func TestPlannerWaveWrapUpUnsetRenderUnchanged(t *testing.T) {
+	out := renderChart(t)
+	if strings.Contains(out, "SESSION_PLANNER_WAVE_WRAPUP") {
+		t.Errorf("gate-off render must not contain SESSION_PLANNER_WAVE_WRAPUP, got:\n%s", out)
+	}
+}
+
+// TestPlannerWaveWrapUpValuesRenderEnv asserts (issue #807) that with
+// hub.plannerWaveWrapUp=true the env var renders on the hub Deployment for
+// both the standalone (role=all) topology and the split topology (hub +
+// ingestor Deployments, where the ingestor drives the task-done transitions
+// that fire the hook).
+func TestPlannerWaveWrapUpValuesRenderEnv(t *testing.T) {
+	// Standalone (role=all): the hub Deployment carries the env.
+	standalone := renderChart(t, "--set", "hub.plannerWaveWrapUp=true")
+	hub := ingestorDoc(t, standalone, "Deployment", "name: session-hub\n")
+	if !strings.Contains(hub, "- name: SESSION_PLANNER_WAVE_WRAPUP\n              value: \"true\"") {
+		t.Errorf("standalone render missing SESSION_PLANNER_WAVE_WRAPUP on the hub Deployment, got:\n%s", hub)
+	}
+
+	// Split topology (web + ingestor): both Deployments carry the env. The
+	// render guard requires webInternalUrl + dispatch bearer with
+	// service.internalPort, so wire the full dispatch path here.
+	split := renderChart(t,
+		"--set", "hub.plannerWaveWrapUp=true",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://user:pass@pg.ns.svc:5432/db",
+		"--set", "service.internalPort=8788",
+		"--set", "webInternalUrl=http://session-hub-web.ns.svc:8788",
+		"--set", "webInternalDispatchTokenSecret=bearer",
+	)
+	web := ingestorDoc(t, split, "Deployment", "name: session-hub\n")
+	if !strings.Contains(web, "- name: SESSION_PLANNER_WAVE_WRAPUP") {
+		t.Errorf("split render missing SESSION_PLANNER_WAVE_WRAPUP on the web Deployment, got:\n%s", web)
+	}
+	ring := ingestorDoc(t, split, "Deployment", "name: session-hub-ingestor\n")
+	if !strings.Contains(ring, "- name: SESSION_PLANNER_WAVE_WRAPUP") {
+		t.Errorf("split render missing SESSION_PLANNER_WAVE_WRAPUP on the ingestor Deployment, got:\n%s", ring)
+	}
+}
+
+// TestPlannerWaveWrapUpSplitTopologyRequiresWebInternalUrl proves the render
+// guard (issue #807): hub.plannerWaveWrapUp with hub.ingestor.enabled and no
+// webInternalUrl must fail the render — the ingestor has no Spawner, so its
+// wrap-up deliveries (paused resume, closed-fork) would silently degrade to
+// logged skips without the web-tier dispatch base.
+func TestPlannerWaveWrapUpSplitTopologyRequiresWebInternalUrl(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found on PATH; skipping chart render test")
+	}
+	out, err := exec.Command(helm, "template", "k8s-agents", ".", "--namespace", "session-system",
+		"--set", "hub.plannerWaveWrapUp=true",
+		"--set", "hub.ingestor.enabled=true",
+		"--set", "postgres.enabled=true",
+		"--set", "postgres.url=postgres://user:pass@pg.ns.svc:5432/db",
+		"--set", "webInternalDispatchTokenSecret=bearer",
+	).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected plannerWaveWrapUp without webInternalUrl to fail the render, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "hub.plannerWaveWrapUp requires webInternalUrl") {
+		t.Errorf("expected wave-wrap-up dispatch guard error, got:\n%s", out)
+	}
+}
+
 // TestStorageBackendEnvDefaultAbsent asserts (issue #481) that the default
 // render emits no session-storage backend env vars: gcs/s3/abs are all empty
 // and the hub falls back to its local DirStore.
