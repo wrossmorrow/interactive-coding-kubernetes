@@ -3108,16 +3108,25 @@ networkPolicy:
 	}
 	for _, want := range []string{
 		"app.kubernetes.io/component: oauth2-proxy",
+		// Pinned image default (issue #861): v7.8.1.
+		"oauth2-proxy:v7.8.1",
 		"--provider=github",
 		"--pass-user-headers=true",
 		"--proxy-websockets=true",
-		// v7.6.0 binds loopback (127.0.0.1:4180) unless told otherwise:
+		// oauth2-proxy binds loopback (127.0.0.1:4180) unless told otherwise:
 		// pin the explicit bind so probes and the Service reach the listener.
 		"--http-address=0.0.0.0:4180",
 		"--email-domain=*",
 		"--skip-auth-route=POST=^/webhooks/github$",
 		"--github-org=myorg",
 		"--upstream=http://session-hub:8787",
+		// TLS/SSE hardening flags (issue #861) render unconditionally.
+		"--reverse-proxy=true",
+		"--pass-host-header=true",
+		"--flush-interval=100ms",
+		"--cookie-httponly=true",
+		"--cookie-samesite=lax",
+		"--skip-provider-button=true",
 		"path: /ping",
 		"readOnlyRootFilesystem: true",
 		"runAsNonRoot: true",
@@ -3127,6 +3136,10 @@ networkPolicy:
 		if !strings.Contains(dep, want) {
 			t.Errorf("oauth2-proxy Deployment missing %q, got:\n%s", want, dep)
 		}
+	}
+	// No publicUrl: neither the redirect URL nor --cookie-secure renders.
+	if strings.Contains(dep, "--redirect-url") || strings.Contains(dep, "--cookie-secure=true") {
+		t.Errorf("without publicUrl the render must carry no --redirect-url/--cookie-secure, got:\n%s", dep)
 	}
 	// Credentials only via secretKeyRef env from the existing Secret.
 	for _, want := range []string{
@@ -3324,6 +3337,108 @@ oauth2Proxy:
 `)
 	if dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n"); !strings.Contains(dep, "--github-org=myorg") {
 		t.Errorf("oauth2Proxy.enabled + auth.mode=proxy-headers must render the proxy, got:\n%s", dep)
+	}
+}
+
+// TestOauth2ProxyTlsSseFlags pins the issue #861 hardening wiring: with
+// publicUrl set, the redirect URL follows the public origin (trailing
+// slash trimmed) and --cookie-secure pairs with an https origin only;
+// oauth2Proxy.extraArgs appends verbatim after the computed args.
+func TestOauth2ProxyTlsSseFlags(t *testing.T) {
+	// https publicUrl: redirect URL + Secure cookie.
+	out := renderChartValues(t, `
+auth:
+  mode: proxy-headers
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+publicUrl: https://agents.example.com
+`)
+	dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	for _, want := range []string{
+		"--redirect-url=https://agents.example.com/oauth2/callback",
+		"--cookie-secure=true",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("expected %q for https publicUrl, got:\n%s", want, dep)
+		}
+	}
+	// Trailing slash trims cleanly: exactly one //oauth2/callback segment.
+	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+publicUrl: https://agents.example.com/
+`)
+	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if !strings.Contains(dep, "--redirect-url=https://agents.example.com/oauth2/callback\n") {
+		t.Errorf("trailing-slash publicUrl must trim before /oauth2/callback, got:\n%s", dep)
+	}
+	if strings.Contains(dep, "//oauth2/callback") {
+		t.Errorf("double slash leaked into --redirect-url, got:\n%s", dep)
+	}
+	// http publicUrl: redirect URL follows the origin, but no --cookie-secure
+	// (the Secure cookie would be dropped on http); proxy default stands.
+	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+publicUrl: http://agents.example.local
+`)
+	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if !strings.Contains(dep, "--redirect-url=http://agents.example.local/oauth2/callback") {
+		t.Errorf("expected --redirect-url for http publicUrl, got:\n%s", dep)
+	}
+	if strings.Contains(dep, "--cookie-secure") {
+		t.Errorf("http publicUrl must not force --cookie-secure, got:\n%s", dep)
+	}
+	// Empty publicUrl (default): neither flag (also covered by
+	// TestOauth2ProxyEnabledTopology, pinned here explicitly).
+	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+publicUrl: ""
+`)
+	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if strings.Contains(dep, "--redirect-url") || strings.Contains(dep, "--cookie-secure") {
+		t.Errorf("empty publicUrl must render neither --redirect-url nor --cookie-secure, got:\n%s", dep)
+	}
+	// extraArgs appends verbatim after the computed args.
+	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+  extraArgs:
+    - --ssl-insecure=true
+    - --banner=browser
+`)
+	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	for _, want := range []string{
+		"- --ssl-insecure=true\n",
+		"- --banner=browser\n",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("expected extraArgs entry %q appended verbatim, got:\n%s", want, dep)
+		}
+	}
+	upIdx := strings.Index(dep, "--upstream=")
+	skipIdx := strings.Index(dep, "--skip-provider-button=true")
+	if upIdx < 0 || skipIdx < 0 || skipIdx < upIdx {
+		t.Errorf("expected extra args after the computed args, got:\n%s", dep)
 	}
 }
 

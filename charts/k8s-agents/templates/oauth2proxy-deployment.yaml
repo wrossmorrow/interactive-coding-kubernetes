@@ -74,7 +74,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: oauth2-proxy
-          image: "{{ $op.image.repository | default "quay.io/oauth2-proxy/oauth2-proxy" }}:{{ $op.image.tag | default "v7.6.0" }}"
+          image: "{{ $op.image.repository | default "quay.io/oauth2-proxy/oauth2-proxy" }}:{{ $op.image.tag | default "v7.8.1" }}"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -89,8 +89,8 @@ spec:
             - --provider=github
             - --pass-user-headers=true
             - --proxy-websockets=true
-            {{- /* v7.6.0 defaults to 127.0.0.1:4180 (loopback only); bind
-                   all interfaces or the kubelet probes and the Service
+            {{- /* oauth2-proxy defaults to 127.0.0.1:4180 (loopback only);
+                   bind all interfaces or the kubelet probes and the Service
                    targetPort get connection refused. */}}
             - --http-address=0.0.0.0:4180
             {{- /* GitHub noreply addresses span arbitrary domains; the real
@@ -109,6 +109,43 @@ spec:
             {{- end }}
             {{- /* Upstream: the hub's public listener Service. */}}
             - --upstream=http://{{ include "k8s-agents.fullname" . }}:{{ .Values.service.port }}
+            {{- /* TLS/SSE hardening (issue #861): this Deployment is the
+                   upstream behind a TLS-terminating Envoy Gateway, so the
+                   proxy must reconstruct X-Forwarded-* from the hop headers
+                   (--reverse-proxy / --pass-host-header) instead of its
+                   Host-header derivation. */}}
+            - --reverse-proxy=true
+            - --pass-host-header=true
+            {{- /* oauth2-proxy buffers proxied responses by default
+                   (1000ms flush interval), which delays SSE delivery on the
+                   hub's /api/events stream; flush promptly instead. */}}
+            - --flush-interval=100ms
+            {{- /* Cookie posture pinned explicitly rather than relying on
+                   oauth2-proxy defaults; this is a single-provider
+                   (GitHub) front end, so the provider picker is skipped. */}}
+            - --cookie-httponly=true
+            - --cookie-samesite=lax
+            - --skip-provider-button=true
+            {{- /* With publicUrl set, the OAuth redirect follows the public
+                   origin (not the Host-header derivation): redirect-url
+                   points at oauth2-proxy's default callback path, and the
+                   exact URL must also be listed in the GitHub App's
+                   Authorization callback URLs. --cookie-secure pairs with
+                   the origin scheme: only an https:// publicUrl can carry
+                   the Secure cookie; http (or empty) leaves the proxy's
+                   own default. */}}
+            {{- $pub := .Values.publicUrl | default "" | trim | trimSuffix "/" }}
+            {{- if $pub }}
+            - --redirect-url={{ $pub }}/oauth2/callback
+            {{- if hasPrefix "https://" $pub }}
+            - --cookie-secure=true
+            {{- end }}
+            {{- end }}
+            {{- /* Operator escape hatch: oauth2Proxy.extraArgs is appended
+                   verbatim after the computed args. */}}
+            {{- range $op.extraArgs }}
+            - {{ . }}
+            {{- end }}
           env:
             - name: OAUTH2_PROXY_CLIENT_ID
               valueFrom:
