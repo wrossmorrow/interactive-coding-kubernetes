@@ -266,6 +266,14 @@ func (w *TaskWatcher) jobStoreActionsRuns(ctx context.Context, repo, sha string)
 // no row covers it. GitHub Actions reuses one run_id across re-runs while
 // incrementing run_attempt, so each run contributes only its highest-attempt
 // row — mirroring the REST list, where a re-run replaces the earlier record.
+//
+// The run set is restricted to CI-kind rows (issue #804 review): the REST
+// path this replaces (FetchActionsRuns) filters event=push, whose run set at
+// a merge commit is the CI workflow. The Job ledger carries no event field,
+// so every classified kind at the same SHA would over-match — a
+// workflow_dispatch agent-solve/agent-review run stamping the default-branch
+// HEAD right after the merge has head_sha == the merge commit and would flip
+// the card's main-build indicator on an unrelated run.
 func jobRunsForSHA(jobs []state.Job, sha string) ([]ActionsRunInfo, bool) {
 	sha = strings.ToLower(strings.TrimSpace(sha))
 	if sha == "" {
@@ -275,6 +283,9 @@ func jobRunsForSHA(jobs []state.Job, sha string) ([]ActionsRunInfo, bool) {
 	idxOf := map[string]int{}     // run id → index into out
 	attemptOf := map[string]int{} // run id → highest attempt seen
 	for _, j := range jobs {
+		if j.Kind != state.JobKindCI {
+			continue
+		}
 		ref := j.ExternalRef
 		if ref == nil || ref.Provider != string(state.JobProviderGitHubActions) {
 			continue

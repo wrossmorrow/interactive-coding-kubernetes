@@ -971,8 +971,9 @@ function fetchRepoJobs(repo) {
     .then((data) => {
       if (data === "refused") {
         jobsRepoRows.delete(repo);
-        jobsRepoFetchedAt.set(repo, Date.now());
-        jobsRepoRetryAt.delete(repo);
+        // Permanent (the viewer gate does not change under the board TTL):
+        // back off indefinitely instead of re-polling a 404 on every paint.
+        jobsRepoRetryAt.set(repo, Number.POSITIVE_INFINITY);
         return;
       }
       const jobs = data && Array.isArray(data.jobs) ? data.jobs : [];
@@ -1102,7 +1103,25 @@ function renderCardJobs(card) {
     const list = el("div", "card-detail-jobs-list");
     if (Array.isArray(rows)) {
       if (!rows.length) list.append(el("div", "card-detail-jobs-empty", "no recorded runs"));
-      for (const j of rows) list.append(renderJobRow(j));
+      // Normalize the order at render: GET /api/tasks/{id}/jobs is created_at
+      // ASC while the repo-window fill (GET /api/jobs?repo=) is newest-first
+      // DESC — the winning cache fill must not flip the display. RFC3339 UTC
+      // strings sort lexicographically (issue #804 review).
+      for (const j of [...rows].sort((a, b) =>
+        String((a && a.created_at) || "").localeCompare(String((b && b.created_at) || "")))) {
+        list.append(renderJobRow(j));
+      }
+      // The cached rows may be the capped repo-window subset, not the exact
+      // per-task read: the window hydration can land before the detail is
+      // ever opened, and jobsFetchedAt stays unset until a per-task read
+      // settles. When no fresh per-task read is cached, fire the exact read
+      // and repaint on settle so a window-filled subset never masquerades as
+      // the complete history (issue #804 review).
+      if (jobsNeedsFetch(tid)) {
+        fetchJobsForTask(tid).then(() => {
+          if (boardDetailCard === card) renderCardDetail(card);
+        });
+      }
     } else if (jobsNeedsFetch(tid)) {
       list.append(el("div", "card-detail-jobs-empty", "loading\u2026"));
       fetchJobsForTask(tid).then(() => {

@@ -3145,6 +3145,78 @@ test("repo jobs window does not clobber a fuller cached per-task history", async
   assert.equal(findChildrenByClass(box, "card-detail-jobs-row").length, 3, "complete per-task history survives the repo-window hydration");
 });
 
+// Issue #804 review (follow-up): the repo-window fill can land BEFORE the
+// card detail is ever opened — the window seeds jobsByTask as a capped
+// subset while jobsFetchedAt stays unset. The detail must still fire the
+// exact per-task read (and repaint with it) instead of rendering the subset
+// as the complete history.
+test("card detail re-reads the exact per-task history when the repo window filled the cache first", async () => {
+  const perTask = [
+    { id: "j1", repo: "owner/repo", task_id: "t1", kind: "solve", status: "succeeded", created_at: "2025-01-02T01:00:00Z", updated_at: "2025-01-02T02:00:00Z" },
+    { id: "j2", repo: "owner/repo", task_id: "t1", kind: "review", status: "failed", created_at: "2025-01-02T03:00:00Z", updated_at: "2025-01-02T04:00:00Z" },
+    { id: "j3", repo: "owner/repo", task_id: "t1", kind: "review", status: "succeeded", created_at: "2025-01-02T05:00:00Z", updated_at: "2025-01-02T06:00:00Z" },
+  ];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "in_review", title: "Wire the chip" }],
+    taskJobs: perTask,
+    repoJobs: [perTask[2]], // newest-only window subset
+    holdRepoJobs: true,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  // Let the held repo window land before the detail is opened, so the
+  // window fill is what seeds jobsByTask for the task.
+  env.releaseRepoJobs();
+  await waitFor(() => env.calls.some((c) => c.url.split("?")[0] === "/api/jobs"), { what: "repo jobs read fired" });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(
+    !env.calls.some((c) => c.url.split("?")[0] === "/api/tasks/t1/jobs"),
+    "no exact per-task read before the detail is opened",
+  );
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => {
+    const b = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+    return b && findChildrenByClass(b, "card-detail-jobs-row").length === 3;
+  }, { what: "exact per-task history replaces the window subset" });
+  assert.ok(
+    env.calls.some((c) => c.url.split("?")[0] === "/api/tasks/t1/jobs"),
+    "the exact per-task read fired despite the window fill",
+  );
+});
+
+// Issue #804 review: both cache feeds render through one path — the repo
+// window is created_at DESC while the per-task read is ASC. The row list
+// renders oldest→newest regardless of which fill won. Here the per-task read
+// is refused (404), so the DESC window fill is all the detail has to render.
+test("card detail renders jobs oldest-first regardless of the cache fill order", async () => {
+  const rowsDesc = [
+    { id: "j3", repo: "owner/repo", task_id: "t1", kind: "review", status: "succeeded", created_at: "2025-01-02T05:00:00Z", updated_at: "2025-01-02T05:30:00Z" },
+    { id: "j2", repo: "owner/repo", task_id: "t1", kind: "review", status: "failed", created_at: "2025-01-02T03:00:00Z", updated_at: "2025-01-02T03:30:00Z" },
+    { id: "j1", repo: "owner/repo", task_id: "t1", kind: "solve", status: "succeeded", created_at: "2025-01-02T01:00:00Z", updated_at: "2025-01-02T01:30:00Z" },
+  ];
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: taskChipBoard([taskChipLinkedSession]),
+    resolveTasks: [{ id: "t1", repo: "owner/repo", status: "in_review", title: "Wire the chip" }],
+    taskJobs: "404", // per-task read refused: the window fill stands alone
+    repoJobs: rowsDesc,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  findChildrenByClass(env.element("#board"), "board-card")[0].click();
+  await waitFor(() => {
+    const b = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+    return b && findChildrenByClass(b, "card-detail-jobs-row").length === 3;
+  }, { what: "window rows painted" });
+  const box = findChildrenByClass(env.element("#board"), "card-detail-jobs")[0];
+  const times = findChildrenByClass(box, "jobtime").map((n) => n.textContent);
+  assert.deepEqual(
+    times,
+    ["2025-01-02T01:30:00Z", "2025-01-02T03:30:00Z", "2025-01-02T05:30:00Z"],
+    "rows render oldest→newest even from a DESC-ordered repo-window fill",
+  );
+});
+
 // Issue #796: an empty ledger renders an explicit "no recorded runs" line —
 // the surface answers honestly instead of hiding (the detail is opt-in).
 test("card detail shows the empty ledger state for a task without jobs", async () => {

@@ -78,6 +78,24 @@ func TestJobRunsForSHAProjection(t *testing.T) {
 		t.Fatalf("cancelled mapping: ok = %v, runs = %+v", ok, runs)
 	}
 
+	// Issue #804 review (kind parity): the REST path filters event=push, so a
+	// workflow_dispatch agent run stamping the merge SHA must not enter the
+	// board run set — only CI-kind rows do.
+	dispatched := jobRow("run-2", "merge123", state.JobStatusRunning, 1, base.Add(2*time.Minute))
+	dispatched.Kind = state.JobKindSolve
+	mixed := []state.Job{jobRow("run-1", "merge123", state.JobStatusSucceeded, 1, base), dispatched}
+	runs, ok = jobRunsForSHA(mixed, "merge123")
+	if !ok || len(runs) != 1 || runs[0].HTMLURL != "https://github.com/o/r/actions/runs/run-1" {
+		t.Fatalf("mixed-kind sha: ok = %v, runs = %+v, want only the CI run", ok, runs)
+	}
+	// When only non-CI rows cover the commit, the JobStore reports no
+	// coverage and the watcher falls open to the REST poller.
+	dispatchedOnly := []state.Job{jobRow("run-3", "sha3", state.JobStatusRunning, 1, base)}
+	dispatchedOnly[0].Kind = state.JobKindReview
+	if _, ok := jobRunsForSHA(dispatchedOnly, "sha3"); ok {
+		t.Fatal("non-CI-only coverage reported ok")
+	}
+
 	// Uncovered commit / no rows: ok=false.
 	if _, ok := jobRunsForSHA(jobs, "nothing"); ok {
 		t.Fatal("uncovered sha reported ok")
