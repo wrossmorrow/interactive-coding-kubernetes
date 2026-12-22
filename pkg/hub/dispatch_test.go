@@ -112,6 +112,8 @@ func TestInternalDispatchUnauthorized(t *testing.T) {
 		{"rejoin wrong bearer", http.MethodPost, "/internal/sessions/x/rejoin", "wrong", ``},
 		{"pause without bearer", http.MethodPost, "/internal/sessions/x/pause", "", ``},
 		{"pause wrong bearer", http.MethodPost, "/internal/sessions/x/pause", "wrong", ``},
+		{"fork without bearer", http.MethodPost, "/internal/sessions/x/fork", "", ``},
+		{"fork wrong bearer", http.MethodPost, "/internal/sessions/x/fork", "wrong", ``},
 		{"drafts without bearer", http.MethodGet, "/internal/sessions/x/drafts", "", ``},
 		{"drafts wrong bearer", http.MethodGet, "/internal/sessions/x/drafts", "wrong", ``},
 		{"submit-drafts without bearer", http.MethodPost, "/internal/sessions/x/submit-drafts", "", `{}`},
@@ -488,6 +490,57 @@ func TestInternalDispatchRejoinNoSpawner503(t *testing.T) {
 	}
 }
 
+// TestInternalDispatchForkHappyPath pins the internal fork dispatch route
+// (issue #787): the authorized fork answers 201 with the forked metadata
+// (ForkedFrom points at the source), unknown sources answer 404, a missing
+// or wrong bearer answers 401, and a server without a Spawner fails closed
+// with 503 — the same contract as the public fork route.
+func TestInternalDispatchForkHappyPath(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	srv := hub.NewServer(hub.Config{Store: store, Spawner: spawner, InternalDispatchToken: "dispatch-secret"})
+	h := srv.Routes()
+
+	seedClosedSession(t, store, "closed-fork-src")
+	w := dispatchPost(t, h, "/internal/sessions/closed-fork-src/fork", "dispatch-secret", ``)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("fork status = %d: %s", w.Code, w.Body.String())
+	}
+	var meta sessions.Metadata
+	if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.SessionID == "" || meta.SessionID == "closed-fork-src" {
+		t.Fatalf("fork metadata = %+v, want a fresh session id", meta)
+	}
+	if meta.ForkedFrom != "closed-fork-src" || meta.Status != sessions.StatusActive {
+		t.Fatalf("fork metadata = %+v, want forked_from=closed-fork-src, status active", meta)
+	}
+
+	// Unknown source: 404.
+	if w := dispatchPost(t, h, "/internal/sessions/nope/fork", "dispatch-secret", ``); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown source fork = %d, want 404", w.Code)
+	}
+	// Missing or wrong bearer: 401 (the bearer gate).
+	if w := dispatchPost(t, h, "/internal/sessions/closed-fork-src/fork", "", ``); w.Code != http.StatusUnauthorized {
+		t.Fatalf("fork without bearer = %d, want 401", w.Code)
+	}
+	if w := dispatchPost(t, h, "/internal/sessions/closed-fork-src/fork", "wrong", ``); w.Code != http.StatusUnauthorized {
+		t.Fatalf("fork wrong bearer = %d, want 401", w.Code)
+	}
+
+	// No Spawner wired (the ingestor's own wiring shape): fail closed 503.
+	noSrv := hub.NewServer(hub.Config{Store: store, InternalDispatchToken: "dispatch-secret"})
+	seedActiveSession(t, store, "fork-no-spawner-src")
+	if w := dispatchPost(t, noSrv.Routes(), "/internal/sessions/fork-no-spawner-src/fork", "dispatch-secret", ``); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("fork without spawner = %d, want 503", w.Code)
+	}
+}
+
 // dispatchCodeOf extracts the "code" field of a dispatch response body.
 func dispatchCodeOf(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
@@ -737,6 +790,19 @@ func TestDispatchClientInProcess(t *testing.T) {
 	if !errors.As(err, &de) || de.Status != http.StatusConflict {
 		t.Fatalf("closed session resume err = %v, want a 409 DispatchError", err)
 	}
+	// Fork parity (issue #787): an in-process fork of the closed session
+	// returns the forked metadata (fresh id, ForkedFrom set, active);
+	// unknown sources map to 404.
+	fork, err := client.ForkSession(context.Background(), "closed-1")
+	if err != nil {
+		t.Fatalf("in-process fork: %v", err)
+	}
+	if fork.SessionID == "" || fork.SessionID == "closed-1" || fork.ForkedFrom != "closed-1" || fork.Status != sessions.StatusActive {
+		t.Fatalf("in-process fork metadata = %+v, want a fresh active session forked from closed-1", fork)
+	}
+	if _, err := client.ForkSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("unknown session fork err = %v, want a 404 DispatchError", err)
+	}
 }
 
 // TestDispatchClientRemote drives the split-topology path: DispatchClient
@@ -779,11 +845,29 @@ func TestDispatchClientRemote(t *testing.T) {
 		t.Fatalf("remote unknown resume err = %v, want a 404 DispatchError", err)
 	}
 
+	// Fork over the remote path (issue #787): the web tier forks the closed
+	// source and the forked metadata comes back; unknown sources relay the
+	// hub's 404.
+	seedClosedSession(t, store, "closed-remote-fork")
+	fork, err := client.ForkSession(context.Background(), "closed-remote-fork")
+	if err != nil {
+		t.Fatalf("remote fork: %v", err)
+	}
+	if fork.SessionID == "" || fork.SessionID == "closed-remote-fork" || fork.ForkedFrom != "closed-remote-fork" || fork.Status != sessions.StatusActive {
+		t.Fatalf("remote fork metadata = %+v, want a fresh active session forked from closed-remote-fork", fork)
+	}
+	if _, err := client.ForkSession(context.Background(), "nope"); !errors.As(err, &de) || de.Status != http.StatusNotFound {
+		t.Fatalf("remote unknown fork err = %v, want a 404 DispatchError", err)
+	}
+
 	// Wrong token on the remote path: 401 DispatchError.
 	bad := hub.NewDispatchClient(srv, webSrv.URL, "wrong")
 	_, err = bad.CreateSession(context.Background(), hub.DispatchCreateRequest{Size: "small"})
 	if !errors.As(err, &de) || de.Status != http.StatusUnauthorized {
 		t.Fatalf("remote wrong-token err = %v, want a 401 DispatchError", err)
+	}
+	if _, err := bad.ForkSession(context.Background(), "closed-remote-fork"); !errors.As(err, &de) || de.Status != http.StatusUnauthorized {
+		t.Fatalf("remote wrong-token fork err = %v, want a 401 DispatchError", err)
 	}
 	// Empty dispatch token against a token-configured web tier: the client
 	// sends no bearer and the gate rejects 401.

@@ -1,9 +1,10 @@
 // Internal session-dispatch surface (issue #532): bearer-gated
 // POST /internal/sessions, POST /internal/sessions/{id}/prompt, POST
-// /internal/sessions/{id}/rejoin, and POST /internal/sessions/{id}/close
-// (issue #632) on the internal listener, letting the --role=ingestor tier
-// (which owns no Spawner and no K8s credentials) ask a --role=web replica's
-// internal listener to create, prompt, resume, or close sessions. hub.DispatchClient
+// /internal/sessions/{id}/rejoin, POST /internal/sessions/{id}/close
+// (issue #632), and POST /internal/sessions/{id}/fork (issue #787) on the
+// internal listener, letting the --role=ingestor tier (which owns no
+// Spawner and no K8s credentials) ask a --role=web replica's internal
+// listener to create, prompt, resume, close, or fork sessions. hub.DispatchClient
 // wraps the set with one code path: HTTP
 // against the web tier's internal listener when a web URL is configured,
 // in-process against this Server otherwise (role=all parity — matching the
@@ -125,6 +126,55 @@ func (s *Server) handleInternalDispatchPause(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.handlePauseSession(w, r)
+}
+
+// handleInternalDispatchFork forks a session through the dispatch surface
+// (issue #787): it delegates to the forkSessionCore core, so the
+// --role=ingestor tier can route the closed wave-wrap-up planners
+// (issue #780) through the web tier's Spawner instead of hard-skipping.
+// Same failure contract as the public fork route: 404 unknown source, 503
+// when no Spawner is wired for this replica.
+func (s *Server) handleInternalDispatchFork(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	s.forkSessionDispatch(w, r)
+}
+
+// forkSessionDispatch is the fork core shared by the internal dispatch HTTP
+// handler and the in-process DispatchClient path (mirroring the
+// rejoinDaemonSession / promptDaemonSession split): it forks with no
+// overrides and the wave-wrap-up author marker, and answers 201 with the
+// forked metadata.
+func (s *Server) forkSessionDispatch(w http.ResponseWriter, r *http.Request) {
+	if s.spawner == nil {
+		// Fail closed like every session-mutation surface on a replica
+		// without a Spawner (issue #520 contract): a fork must spawn a
+		// sandbox.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (no spawner is wired for this role)"})
+		return
+	}
+	srcID := r.PathValue("id")
+	if srcID == "" {
+		// In-process dispatch path: ServeMux never populated the path value
+		// (there is no mux hop), so recover the session id from the URL.
+		srcID = dispatchPathID(r.URL.Path)
+	}
+	if srcID == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "session not found"})
+		return
+	}
+	forked, err := s.forkSessionCore(r.Context(), srcID, forkOptions{}, "wave-wrap-up")
+	if err != nil {
+		var fe *forkError
+		if errors.As(err, &fe) {
+			writeJSON(w, fe.status, map[string]any{"success": false, "error": fe.msg})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, forked)
 }
 
 // handleInternalDispatchDrafts returns the latest planner drafts for a session
@@ -434,7 +484,7 @@ func dispatchPathID(path string) string {
 	switch {
 	case len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions":
 		switch segs[3] {
-		case "prompt", "rejoin", "close", "pause", "drafts", "submit-drafts", "tasks":
+		case "prompt", "rejoin", "close", "pause", "fork", "drafts", "submit-drafts", "tasks":
 			return segs[2]
 		}
 	case len(segs) == 5 && segs[0] == "internal" && segs[1] == "sessions" && segs[4] == "submit":
@@ -492,7 +542,8 @@ type DispatchCreateRequest struct {
 const DispatchOriginSlack = "slack"
 
 // DispatchClient is the small client for the internal dispatch endpoints
-// (issues #532/#632): CreateSession/PromptSession run over HTTP against the web
+// (issues #532/#632/#787): CreateSession, PromptSession, ResumeSession,
+// CloseSession, PauseSession, and ForkSession run over HTTP against the web
 // tier's internal listener (--web-internal-url) with the bearer
 // --internal-dispatch-token, or — when no web URL is configured — call the
 // server in-process (role=all parity: the same handler code, no HTTP hop
@@ -633,6 +684,40 @@ func (c *DispatchClient) PauseSession(ctx context.Context, id string) error {
 		return nil
 	}
 	return dispatchErrorFrom(status, respBody)
+}
+
+// ForkSession forks a session through the dispatch surface (issue #787):
+// it returns the forked metadata (the fork core spawns synchronously, so a
+// nil error means the fork is active); a *DispatchError carries the HTTP
+// status (404 unknown source, 502 fork-spawn failure, 503 no Spawner on
+// this replica).
+func (c *DispatchClient) ForkSession(ctx context.Context, id string) (*sessions.Metadata, error) {
+	path := "/internal/sessions/" + url.PathEscape(id) + "/fork"
+	if c.base == "" {
+		rec := c.runInProcess(ctx, path, nil, func(rec *dispatchRecorder, req *http.Request) {
+			c.srv.forkSessionDispatch(rec, req)
+		})
+		if rec.Code >= 200 && rec.Code < 300 {
+			var meta sessions.Metadata
+			if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+				return nil, &DispatchError{Status: rec.Code, Message: err.Error()}
+			}
+			return &meta, nil
+		}
+		return nil, dispatchErrorFrom(rec.Code, rec.Body.Bytes())
+	}
+	status, respBody, err := c.do(ctx, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 200 && status < 300 {
+		var meta sessions.Metadata
+		if err := json.Unmarshal(respBody, &meta); err != nil {
+			return nil, &DispatchError{Status: status, Message: err.Error()}
+		}
+		return &meta, nil
+	}
+	return nil, dispatchErrorFrom(status, respBody)
 }
 
 // PromptSession forwards prompt to the session's live daemon through the
