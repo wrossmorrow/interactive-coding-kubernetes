@@ -77,6 +77,7 @@ const H = {
   pendingDraftSession: "",  // the session the staged draft id was staged for
   draftsReady: false,  // the current session's drafts have loaded (guards pending consumption)
   draftsKey: "",       // session updated_at the panel last loaded against (SSE repaint dedupe)
+  tab: "transcript",   // issue #835: active sessions-view surface — "transcript" | "drafts"
 };
 
 const S = {
@@ -334,6 +335,9 @@ scroller.addEventListener("scroll", () => {
 });
 function afterContent() {
   if (isBoardFamilyView()) return;
+  // Issue #835: while the Drafts tab is active the transcript is hidden — a
+  // live flush must never auto-scroll it or surface the #jump pill.
+  if (H.tab === "drafts") return;
   if (stick) scroller.scrollTop = scroller.scrollHeight;
   else $("#jump").hidden = false;
 }
@@ -1052,6 +1056,10 @@ function applyView(view) {
   // The session header (name/badge/meta/actions) lives in the sessions pane,
   // below the constant topbar; it only belongs to the sessions view.
   $("#session-header").hidden = readOnly;
+  // Issue #835: the Transcript | Drafts tab bar belongs to the sessions view
+  // (like #session-header) and paints only for sessions with drafts.
+  if (readOnly) $("#session-tabs").hidden = true;
+  else paintSessionTabBar();
   // The + new button lives inside the sidebar head, so its visibility
   // follows #sidebar (sessions view only, honoring the collapse state).
   $("#sidebar").hidden = readOnly || store.get("sidebarCollapsed", false);
@@ -1232,6 +1240,8 @@ function handleAppHashChange() {
       // without scrolling.
       H.pendingDraftSession = "";
       H.draftId = "";
+      // Issue #835: the bare-hash landing also restores the Transcript tab.
+      setSessionTab("transcript");
       renderDraftsPanel(false);
     }
   }
@@ -1316,6 +1326,9 @@ async function selectSession(id, force = false, claim = null) {
     // now: otherwise the stale rows stay clickable under the new session
     // until refreshDraftsPanel() resolves (its GET can be a full round trip).
     H.drafts = []; H.draftId = ""; H.draftsReady = false;
+    // Issue #835: a session switch resets to the Transcript tab; a staged
+    // ?draft= deep link re-activates the Drafts tab once the rows load.
+    setSessionTab("transcript");
     renderDraftsPanel();
   }
   H.currentId = id;
@@ -1343,6 +1356,7 @@ async function selectSession(id, force = false, claim = null) {
     // staged draft (no panel can resolve it) and hide any stale rows.
     H.pendingDraftId = ""; H.pendingDraftSession = "";
     H.drafts = []; H.draftId = "";
+    setSessionTab("transcript");
     renderDraftsPanel();
     return;
   }
@@ -1476,11 +1490,60 @@ function draftExternalRef(draft) {
   return { url: String(ref.url), label: label || String(ref.url) };
 }
 
+// paintSessionTabBar / setSessionTab (issue #835): the sessions view switches
+// between the transcript and the drafts panel with a compact Transcript |
+// Drafts (N) tab bar under the session header. paintSessionTabBar repaints
+// the bar from H.drafts — hidden entirely with zero drafts, so non-planner
+// and zero-draft sessions see no tab bar — and setSessionTab flips the active
+// surface: Drafts hides #transcript/#working/#jump and shows #drafts-panel in
+// full view; Transcript restores the normal transcript layout.
+function paintSessionTabBar() {
+  const tabs = $("#session-tabs");
+  if (!tabs) return;
+  const n = (Array.isArray(H.drafts) ? H.drafts : []).filter((d) => d && (d.title || d.body)).length;
+  // Zero drafts cannot hold the Drafts tab: route the downgrade through
+  // setSessionTab so the transcript/#working surfaces flip back visible
+  // (a bare H.tab rewrite would strand the view on an all-hidden pane).
+  // No recursion: setSessionTab re-enters here with H.tab already "transcript".
+  if (H.tab === "drafts" && !n) { setSessionTab("transcript"); return; }
+  tabs.hidden = !n;
+  const onDrafts = H.tab === "drafts";
+  const d = $("#tab-drafts");
+  if (d) d.textContent = "Drafts (" + n + ")";
+  $("#tab-transcript").classList.toggle("active", !onDrafts);
+  $("#tab-drafts").classList.toggle("active", onDrafts);
+}
+
+function setSessionTab(tab) {
+  H.tab = tab === "drafts" ? "drafts" : "transcript";
+  paintSessionTabBar();
+  const onDrafts = H.tab === "drafts";
+  $("#transcript").hidden = onDrafts;
+  $("#working").hidden = onDrafts || !S.streaming;
+  // The jump pill belongs to transcript auto-scroll (gated on the active tab
+  // in afterContent()); hide it whenever the tab flips.
+  $("#jump").hidden = true;
+  const panel = $("#drafts-panel");
+  if (panel) panel.hidden = !onDrafts;
+}
+
+$("#tab-transcript").onclick = () => {
+  setSessionTab("transcript");
+  // Leaving the Drafts tab drops ?draft= from the URL without a history
+  // entry (replaceState, the same mirror selectDraft uses) so the Back stack
+  // is not spammed with tab churn.
+  if (H.currentId) {
+    try { history.replaceState(null, "", "#s/" + H.currentId); } catch (_) { /* URL mirroring is best-effort */ }
+  }
+};
+$("#tab-drafts").onclick = () => setSessionTab("drafts");
+
 // renderDraftsPanel repaints #drafts-panel from H.drafts: one row per draft
 // (title, taskchip status, Depends-on line, full sanitized body via
 // renderMarkdown). Abandoned rows render dimmed; the selected row (H.draftId)
 // gets the accent edge; submitted rows link to the created issue/PR. With no
-// drafts the panel hides. scrollToSelected scrolls the selected row into
+// drafts the panel hides, and with drafts the panel paints only on the Drafts
+// tab (issue #835). scrollToSelected scrolls the selected row into
 // view (deep-link/click paths only — SSE-driven repaints must not jump).
 function renderDraftsPanel(scrollToSelected = false) {
   const panel = $("#drafts-panel");
@@ -1488,8 +1551,10 @@ function renderDraftsPanel(scrollToSelected = false) {
   if (!panel || !list) return;
   list.textContent = "";
   const drafts = (Array.isArray(H.drafts) ? H.drafts : []).filter((d) => d && (d.title || d.body));
+  // Issue #835: the tab bar paints from the same draft set as the panel.
+  paintSessionTabBar();
   if (!drafts.length) { panel.hidden = true; return; }
-  panel.hidden = false;
+  panel.hidden = H.tab !== "drafts";
   const byId = new Map();
   for (const d of drafts) if (d.id) byId.set(String(d.id), d);
   for (const d of drafts) {
@@ -1567,6 +1632,9 @@ function applyDraftSelection() {
   if (want) {
     H.pendingDraftId = ""; H.pendingDraftSession = "";
     H.draftId = resolveDraftSelection(H.drafts, want);
+    // Issue #835: an explicit ?draft= deep link lands on the Drafts tab
+    // (setSessionTab falls back to the transcript when there are no rows).
+    setSessionTab("drafts");
     renderDraftsPanel(true);
     return;
   }
@@ -2482,7 +2550,9 @@ stopBtn.onclick = () => abortActiveRun();
 function setStreaming(v) {
   if (v && !S.streaming) S.runStart = Date.now();
   S.streaming = v;
-  $("#working").hidden = !v;
+  // Issue #835: the working row belongs to the transcript view — keep it
+  // hidden while the Drafts tab is active.
+  $("#working").hidden = !v || H.tab === "drafts";
   $("#spinner").textContent = v ? "● working…" : "";
   $("#editor").classList.toggle("busy", v);
   paintFooter();
