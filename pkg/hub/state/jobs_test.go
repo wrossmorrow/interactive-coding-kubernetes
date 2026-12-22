@@ -986,13 +986,14 @@ func TestJobStoreListJobsQueuedOlderThanParity(t *testing.T) {
 }
 
 // TestJobStoreUpsertStaleQueuedReopen covers the reaper-cancellation re-open
-// path (issue #831 review): a reaper-cancelled row is a provisional close
-// with no terminal observation behind it, so a later lifecycle delivery may
-// re-open it to any known status via the upsert merge — both the marker
-// shape (JobConclusionStaleQueued) and the verdict shape (a preserved
-// verdict conclusion, which only the reaper can produce on a cancelled row)
-// — while a plain cancelled row (a genuine terminal observation, conclusion
-// inside the webhook vocabulary) still rejects status regression.
+// path (issue #831 review): a reaper-cancelled row carrying the explicit
+// stale_queued marker is a provisional close with no terminal observation
+// behind it, so a later lifecycle delivery may re-open it to any known
+// status via the upsert merge — while plain terminal rows stay immutable:
+// a genuine cancelled terminal observation (conclusion inside the webhook
+// vocabulary) and a verdict-preserved cancellation (byte-identical to a
+// genuine webhook terminal delivery on a verdict-bearing row, so never
+// inferred as reaped) both reject status regression.
 func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 	runJobStoreParity(t, func(t *testing.T, st JobStore) {
 		ctx := context.Background()
@@ -1049,10 +1050,14 @@ func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 		}
 
 		// A verdict conclusion survives the reaper's cancel (authoritative —
-		// the reaper preserves it instead of stamping the marker), yet the
-		// row is still recognized as a reaper cancellation, so a late
-		// lifecycle delivery may re-open it without the verdict being lost
-		// by the store's guard.
+		// the reaper preserves it instead of stamping the marker), and the
+		// row is deliberately terminal: a cancelled verdict row is
+		// indistinguishable from a genuine webhook terminal delivery that
+		// advanced a verdict-bearing row to cancelled (enrichment stamps the
+		// verdict on a non-terminal row and the merge keeps it over the
+		// delivery's conclusion), so provisionalness is keyed on the marker
+		// alone and a late lifecycle delivery may NOT re-open it — the
+		// monotonic guard rejects the regression and the verdict stays.
 		verdictID := seed(JobStatusQueued, "APPROVE")
 		verdict, err := st.UpdateJob(ctx, verdictID, func(j *Job) (*Job, error) {
 			j.Status = JobStatusCancelled // reaper shape: verdict conclusion preserved
@@ -1061,10 +1066,10 @@ func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if verdict.Conclusion != "APPROVE" {
-			t.Fatalf("reaped verdict row conclusion = %q, want APPROVE", verdict.Conclusion)
+		if verdict.Conclusion != "APPROVE" || verdict.Status != JobStatusCancelled {
+			t.Fatalf("reaped verdict row = status %q conclusion %q, want cancelled/APPROVE", verdict.Status, verdict.Conclusion)
 		}
-		reopenedVerdict, err := st.UpsertByExternalRef(ctx, &Job{
+		if _, err := st.UpsertByExternalRef(ctx, &Job{
 			Repo:   "itest/jobs",
 			Kind:   JobKindReview,
 			Status: JobStatusRunning,
@@ -1073,15 +1078,18 @@ func TestJobStoreUpsertStaleQueuedReopen(t *testing.T) {
 			},
 		}, func(existing, incoming *Job) (*Job, error) {
 			merged := copyJob(*existing)
-			merged.Status = incoming.Status // verdict conclusion left untouched
+			merged.Status = incoming.Status // cancelled → running: regression
 			return &merged, nil
-		})
-		if err != nil {
-			t.Fatalf("re-open upsert on a cancelled verdict row must succeed, got %v", err)
+		}); !errors.Is(err, ErrJobStatusRegression) {
+			t.Fatalf("regression onto a verdict-preserved cancelled row = %v, want ErrJobStatusRegression", err)
 		}
-		if reopenedVerdict.ID != verdictID || reopenedVerdict.Status != JobStatusRunning || reopenedVerdict.Conclusion != "APPROVE" {
-			t.Fatalf("re-opened verdict row = id %q status %q conclusion %q, want %s/running/APPROVE",
-				reopenedVerdict.ID, reopenedVerdict.Status, reopenedVerdict.Conclusion, verdictID)
+		after, err := st.GetJob(ctx, verdictID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Status != JobStatusCancelled || after.Conclusion != "APPROVE" {
+			t.Fatalf("verdict row after refused regression = status %q conclusion %q, want unchanged cancelled/APPROVE",
+				after.Status, after.Conclusion)
 		}
 
 		// Control: a genuine cancelled terminal observation (conclusion

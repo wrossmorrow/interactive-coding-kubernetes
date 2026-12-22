@@ -161,46 +161,27 @@ func jobStatusRank(s JobStatus) int {
 // run's outcome.
 const JobConclusionStaleQueued = "stale_queued"
 
-// jobTerminalObservationConclusions is the closed vocabulary of
-// conclusions a genuine terminal observation can carry on a Job row: the
-// GitHub Actions workflow_run conclusion vocabulary (webhookJobRun copies
-// the delivery's conclusion verbatim onto terminal deliveries) plus the
-// provisional session-derived outcomes enrichArchivedSessionJob stamps
-// ("success"/"failure" — strings that overlap the webhook vocabulary).
-var jobTerminalObservationConclusions = map[string]bool{
-	"success":         true,
-	"failure":         true,
-	"cancelled":       true,
-	"skipped":         true,
-	"neutral":         true,
-	"timed_out":       true,
-	"action_required": true,
-	"stale":           true,
-}
-
 // JobIsStaleReaped reports whether j is a stale-queued reaper
 // cancellation (ReapStaleQueuedJobs, issue #831): a provisional close
 // with no terminal observation behind it, which the next lifecycle
 // delivery for the run may re-open (the hub's mergeWorkflowRunJob
 // re-open path and this guard's exemption in checkJobUpsertStatusTransition).
 //
-// The reaper cancels a row in two shapes: it stamps the
-// JobConclusionStaleQueued marker when the row's conclusion was empty or
-// a provisional session outcome, but it preserves an existing verdict
-// conclusion (a review session's verdict is authoritative and must
-// survive). A cancelled verdict row cannot be produced by any other
-// writer — webhookJobRun only stamps conclusions from the vocabulary
-// above on terminal deliveries, and enrichment never sets the status —
-// so a cancelled row whose conclusion is outside that vocabulary is
-// only ever a reaper cancellation.
+// The JobConclusionStaleQueued marker is the sole provenance of
+// provisionalness — reaper cancellations are never inferred from the
+// conclusion vocabulary. The reaper cancels a row in two shapes: it
+// stamps the marker when the row's conclusion was empty or a provisional
+// session outcome, but it preserves an existing verdict conclusion (a
+// review session's verdict is authoritative and must survive). A
+// cancelled verdict row is deliberately indistinguishable from a genuine
+// webhook terminal delivery that advanced a verdict-bearing row to
+// cancelled (enrichment stamps a verdict on a running row without
+// touching the status, and the merge keeps the stored verdict over the
+// delivery's "cancelled" conclusion), so verdict-preserved terminal rows
+// are treated as immutable terminal observations like every other one —
+// re-openable only while the explicit marker is on the row.
 func JobIsStaleReaped(j *Job) bool {
-	if j == nil || j.Status != JobStatusCancelled || j.Conclusion == "" {
-		return false
-	}
-	if j.Conclusion == JobConclusionStaleQueued {
-		return true
-	}
-	return !jobTerminalObservationConclusions[j.Conclusion]
+	return j != nil && j.Status == JobStatusCancelled && j.Conclusion == JobConclusionStaleQueued
 }
 
 // checkJobUpsertStatusTransition guards the upsert merge path. Normally

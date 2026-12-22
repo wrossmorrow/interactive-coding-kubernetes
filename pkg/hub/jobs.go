@@ -147,23 +147,20 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 	// rule below.
 	storedStatus := existing.Status
 	if state.JobIsStaleReaped(existing) {
-		// Re-open path (issue #831 review): the stored row is a provisional
-		// stale-queued reaper cancellation whose real outcome was never
-		// delivered, so this lifecycle delivery supersedes it — the status
-		// follows the delivery (the store's monotonic guard is lifted for
-		// reaped rows; see state.UpsertByExternalRef), ended_at tracks the
-		// delivery — cleared while the run is open again, otherwise the
-		// delivery's own end stamp — and the conclusion follows the same
-		// precedence rule as below: the provisional stale_queued marker and
-		// session-derived "success"/"failure" fills are retired in favour of
-		// the delivery's conclusion (a non-terminal delivery leaves it empty
-		// so enrichment / the terminal webhook can re-derive it), while a
-		// stored verdict stays authoritative over the workflow conclusion.
+		// Re-open path (issue #831 review): the stored row carries the
+		// stale_queued marker — a provisional cancellation whose real outcome
+		// was never delivered (verdict-preserved reaper cancellations never
+		// reach here: the marker is the sole provenance of provisionalness,
+		// see state.JobIsStaleReaped) — so this lifecycle delivery supersedes
+		// it: the status follows the delivery (the store's monotonic guard is
+		// lifted for reaped rows; see state.UpsertByExternalRef), ended_at
+		// tracks the delivery — cleared while the run is open again, otherwise
+		// the delivery's own end stamp — and the marker is retired in favour
+		// of the delivery's conclusion (a non-terminal delivery leaves it
+		// empty so enrichment / the terminal webhook can re-derive it).
 		out.Status = incoming.Status
 		out.EndedAt = incoming.EndedAt
-		if out.Conclusion == jobStaleQueuedConclusion || isSessionOutcomeConclusion(out.Conclusion) {
-			out.Conclusion = incoming.Conclusion
-		}
+		out.Conclusion = incoming.Conclusion
 	} else {
 		if jobStatusRankOf(incoming.Status) > jobStatusRankOf(existing.Status) {
 			out.Status = incoming.Status
@@ -530,8 +527,9 @@ const (
 	// jobStaleQueuedConclusion distinguishes reaper cancellations from
 	// webhook/archive-driven terminal outcomes on read surfaces. Shared with
 	// the store (state.JobConclusionStaleQueued), whose upsert guard uses it
-	// (see state.JobIsStaleReaped) to re-open a reaped row when a late
-	// lifecycle delivery lands.
+	// (see state.JobIsStaleReaped — the marker is the sole provenance of a
+	// provisional close) to re-open a reaped row when a late lifecycle
+	// delivery lands.
 	jobStaleQueuedConclusion = state.JobConclusionStaleQueued
 )
 
@@ -582,17 +580,19 @@ func StartJobReaper(ctx context.Context, s *Server) func() {
 // forever. A provisional session-outcome conclusion already stamped by
 // archive enrichment ("success"/"failure" — see isSessionOutcomeConclusion)
 // is retired to the stale_queued marker like an empty conclusion, while an
-// authoritative verdict conclusion (meta.Verdict) is preserved as-is —
-// state.JobIsStaleReaped still recognizes such a cancelled verdict row as
-// a reaper cancellation.
+// authoritative verdict conclusion (meta.Verdict) is preserved as-is. The
+// verdict-preserved shape is deliberately not re-openable: a stamped verdict
+// is indistinguishable from a genuine webhook terminal delivery on a
+// verdict-bearing row (enrichment stamps the verdict on a non-terminal row
+// and the merge keeps it over the delivery's conclusion), and the verdict —
+// the run's authoritative outcome — is exactly what such a terminal row must
+// keep.
 //
-// The cancellation is provisional, not a terminal observation: a
-// genuinely long-queued run's later lifecycle delivery re-opens the row
-// (mergeWorkflowRunJob re-open path + the store's upsert guard exemption),
-// so the run's real outcome is never lost — a terminal delivery records
-// its own conclusion on a marker row, and on a verdict row the stored
-// verdict survives the re-open (verdicts are authoritative over workflow
-// conclusions, matching mergeWorkflowRunJob's precedence rule). Returns
+// The cancellation is provisional only on a marker row, not a terminal
+// observation: a genuinely long-queued run's later lifecycle delivery
+// re-opens it (mergeWorkflowRunJob re-open path + the store's upsert guard
+// exemption), so the run's real outcome is never lost — the terminal
+// delivery records its own conclusion on the marker row. Returns
 // the number of rows cancelled by this sweep.
 //
 // Each cancellation re-checks the stored status and updated_at inside the
@@ -625,8 +625,11 @@ func (s *Server) ReapStaleQueuedJobs(ctx context.Context) (int, error) {
 				// Empty conclusion or a provisional session outcome derived by
 				// archive enrichment: retire it to the marker so a late
 				// lifecycle delivery can re-open the row. A verdict conclusion
-				// is authoritative and stays (JobIsStaleReaped still
-				// recognizes the cancelled verdict row as reaper-cancelled).
+				// is authoritative and stays; verdict-preserved cancellations
+				// are deliberately terminal (state.JobIsStaleReaped keys on the
+				// marker alone — a cancelled verdict row is indistinguishable
+				// from a genuine webhook terminal delivery on a verdict-bearing
+				// row).
 				j.Conclusion = jobStaleQueuedConclusion
 			}
 			ended := now

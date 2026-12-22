@@ -665,8 +665,10 @@ func TestStaleQueuedJobReaper(t *testing.T) {
 	// A provisional session-outcome conclusion (archive enrichment that
 	// landed on the queued row) is retired to the marker like an empty
 	// conclusion — the row stays re-openable — while an authoritative
-	// verdict conclusion is preserved as-is (state.JobIsStaleReaped still
-	// recognizes the cancelled verdict row as reaper-cancelled).
+	// verdict conclusion is preserved as-is. The verdict-preserved shape is
+	// deliberately terminal (state.JobIsStaleReaped keys on the marker
+	// alone): a cancelled verdict row is indistinguishable from a genuine
+	// webhook terminal delivery on a verdict-bearing row.
 	sessionOutcome, err := jobs.CreateJob(ctx, &state.Job{
 		Repo:       "o/r",
 		Kind:       state.JobKindReview,
@@ -710,9 +712,9 @@ func TestStaleQueuedJobReaper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verdictGot.Status != state.JobStatusCancelled || verdictGot.Conclusion != "APPROVE" || !state.JobIsStaleReaped(verdictGot) {
-		t.Fatalf("reaped verdict job = status %q conclusion %q, want cancelled/APPROVE (verdict preserved, still reaper-cancelled)",
-			verdictGot.Status, verdictGot.Conclusion)
+	if verdictGot.Status != state.JobStatusCancelled || verdictGot.Conclusion != "APPROVE" || state.JobIsStaleReaped(verdictGot) {
+		t.Fatalf("reaped verdict job = status %q conclusion %q (reaped %v), want cancelled/APPROVE (verdict preserved, terminal — not reaper-reopenable)",
+			verdictGot.Status, verdictGot.Conclusion, state.JobIsStaleReaped(verdictGot))
 	}
 
 	// Fail-open: no JobStore configured, the sweep is a no-op.
@@ -730,9 +732,9 @@ func TestStaleQueuedJobReaper(t *testing.T) {
 // misreported cancelled/stale_queued row), a late non-terminal delivery
 // re-opens the run with the provisional marker retired, a late
 // completed/skipped delivery replaces the marker with the real skipped
-// outcome, and a verdict conclusion survives the reaper and the re-open
-// (the reaper preserves it; the merge never lets a workflow conclusion
-// clobber it).
+// outcome, and a verdict conclusion survives the reaper as an immutable
+// terminal observation (the reaper preserves it; provisionalness is keyed
+// on the marker alone, so no late delivery can re-open the row).
 func TestStaleQueuedReaperLateDeliveryReopens(t *testing.T) {
 	t.Parallel()
 	jobs := state.NewMemoryJobStore()
@@ -822,8 +824,10 @@ func TestStaleQueuedReaperLateDeliveryReopens(t *testing.T) {
 	}
 
 	// A verdict conclusion survives the reaper (authoritative) and the row
-	// still re-opens: the late completed delivery advances the status while
-	// the verdict stays authoritative over the workflow conclusion.
+	// stays terminal: a cancelled verdict row is indistinguishable from a
+	// genuine webhook terminal delivery on a verdict-bearing row, so no
+	// late delivery re-opens it — the monotonic guard refuses the upsert
+	// and the verdict stays.
 	if _, err := jobs.CreateJob(ctx, &state.Job{
 		Repo:       "o/r",
 		Kind:       state.JobKindReview,
@@ -845,8 +849,8 @@ func TestStaleQueuedReaperLateDeliveryReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.Status != state.JobStatusSucceeded || job.Conclusion != "APPROVE" || job.EndedAt == nil {
-		t.Fatalf("re-opened verdict job = status %q conclusion %q ended %v, want succeeded/APPROVE/stamped",
+	if job.Status != state.JobStatusCancelled || job.Conclusion != "APPROVE" || job.EndedAt == nil {
+		t.Fatalf("verdict-preserved job after late terminal delivery = status %q conclusion %q ended %v, want unchanged cancelled/APPROVE/stamped",
 			job.Status, job.Conclusion, job.EndedAt)
 	}
 }
