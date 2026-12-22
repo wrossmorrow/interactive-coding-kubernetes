@@ -548,16 +548,102 @@ func reviewTransitionEvent(repo string, number int, pr *PullInfo, prev, list []P
 
 // publishPREvent emits one PR lifecycle event (pr_opened / pr_review /
 // pr_merged, issue #511) on the hub event log with the Repo envelope set.
-// publishEvent is non-blocking; the caller must NOT hold w.mu.
+// The merge-gate verdict (issue #785) is stamped from the cached board
+// state at publish time — publishEvent is non-blocking; the caller must NOT
+// hold w.mu (automergeVerdict takes w.mu through the cache getters).
 func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 	if w.hub == nil {
 		return
+	}
+	if ev.Automerge == "" {
+		ev.Automerge, ev.AutomergeReason = w.automergeVerdict(ev.Repo, ev.PRNumber)
 	}
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
 	w.hub.publishEvent(events.Event{Type: evType, Repo: ev.Repo, Payload: json.RawMessage(b)})
+}
+
+// automergeVerdict derives the merge-gate verdict (issue #785) for a PR
+// lifecycle event from the already-cached board state: the repo's
+// automerge-policy.json (policyData), the PR's cached record (prData), the
+// changed-file list (filesData), and the fixed "automerge" opt-in label
+// (boardAutomergeLabel) on the cached record. It never fetches: a
+// pr_opened straight off a webhook before the first poll sweep has no
+// policy or file cache yet and fails open to "unknown" (the notifier
+// renders no chip) rather than claiming "no automerge" from missing data.
+//
+// Verdicts:
+//   - "eligible": the opt-in label is present AND the PR is within the
+//     policy's file/line caps with no blocked-path hits.
+//   - "blocked": definitively not automergeable — missing opt-in label,
+//     a blocked-path glob hit, or over a policy cap — with a
+//     human-readable reason.
+//   - "unknown": a verdict input (PR record, policy, or file list) is not
+//     cached yet.
+//
+// Callers must NOT hold w.mu (this takes it through the cache getters);
+// every publishPREvent caller already publishes outside the lock.
+func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string) {
+	p := w.getPull(repo, number)
+	if p == nil {
+		return "unknown", ""
+	}
+	if !hasPullLabel(p.Labels, boardAutomergeLabel) {
+		return "blocked", "missing automerge label"
+	}
+	policy := w.getPolicy(repo)
+	if policy == nil {
+		return "unknown", ""
+	}
+	files := w.getFiles(repo, number)
+	if files == nil {
+		return "unknown", ""
+	}
+	bp := withinPolicy(policy, p, files)
+	if bp == nil {
+		return "unknown", ""
+	}
+	if !bp.WithinFiles {
+		return "blocked", fmt.Sprintf("over max_changed_files (%d > %d)", p.ChangedFiles, bp.MaxChangedFiles)
+	}
+	if !bp.WithinLines {
+		return "blocked", fmt.Sprintf("over max_changed_lines (%d > %d)", p.Additions+p.Deletions, bp.MaxChangedLines)
+	}
+	if len(bp.BlockedPathHits) > 0 {
+		if pat := firstBlockedPathPattern(policy, bp.BlockedPathHits); pat != "" {
+			return "blocked", "blocked path: " + pat
+		}
+		return "blocked", "blocked path: " + bp.BlockedPathHits[0]
+	}
+	return "eligible", ""
+}
+
+// hasPullLabel reports whether a PR's labels carry name (case-insensitive,
+// matching GitHub's label semantics).
+func hasPullLabel(labels []string, name string) bool {
+	for _, l := range labels {
+		if strings.EqualFold(strings.TrimSpace(l), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// firstBlockedPathPattern returns the first blockedPaths glob matching any
+// of hits (the file paths withinPolicy flagged), so the verdict reason
+// names the policy rule rather than one arbitrary file. Empty when no
+// pattern matches (cannot happen for hits produced by withinPolicy).
+func firstBlockedPathPattern(policy *AutomergePolicy, hits []string) string {
+	for _, f := range hits {
+		for _, pat := range policy.BlockedPaths {
+			if matchPathPattern(pat, f) {
+				return pat
+			}
+		}
+	}
+	return ""
 }
 
 // webhookReview applies a "pull_request_review" event payload to reviewsData,

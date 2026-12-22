@@ -521,34 +521,36 @@ func (n *Notifier) run(ctx context.Context, ch <-chan events.Event) {
 // fields are the parsed event details rendered into the Slack message and
 // the dedup key.
 type fields struct {
-	sessionID   string
-	sessionName string // human-friendly session name (session_updated)
-	kind        string // session kind (session_updated)
-	branch      string
-	repo        string
-	status      string // session status (session_updated) or deployment status
-	prNumber    int    // linked pull request number (session_updated)
-	issueNumber int    // linked issue number (session_updated): first of issue_numbers, else legacy issue_number
-	endReason   string // why the session ended (session_updated)
-	sessionErr  string // session failure detail (session_updated)
-	host        string // egress denial host
-	reason      string // egress denial reason code
-	deployment  string // deployment tag/environment summary (dedup discriminator)
-	deployTag   string // deployment tag (deployment_updated; issue #666 thread key)
-	deployEnv   string // deployment environment (deployment_updated; issue #666 root line)
-	link        string // hub session deep link (empty when no PublicURL/session)
-	taskLink    string // hub board task deep link (empty when no PublicURL/repo/PR/issue)
-	prTitle     string // PR title (pr_opened/pr_review/pr_merged)
-	prURL       string // PR html_url (pr_opened/pr_review/pr_merged)
-	reviewer    string // review submitter login (pr_review)
-	changed     int    // changed files (pr_merged)
-	additions   int    // added lines (pr_merged)
-	deletions   int    // deleted lines (pr_merged)
-	linkedIssue int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
-	summary     string // final-assistant-message excerpt (planner_turn_end, issue #554)
-	fullText    string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
-	digest      string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
-	verdict     string // audit verdict (READY/HOLD) parsed from the payload (planner_turn_end, issue #639; empty = not an audit turn)
+	sessionID       string
+	sessionName     string // human-friendly session name (session_updated)
+	kind            string // session kind (session_updated)
+	branch          string
+	repo            string
+	status          string // session status (session_updated) or deployment status
+	prNumber        int    // linked pull request number (session_updated)
+	issueNumber     int    // linked issue number (session_updated): first of issue_numbers, else legacy issue_number
+	endReason       string // why the session ended (session_updated)
+	sessionErr      string // session failure detail (session_updated)
+	host            string // egress denial host
+	reason          string // egress denial reason code
+	deployment      string // deployment tag/environment summary (dedup discriminator)
+	deployTag       string // deployment tag (deployment_updated; issue #666 thread key)
+	deployEnv       string // deployment environment (deployment_updated; issue #666 root line)
+	link            string // hub session deep link (empty when no PublicURL/session)
+	taskLink        string // hub board task deep link (empty when no PublicURL/repo/PR/issue)
+	prTitle         string // PR title (pr_opened/pr_review/pr_merged)
+	prURL           string // PR html_url (pr_opened/pr_review/pr_merged)
+	reviewer        string // review submitter login (pr_review)
+	changed         int    // changed files (pr_merged)
+	additions       int    // added lines (pr_merged)
+	deletions       int    // deleted lines (pr_merged)
+	automerge       string // merge-gate verdict (pr_* events; issue #785): eligible/blocked/unknown
+	automergeReason string // blocked-verdict cause (pr_* events; issue #785)
+	linkedIssue     int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
+	summary         string // final-assistant-message excerpt (planner_turn_end, issue #554)
+	fullText        string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
+	digest          string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
+	verdict         string // audit verdict (READY/HOLD) parsed from the payload (planner_turn_end, issue #639; empty = not an audit turn)
 
 	// issue_created fields (issue #550)
 	issueTitle string // issue title
@@ -1096,31 +1098,35 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			return fields{}, false
 		}
 		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			Title        string `json:"title"`
-			HTMLURL      string `json:"html_url"`
-			Action       string `json:"action"`
-			Head         string `json:"head"`
-			Base         string `json:"base"`
-			Reviewer     string `json:"reviewer"`
-			ChangedFiles int    `json:"changed_files"`
-			Additions    int    `json:"additions"`
-			Deletions    int    `json:"deletions"`
+			Repo            string `json:"repo"`
+			PRNumber        int    `json:"pr_number"`
+			Title           string `json:"title"`
+			HTMLURL         string `json:"html_url"`
+			Action          string `json:"action"`
+			Head            string `json:"head"`
+			Base            string `json:"base"`
+			Reviewer        string `json:"reviewer"`
+			ChangedFiles    int    `json:"changed_files"`
+			Additions       int    `json:"additions"`
+			Deletions       int    `json:"deletions"`
+			Automerge       string `json:"automerge"`
+			AutomergeReason string `json:"automerge_reason"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return fields{}, false
 		}
 		f := fields{
-			repo:      firstNonEmpty(p.Repo, ev.Repo),
-			prNumber:  p.PRNumber,
-			prTitle:   p.Title,
-			prURL:     p.HTMLURL,
-			status:    p.Action,
-			reviewer:  p.Reviewer,
-			changed:   p.ChangedFiles,
-			additions: p.Additions,
-			deletions: p.Deletions,
+			repo:            firstNonEmpty(p.Repo, ev.Repo),
+			prNumber:        p.PRNumber,
+			prTitle:         p.Title,
+			prURL:           p.HTMLURL,
+			status:          p.Action,
+			reviewer:        p.Reviewer,
+			changed:         p.ChangedFiles,
+			additions:       p.Additions,
+			deletions:       p.Deletions,
+			automerge:       p.Automerge,
+			automergeReason: p.AutomergeReason,
 		}
 		if ev.Type == "pr_opened" {
 			// Only pr_opened derives the stitched issue number (issue #553):
@@ -1994,6 +2000,13 @@ func compactStatusLine(eventType string, f fields) (string, bool) {
 				parts = append(parts, "\u2014 "+stats)
 			}
 		}
+		// Merge-gate verdict chip (issue #785): "\u2014 automerge" when the PR
+		// can ride the hub's automerge track, "\u2014 no automerge (reason)"
+		// when it definitively cannot; "unknown" (verdict inputs not cached
+		// at publish time) renders no chip rather than a misleading verdict.
+		if chip := prAutomergeChip(f); chip != "" {
+			parts = append(parts, chip)
+		}
 	case "issue_created":
 		label = "Issue created"
 		// repo#N identity: a live <url|repo#N> link when the html_url
@@ -2083,6 +2096,27 @@ func prDiffStats(f fields) string {
 		return ""
 	}
 	return fmt.Sprintf("%d files, +%d/\u2212%d", f.changed, f.additions, f.deletions)
+}
+
+// prAutomergeChip renders the merge-gate verdict chip (issue #785): "\u2014
+// automerge" for an eligible PR, "\u2014 no automerge (reason)" for a
+// blocked one. The reason carries repo-controlled policy content (glob
+// patterns, cap numbers), so it gets the same escape-then-cap treatment
+// as the other dynamic segments. Any other value ("unknown", or an
+// event from a hub older than the field) renders no chip.
+func prAutomergeChip(f fields) string {
+	switch f.automerge {
+	case "eligible":
+		return "\u2014 automerge"
+	case "blocked":
+		reason := oneLine(slackEscape(strings.TrimSpace(f.automergeReason)), 120)
+		if reason == "" {
+			return "\u2014 no automerge"
+		}
+		return "\u2014 no automerge (" + reason + ")"
+	default:
+		return ""
+	}
 }
 
 // issueURLPattern mirrors prURLPattern for issues: the strict github.com
