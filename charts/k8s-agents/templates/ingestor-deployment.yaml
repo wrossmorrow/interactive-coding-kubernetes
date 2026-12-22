@@ -200,6 +200,17 @@ spec:
             - name: SESSION_AUTH_REPO_CACHE_TTL
               value: {{ .Values.auth.repoCacheTTL | quote }}
             {{- end }}
+            {{- /* Issue #807: planner wave wrap-up. The ingestor drives the
+                   task-done transitions (webhook / board sweep) that fire the
+                   wrap-up hook, so it needs the flag too; deliveries reach
+                   sessions via the web tier (SESSION_HUB_WEB_INTERNAL_URL +
+                   dispatch bearer above), which the render guard in
+                   deployment.yaml requires when this value is on. Same env
+                   (not CLI arg) shape as the hub Deployment render. */}}
+            {{- if .Values.hub.plannerWaveWrapUp }}
+            - name: SESSION_PLANNER_WAVE_WRAPUP
+              value: "true"
+            {{- end }}
             {{- /* Deep links in Slack notifications need the hub public
                    base URL, same guard as the main deployment. */}}
             {{- if .Values.publicUrl }}

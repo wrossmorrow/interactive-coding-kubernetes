@@ -223,6 +223,17 @@
 {{- if and .Values.webInternalUrl (not .Values.webInternalDispatchTokenSecret) }}
 {{ fail "webInternalUrl requires webInternalDispatchTokenSecret: the ingestor and the web tier must share the SESSION_INTERNAL_DISPATCH_TOKEN bearer or every /plan, /solve and /fix dispatch fails (404/401 on /internal/sessions)" }}
 {{- end }}
+{{- /* Issue #807: planner wave wrap-up in the split topology. The task-done
+       transitions that fire the wrap-up hook run on the ingestor (webhook/
+       board sweep), which builds no Spawner: wrap-up deliveries are delegated
+       to the web tier via SESSION_HUB_WEB_INTERNAL_URL + the dispatch bearer,
+       and without a dispatch base the ingestor degrades every wrap-up to a
+       logged skip. Refuse the silently non-delivering wiring at render time
+       (the webInternalUrl guards above already cover the rest of the dispatch
+       path). */}}
+{{- if and .Values.hub.plannerWaveWrapUp .Values.hub.ingestor.enabled (not .Values.webInternalUrl) }}
+{{ fail "hub.plannerWaveWrapUp requires webInternalUrl when hub.ingestor.enabled=true: the ingestor drives the task-done transitions that fire the wrap-up hook but has no Spawner, so without the web-tier dispatch base (SESSION_HUB_WEB_INTERNAL_URL) every wrap-up delivery (paused resume, closed-fork) silently degrades to a logged skip" }}
+{{- end }}
 {{- $ingestorName := include "k8s-agents.ingestorName" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -632,6 +643,18 @@ spec:
             {{- if .Values.publicUrl }}
             - name: SESSION_PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
+            {{- end }}
+            {{- /* Issue #807: opt-in planner wave wrap-up (hub flag
+                   --tasks-wave-wrap-up / SESSION_PLANNER_WAVE_WRAPUP, default
+                   off). Renders on this Deployment for both role=all
+                   (standalone) and role=web (split topology, where the
+                   ingestor delegates wrap-up deliveries here); the ingestor
+                   Deployment renders its own copy. The guard at the top of
+                   this file refuses the split-topology wiring without
+                   webInternalUrl. */}}
+            {{- if .Values.hub.plannerWaveWrapUp }}
+            - name: SESSION_PLANNER_WAVE_WRAPUP
+              value: "true"
             {{- end }}
             {{- if .Values.auth.mode }}
             - name: SESSION_AUTH_MODE
