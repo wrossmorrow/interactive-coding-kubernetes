@@ -279,6 +279,23 @@ func TestMergeBoardRunsProgression(t *testing.T) {
 		t.Fatalf("older distinct run not discarded: %+v", got)
 	}
 
+	// Same-run lower-stage delivery with a strictly newer (clock-skewed)
+	// CreatedAt must not regress the cached higher-stage entry: a peer's
+	// JobStore queued row (Postgres now()) can carry a CreatedAt a second or
+	// more after GitHub's created_at while this replica already cached the
+	// run in_progress.
+	got = mergeBoardRuns(
+		[]ActionsRunInfo{cachedRun},
+		[]ActionsRunInfo{{
+			Name: "ci", Path: ".github/workflows/ci.yml",
+			Status: "queued", HTMLURL: urlRun,
+			CreatedAt: "2026-01-01T00:00:02Z",
+		}},
+	)
+	if len(got) != 1 || got[0].Status != "in_progress" {
+		t.Fatalf("same-run lower stage regressed cache: %+v", got)
+	}
+
 	// Completed fills an empty cached conclusion, and an incoming completed
 	// lacking a conclusion never drops one the cached run carries.
 	got = mergeBoardRuns(

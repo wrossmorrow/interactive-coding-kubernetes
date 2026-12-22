@@ -781,7 +781,8 @@ func runStageRank(status string) int {
 // a cached queued/in_progress entry instead of being dropped by an identical
 // or skewed timestamp. A completed cached run is never regressed: an
 // out-of-order queued/in_progress delivery (or a completed delivery lacking a
-// conclusion the cached run has) is discarded. Distinct runs still supersede
+// conclusion the cached run has) is discarded. Same-run equal/earlier-stage
+// deliveries never replace the cached entry. Distinct runs still supersede
 // only on strictly newer CreatedAt.
 func boardRunProgresses(c, r ActionsRunInfo) bool {
 	sameRun := c.CreatedAt == r.CreatedAt || (c.HTMLURL != "" && c.HTMLURL == r.HTMLURL)
@@ -802,7 +803,10 @@ func boardRunProgresses(c, r ActionsRunInfo) bool {
 		return true
 	}
 	// Equal or earlier stage: only a strictly newer distinct run replaces.
-	return r.CreatedAt > c.CreatedAt
+	// A same-run lower-stage delivery (e.g. a peer projecting the JobStore
+	// queued row whose Postgres CreatedAt postdates GitHub's created_at)
+	// must not regress this replica's cached entry.
+	return !sameRun && r.CreatedAt > c.CreatedAt
 }
 
 // mergeBoardRuns merges a store record's runs into the current in-memory
