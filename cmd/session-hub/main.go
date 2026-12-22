@@ -232,6 +232,7 @@ func main() {
 	eventLog := stores.eventLog
 	deploymentStore := stores.deploymentStore
 	taskStore := stores.taskStore
+	jobStore := stores.jobStore
 
 	cat := piconfig.DefaultCatalog()
 	if *modelCatalog != "" {
@@ -493,6 +494,7 @@ func main() {
 		WorkloadSource:           workloadSource,
 		DeploymentStore:          deploymentStore,
 		Tasks:                    taskStore,
+		Jobs:                     jobStore,
 		TasksAutoUnblock:         *tasksAutoUnblock,
 		TasksWaveWrapUp:          *tasksWaveWrapUp,
 		DeploymentIngestToken:    *deploymentIngestToken,

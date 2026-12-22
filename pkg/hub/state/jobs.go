@@ -7,10 +7,9 @@
 // Summary), and provider-specific coordinates (ExternalRef, mirrored in the
 // promoted provider/external_id/attempt columns keyed by the partial unique
 // index). This file lays down the model, the MemoryJobStore, and the
-// PostgresJobStore with full behavioral parity. Storage only: no hub
-// behavior reads or writes the store yet (webhook/archive ingestion lands
-// in the follow-up), and a nil JobStore stays the fail-open unconfigured
-// path.
+// PostgresJobStore with full behavioral parity. Storage only: the webhook
+// and archive ingestion that writes the store lives in pkg/hub (issue
+// #794), and a nil JobStore stays the fail-open unconfigured path.
 package state
 
 import (
