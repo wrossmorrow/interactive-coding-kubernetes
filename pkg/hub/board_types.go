@@ -255,7 +255,7 @@ type ActionsRunInfo struct {
 	// Attempt is the 1-based re-run attempt of RunID (GitHub's run_attempt;
 	// always present on workflow_run webhooks, run id is not reused across
 	// distinct runs). A same-RunID delivery with a strictly higher Attempt is
-	// a re-run superseding the cached attempt — see sameRunHigherAttempt.
+	// a re-run superseding the cached attempt — see boardRunProgresses.
 	Attempt int `json:"attempt,omitempty"`
 }
 

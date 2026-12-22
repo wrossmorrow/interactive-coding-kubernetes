@@ -317,6 +317,32 @@ func TestMergeBoardRunsProgression(t *testing.T) {
 		t.Fatalf("lower attempt of same run displaced cached entry: %+v", got)
 	}
 
+	// Re-run of the same run record: a same-RunID higher-attempt delivery
+	// with the identical immutable created_at supersedes the cached
+	// completed verdict — both for queued/in_progress re-run stages and
+	// for a completed conclusion — because the (RunID, Attempt) pair outranks
+	// the stage ranking and CreatedAt comparison.
+	for _, in := range []ActionsRunInfo{
+		{Status: "queued"},
+		{Status: "in_progress"},
+		{Status: "completed", Conclusion: "success"},
+	} {
+		in.Name, in.Path, in.HTMLURL, in.CreatedAt = "ci", ".github/workflows/ci.yml", urlRun, base
+		in.RunID, in.Attempt = 777, 2
+		got = mergeBoardRuns(
+			[]ActionsRunInfo{{
+				Name: "ci", Path: ".github/workflows/ci.yml",
+				Status: "completed", Conclusion: "failure",
+				HTMLURL: urlRun, CreatedAt: base,
+				RunID: 777, Attempt: 1,
+			}},
+			[]ActionsRunInfo{in},
+		)
+		if len(got) != 1 || got[0].Status != in.Status || got[0].Attempt != 2 || got[0].RunID != 777 {
+			t.Fatalf("same-run higher attempt did not supersede cached verdict: %+v", got)
+		}
+	}
+
 	// Completed fills an empty cached conclusion, and an incoming completed
 	// lacking a conclusion never drops one the cached run carries.
 	got = mergeBoardRuns(

@@ -821,12 +821,12 @@ func (w *TaskWatcher) webhookCheckRun(ctx context.Context, cr *GitHubWebhookChec
 // honored; a re-run supersedes a cached completed verdict both when GitHub
 // reports a distinct newer record (new html_url / created_at) and for the
 // canonical same-run shape — the run record is reused with an incremented
-// run_attempt (see sameRunHigherAttempt), while a late/redelivered OLDER-attempt
-// payload of the same run record (GitHub's at-least-once redelivery mid-re-run)
-// is dropped by boardRunProgresses' lower-attempt guard so the attempt N-1
-// verdict can never regress the cached attempt N state. runsFetched is
-// deliberately NOT set: run-set definitiveness remains the poller's job, so
-// a late webhook run cannot pin a vacuous terminal. Persistence scans the
+// run_attempt, superseded ahead of the stage rules by boardRunProgresses'
+// same-RunID attempt guards, while a late/redelivered OLDER-attempt payload of
+// the same run record (GitHub's at-least-once redelivery mid-re-run) is
+// dropped by the same guards so the attempt N-1 verdict can never regress
+// the cached attempt N state. runsFetched is deliberately NOT set:
+// run-set definitiveness remains the poller's job, so a late webhook run cannot pin a vacuous terminal. Persistence scans the
 // repo's PRs whose MergeCommitSHA matches.
 func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookWorkflowRun) {
 	if wr == nil || wr.Event != "push" || strings.TrimSpace(wr.HeadSHA) == "" {
@@ -860,14 +860,6 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 	if idx >= 0 {
 		cached := prev[idx]
 		switch {
-		case sameRunHigherAttempt(cached, run):
-			// A re-run of the same run record: GitHub reuses the run id
-			// (and html_url/created_at) and increments run_attempt, so a
-			// strictly-higher attempt supersedes the cached attempt even
-			// while the cached verdict is completed — ahead of
-			// boardRunProgresses' completed-never-regresses rule, which
-			// would otherwise pin the stale verdict for the whole duration
-			// of the re-run.
 		case cached.Status == "completed" && run.Status != "completed" && distinctNewerWebhookRun(cached, run):
 			// A distinct superseding record (new html_url / created_at, e.g. a
 			// producer that minted a separate run instead of bumping the
@@ -909,21 +901,10 @@ func (w *TaskWatcher) webhookWorkflowRun(ctx context.Context, wr *GitHubWebhookW
 	}
 }
 
-// sameRunHigherAttempt reports whether r is a strictly-later re-run attempt of
-// the same run record cached as c. GitHub re-runs ("Re-run failed jobs" / "Re-run
-// all jobs") reuse the run record — same run id, same html_url, unchanged
-// created_at — while incrementing run_attempt, so (run id, attempt) is the
-// immutable per-attempt key: a delivery of the same RunID with a strictly higher
-// Attempt supersedes the cached attempt (including a completed verdict), while
-// a same-attempt delivery (or one from a cache row with no RunID) does not.
-func sameRunHigherAttempt(c, r ActionsRunInfo) bool {
-	return c.RunID != 0 && c.RunID == r.RunID && r.Attempt > c.Attempt
-}
-
 // distinctNewerWebhookRun reports whether r is a strictly-newer distinct run
 // record against cached c (a producer that minted a separate run instead of
 // bumping the attempt — GitHub's own re-runs reuse the record and are handled
-// by sameRunHigherAttempt). The webhook path carries GitHub's immutable
+// by boardRunProgresses' same-RunID attempt guards). The webhook path carries GitHub's immutable
 // identifiers, so this is decidable: an equal html_url is the same run record
 // (no regression, whatever the created_at skew), differing html_urls with a
 // not-older created_at mark a distinct superseding record, and without

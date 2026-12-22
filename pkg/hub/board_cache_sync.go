@@ -781,21 +781,35 @@ func runStageRank(status string) int {
 // a cached queued/in_progress entry instead of being dropped by an identical
 // or skewed timestamp. A completed cached run is never regressed: an
 // out-of-order queued/in_progress delivery (or a completed delivery lacking a
-// conclusion the cached run has) is discarded. A lower-attempt delivery of
+// conclusion the cached run has) is discarded. A same-run re-run delivery
+// (same RunID, strictly higher Attempt — GitHub's "Re-run jobs" reuses the
+// run record and increments run_attempt) supersedes the cached attempt,
+// including a cached completed verdict, ahead of the CreatedAt/stage-rank
+// logic below; a lower-attempt delivery of
 // the same run record (same RunID, strictly lower Attempt — GitHub's
 // at-least-once webhook redelivery of an older attempt mid-re-run) never
-// progresses either. Same-run equal/earlier-stage
+// progresses either. Same-run equal-attempt equal/earlier-stage
 // deliveries never replace the cached entry. Once both runs are completed, a
 // strictly newer payload (e.g. a re-run whose Postgres CreatedAt postdates
 // the first attempt) may still supersede the cached verdict. Distinct runs
 // supersede only on strictly newer CreatedAt.
 func boardRunProgresses(c, r ActionsRunInfo) bool {
-	if c.RunID != 0 && c.RunID == r.RunID && r.Attempt < c.Attempt {
-		// Late or redelivered older-attempt payload of the same run record:
-		// never progresses the newer attempt's state, whatever the stage
-		// rank or clock skew says (webhookWorkflowRun's sameRunHigherAttempt
-		// handles the strictly-higher supersede direction).
-		return false
+	if c.RunID != 0 && c.RunID == r.RunID {
+		if r.Attempt > c.Attempt {
+			// A re-run of the same run record: GitHub reuses the run id
+			// (and html_url/created_at) and increments the attempt, so a
+			// strictly-higher attempt supersedes the cached attempt even
+			// while the cached verdict is completed — ahead of the
+			// completed-never-regresses rule below, which would otherwise
+			// pin the stale verdict for the whole duration of the re-run.
+			return true
+		}
+		if r.Attempt < c.Attempt {
+			// Late or redelivered older-attempt payload of the same run
+			// record: never progresses the newer attempt's state, whatever
+			// the stage rank or clock skew says.
+			return false
+		}
 	}
 	sameRun := c.CreatedAt == r.CreatedAt || (c.HTMLURL != "" && c.HTMLURL == r.HTMLURL)
 	if !sameRun && c.CreatedAt >= r.CreatedAt {
