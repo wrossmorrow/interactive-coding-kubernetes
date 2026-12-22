@@ -141,16 +141,27 @@ type rerunRunState struct {
 }
 
 // jobStoreRunState resolves the run's status, conclusion, and attempt count
-// from the JobStore's latest attempt of (github_actions, repo, runID), so a
-// configured hub skips the GitHub REST run lookup entirely. It reports false
-// when the JobStore is unconfigured, the row is absent, the store errors, or
-// the row is still non-terminal — every miss falls open to the REST path (the
-// dev/local behavior is unchanged).
+// from the JobStore's rows for (github_actions, repo, runID), so a configured
+// hub skips the GitHub REST run lookup entirely. The status/conclusion verdict
+// comes from the session's exact run_attempt row when known (issue #809),
+// otherwise the latest attempt row; the attempt budget (out.RunAttempt) always
+// comes from the latest-attempt row — see the lookup comments below. It
+// reports false when the JobStore is unconfigured, the row is absent, the
+// store errors, or the row is still non-terminal — every miss falls open to
+// the REST path (the dev/local behavior is unchanged).
 func (s *Server) jobStoreRunState(ctx context.Context, meta *sessions.Metadata) (rerunRunState, bool) {
 	if s.jobs == nil {
 		return rerunRunState{}, false
 	}
-	job, err := s.jobs.LookupByExternalRef(ctx, string(state.JobProviderGitHubActions), meta.Repo, meta.RunID, 0)
+	provider := string(state.JobProviderGitHubActions)
+	// The attempt budget is run-scoped, not session-scoped: evalAutoRerun's
+	// cap check and dispatch ledger key must track the run's *current*
+	// attempt, so they come from the latest-attempt read (attempt=0). An
+	// exact-attempt budget would let a re-finalized terminal archive for an
+	// older attempt fire a rerun past the run-level cap (GitHub's 409 only
+	// backstops while another attempt is in flight) and collide with a
+	// concurrent rerun's ledger row.
+	latest, err := s.jobs.LookupByExternalRef(ctx, provider, meta.Repo, meta.RunID, 0)
 	if err != nil {
 		if !errors.Is(err, state.ErrJobNotFound) {
 			log.Printf("auto-rerun: %s: JobStore lookup failed: %v; falling back to REST", meta.SessionID, err)
@@ -158,8 +169,19 @@ func (s *Server) jobStoreRunState(ctx context.Context, meta *sessions.Metadata) 
 		return rerunRunState{}, false
 	}
 	out := rerunRunState{RunAttempt: 1}
-	if job.ExternalRef != nil && job.ExternalRef.Attempt > 0 {
-		out.RunAttempt = job.ExternalRef.Attempt
+	if latest.ExternalRef != nil && latest.ExternalRef.Attempt > 0 {
+		out.RunAttempt = latest.ExternalRef.Attempt
+	}
+	// The status/conclusion verdict comes from the session's own attempt row
+	// when known; the latest row also serves as the fallback when the exact
+	// row is absent (sessions archived before run_attempt existed).
+	job := latest
+	if exact := runAttemptLookup(meta); exact > 0 && (latest.ExternalRef == nil || latest.ExternalRef.Attempt != exact) {
+		if exactJob, exactErr := s.jobs.LookupByExternalRef(ctx, provider, meta.Repo, meta.RunID, exact); exactErr == nil {
+			job = exactJob
+		} else if !errors.Is(exactErr, state.ErrJobNotFound) {
+			log.Printf("auto-rerun: %s: JobStore lookup for exact attempt %d failed: %v; using the latest attempt row", meta.SessionID, exact, exactErr)
+		}
 	}
 	switch job.Status {
 	case state.JobStatusSucceeded:
