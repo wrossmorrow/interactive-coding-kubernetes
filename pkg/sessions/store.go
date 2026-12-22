@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 )
 
@@ -56,10 +57,19 @@ func ComposeSession(ctx context.Context, store Store, sessionID string) error {
 	case baseErr == nil:
 		base, err := gunzipAll(compacted)
 		if err != nil {
-			return fmt.Errorf("gunzip compacted base for %s: %w", sessionID, err)
+			// A corrupt base (e.g. an object PUT before the boundary-side gzip
+			// validation existed) must not wedge close/finalize: the terminal
+			// metadata save runs behind this compose, so a hard failure here
+			// would retry forever. Fall back to a parts-only compose — with no
+			// usable base length the shadow filter keeps every part, so no tail
+			// bytes are skipped — and log loudly.
+			log.Printf("WARNING: session %s: compacted base is unreadable (%v); falling back to parts-only compose", sessionID, err)
+			hasBase = false
+			baseLen = 0
+		} else {
+			baseLen = int64(len(base))
+			hasBase = true
 		}
-		baseLen = int64(len(base))
-		hasBase = true
 	case !errors.Is(baseErr, ErrNotFound):
 		return fmt.Errorf("read compacted base for %s: %w", sessionID, baseErr)
 	}

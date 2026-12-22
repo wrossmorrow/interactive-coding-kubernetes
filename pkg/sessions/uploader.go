@@ -232,6 +232,12 @@ func (u *Uploader) RebaseResumedPrefix(ctx context.Context, sessionKey string) e
 		}
 		return fmt.Errorf("read session file %s: %w", st.Path, err)
 	}
+	if len(data) == 0 {
+		// A zero-byte local session file would satisfy "shorter than the
+		// base" and rebase the canonical stream to empty, stranding every
+		// part's bytes. Nothing to rebase: skip.
+		return nil
+	}
 	if int64(len(data)) >= int64(len(base)) {
 		return nil // prefix not shorter than the base: no offset collision
 	}

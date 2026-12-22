@@ -808,3 +808,92 @@ func TestRebaseResumedPrefixListFailureFailsOpen(t *testing.T) {
 		t.Fatalf("compacted base = %q, want the rehydrated prefix %q", gotBase, rewritten)
 	}
 }
+
+// TestComposeSessionCorruptBaseFallsBackToParts pins the availability guard on
+// the terminal archive path: a corrupt compacted.jsonl.gz base (reachable via
+// PUT before gzip validation existed) must not wedge close/finalize. When
+// gunzipAll on an existing base fails, ComposeSession logs and degrades to a
+// parts-only compose (no base in the sources, baseLen=0 so no part is
+// skipped) instead of hard-failing, letting the terminal metadata commit.
+func TestComposeSessionCorruptBaseFallsBackToParts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"note","n":1}` + "\n"
+	if err := store.Put(ctx, CompactedKey(testSessionID), []byte("not gzip at all"), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, PartKey(testSessionID, 0), GzipBytesOrDie(t, line), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	if err := ComposeSession(ctx, store, testSessionID); err != nil {
+		t.Fatalf("ComposeSession with a corrupt base: %v", err)
+	}
+	got, err := store.Get(ctx, CompactedKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := GunzipBytes(got, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(base) != line {
+		t.Fatalf("recomposed base = %q, want the parts-only fold %q", base, line)
+	}
+}
+
+// GzipBytesOrDie is a test helper wrapping GzipBytes.
+func GzipBytesOrDie(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := GzipBytes([]byte(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestRebaseResumedPrefixEmptyLocalFileNoop pins the destructive-edge-case
+// guard on the daemon side: a zero-byte local session file must satisfy
+// neither the rebase path nor any store mutation. Without the len(data)==0
+// guard it would satisfy "shorter than the base" and rebase the canonical
+// stream to an empty prefix, stranding every part's bytes.
+func TestRebaseResumedPrefixEmptyLocalFileNoop(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, CompactedKey(testSessionID), GzipBytesOrDie(t, "hello\n"), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, PartKey(testSessionID, 6), GzipBytesOrDie(t, "tail\n"), PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	path := writeFile(t, t.TempDir(), testSessionID+".jsonl", "")
+	u := NewUploader(store, time.Hour, DefaultMaxPartBytes, nil)
+	if _, err := u.Hydrate(ctx, testSessionID, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.RebaseResumedPrefix(ctx, testSessionID); err != nil {
+		t.Fatal(err)
+	}
+	// The base and the at/above-base part are both untouched.
+	got, err := store.Get(ctx, CompactedKey(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base, _ := GunzipBytes(got, 16<<20); string(base) != "hello\n" {
+		t.Fatalf("base after empty-file rebase = %q, want the original", base)
+	}
+	keys, err := store.List(ctx, PartsPrefix(testSessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 {
+		t.Fatalf("parts after empty-file rebase = %v, want the original part intact", keys)
+	}
+}

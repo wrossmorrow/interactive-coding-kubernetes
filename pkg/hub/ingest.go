@@ -100,6 +100,17 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	if rel == "compacted.jsonl.gz" {
+		// Mirror the metrics.jsonl.gz validation: a corrupt compacted base is
+		// reachable via this PUT and would otherwise wedge close-time
+		// compaction (ComposeSession gunzips the existing base). ComposeSession
+		// degrades to a parts-only compose on a corrupt base, but rejecting
+		// invalid gzip at the boundary keeps the corruption from landing at all.
+		if _, err := sessions.GunzipBytes(body, maxRebaseBaseDecompressed); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid compacted.jsonl.gz: " + err.Error()})
+			return
+		}
+	}
 	key := "sessions/" + id + "/" + rel
 	ct := r.Header.Get("Content-Type")
 	if rel == "metadata.json" {
@@ -437,6 +448,14 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 	base, err := sessions.GunzipBytes(body, maxRebaseBaseDecompressed)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid compacted base gzip: " + err.Error()})
+		return
+	}
+	if len(base) == 0 {
+		// GunzipBytes returns nil, nil for an empty body or a gzip-of-empty
+		// stream. An empty base would make every stored part look shadowed
+		// (off >= 0), so the loop below would write an empty compacted.jsonl.gz
+		// and delete the entire transcript. Reject it instead.
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "empty compacted base"})
 		return
 	}
 	baseLen := int64(len(base))

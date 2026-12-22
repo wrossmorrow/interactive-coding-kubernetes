@@ -234,3 +234,101 @@ func TestInternalRebaseDeleteAllThenError(t *testing.T) {
 		t.Fatalf("compacted base swap did not land: %v", err)
 	}
 }
+
+// TestInternalRebaseRejectsEmptyBase pins the destructive-edge-case guard:
+// GunzipBytes yields nil, nil for an empty body or a gzip-of-empty stream,
+// which would make every stored part look shadowed (off >= 0) — the handler
+// must reject a zero-length decompressed base with 400 and leave the store
+// untouched instead of writing an empty compacted.jsonl.gz and deleting the
+// whole transcript.
+func TestInternalRebaseRejectsEmptyBase(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{Store: store})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-rebase-empty"
+	if err := store.Put(ctx, sessions.CompactedKey(id), gzB(t, "old-base\n"), sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int64{0, 64} {
+		if err := store.Put(ctx, sessions.PartKey(id, off), gzB(t, "p\n"), sessions.PartContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct{ name, body string }{
+		{"gzip of empty", string(gzB(t, ""))},
+		{"empty body", ""},
+	} {
+		resp := postRebase(ts.URL, id, srv.tokens.Issue(id), []byte(tc.body))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: rebase status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+
+	// Store untouched: the original base and every part survive.
+	got, err := store.Get(ctx, sessions.CompactedKey(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base, _ := sessions.GunzipBytes(got, 16<<20); string(base) != "old-base\n" {
+		t.Fatalf("base after rejected rebase = %q, want the original", base)
+	}
+	keys, err := store.List(ctx, sessions.PartsPrefix(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("parts after rejected rebase = %v, want both parts intact", keys)
+	}
+}
+
+// TestInternalPutCompactedBaseGzipValidated pins the PUT-path mirror of the
+// metrics.jsonl.gz validation: a corrupt compacted.jsonl.gz must be rejected
+// with 400 (a daemon-PUT-able corrupt base would otherwise wedge close-time
+// compaction), while a valid gzip base uploads normally.
+func TestInternalPutCompactedBaseGzipValidated(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{Store: store})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-put-compacted"
+	put := func(body []byte) int {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/internal/sessions/"+id+"/objects/compacted.jsonl.gz", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+srv.tokens.Issue(id))
+		req.Header.Set("Content-Type", "application/gzip")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			panic(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := put([]byte("not gzip")); code != http.StatusBadRequest {
+		t.Fatalf("corrupt compacted PUT = %d, want 400", code)
+	}
+	gz := gzB(t, "line one\n")
+	if code := put(gz); code != http.StatusOK {
+		t.Fatalf("valid compacted PUT = %d, want 200", code)
+	}
+	got, err := store.Get(context.Background(), sessions.CompactedKey(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(gz) {
+		t.Fatalf("stored compacted base = %q, want the uploaded gzip", got)
+	}
+}
