@@ -70,6 +70,11 @@ const H = {
   defaultModel: "",
   es: null,            // EventSource for active session
   hubEs: null,         // EventSource for /api/hub/events
+  // Issue #815: read-only issue-drafts panel state for the sessions view.
+  drafts: [],          // the current session's drafts (TaskStore rows or transcript markers)
+  draftId: "",         // draft id selected in the panel ("" = none selected)
+  pendingDraftId: "",  // draft id staged from a "#s/<id>?draft=<task_id>" deep link
+  draftsReady: false,  // the current session's drafts have loaded (guards pending consumption)
 };
 
 const S = {
@@ -896,13 +901,15 @@ function parseViewHash(hash) {
 
 // The shareable params each canonical view hash may carry; formatViewHash
 // omits default-valued (empty) params so "#factory" stays clean and
-// "#factory?state=open&q=ci" carries only the non-defaults. Sessions owns no
-// params — a selected session lives in the "#s/<id>" deep-link form.
+// "#factory?state=open&q=ci" carries only the non-defaults. Sessions' only
+// param is the issue-drafts deep link (issue #815): "#s/<id>?draft=<task_id>"
+// selects one draft row in the sessions view's drafts panel; a selected
+// session otherwise lives in the "#s/<id>" deep-link form.
 const VIEW_HASH_PARAMS = {
   [VIEWS.FACTORY]: ["repo", "state", "sort", "q"],
   [VIEWS.FLOW]: ["repo", "win", "sort"],
   [VIEWS.METRICS]: ["repo", "win"],
-  [VIEWS.SESSIONS]: [],
+  [VIEWS.SESSIONS]: ["draft"],
 };
 
 // Per-view param defaults (issue #757): formatViewHash omits params whose
@@ -949,7 +956,8 @@ function syncViewHash(view, params) {
 // applyViewFilterParams (issue #757): dispatch a same-view hashchange's query
 // params to the owning view's filter applier. The arrow wrappers resolve at
 // call time, after all classic scripts (board.js/flow.js/metrics.js) have
-// evaluated; views without an entry (sessions) carry no filter params.
+// evaluated; sessions carries no filter applier — its "draft" param
+// (issue #815) is consumed by the #s/<id> router path below, not a filter.
 const VIEW_FILTER_APPLIERS = {
   [VIEWS.FACTORY]: (params) => applyFactoryHashParams(params),
   [VIEWS.FLOW]: (params) => applyFlowHashParams(params),
@@ -1203,7 +1211,15 @@ function handleAppHashChange() {
   // URL names another. selectSession() with claim===null bumps restoreClaim,
   // so an in-flight restoreInitialSession() cannot overwrite the hash-named
   // session, and any later explicit click still supersedes this one.
-  if (parsed.sessionId && parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
+  if (parsed.sessionId) {
+    // Issue #815: stage the drafts deep-link param before any reselection —
+    // selectSession rewrites the hash and consumes the staged id once the
+    // panel's drafts have loaded; for the already-selected session the panel
+    // consumes it right away (a no-op until draftsReady).
+    H.pendingDraftId = String(parsed.params.draft || "");
+    if (parsed.sessionId !== H.currentId) void selectSession(parsed.sessionId);
+    else applyDraftSelection();
+  }
   // A hashchange landing on this view with query params (Back/Forward between
   // filter states, an edited URL, or a cross-view deep link like
   // "#flow?win=10") re-applies the params to the view's filter state (issue
@@ -1278,9 +1294,17 @@ async function selectSession(id, force = false, claim = null) {
   // A genuine session switch drops the open-cell memory (bare ids are only
   // unique per session); re-selecting the same session keeps it, so
   // same-session transcript rebuilds still preserve open state.
-  if (H.currentId !== id) { openCellKeys.clear(); liveToolCache.clear(); } // issue #771: same per-session scoping as openCellKeys
+  if (H.currentId !== id) {
+    openCellKeys.clear(); liveToolCache.clear(); // issue #771: same per-session scoping as openCellKeys
+    // Issue #815: drafts belong to the previous session — drop the panel rows
+    // so a late load can never paint them over the new selection.
+    H.drafts = []; H.draftId = ""; H.draftsReady = false;
+  }
   H.currentId = id;
-  location.hash = "s/" + id;
+  // Issue #815: preserve a staged "#s/<id>?draft=<task_id>" deep-link param
+  // across the hash rewrite so the URL stays shareable while the panel's
+  // drafts load; the panel resolves/clears it via applyDraftSelection().
+  location.hash = "s/" + id + (H.pendingDraftId ? "?draft=" + encodeURIComponent(H.pendingDraftId) : "");
   S.state = null; S.stats = null; S.info = {}; S.dialogs = []; S.ext.status.clear();
   auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
   setStreaming(false);
@@ -1290,6 +1314,11 @@ async function selectSession(id, force = false, claim = null) {
   const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
   if (!r.ok) {
     notice("error", "Session not found");
+    // Issue #815: the deep link names a session we could not load — drop the
+    // staged draft (no panel can resolve it) and hide any stale rows.
+    H.pendingDraftId = "";
+    H.drafts = []; H.draftId = "";
+    renderDraftsPanel();
     return;
   }
   const meta = await r.json();
@@ -1328,6 +1357,199 @@ async function selectSession(id, force = false, claim = null) {
   if (isLiveSession(meta) && currentView() === VIEWS.SESSIONS) startMetricsPolling();
   else paintMetricsChip();
   paintFooter();
+  // Issue #815: load the drafts panel (TaskStore rows or transcript markers)
+  // and consume any staged draft deep link once the rows have loaded.
+  void refreshDraftsPanel();
+}
+
+// ---------------------------------------------------------------- issue drafts panel (issue #815)
+
+// Issue #815: read-only issue-drafts panel for the sessions view. Drafts
+// originate in planner sessions: TaskStore rows (create_draft / update_draft /
+// list_drafts / abandon_draft MCP tools, issue #699) first, falling back to
+// the transcript's marked <!-- BEGIN issue-draft --> blocks for zero-task
+// (legacy) sessions. The panel is display-only — the edit/submit flows stay
+// on their board-card and topbar paths — and every task-backed draft is
+// deep-linkable via "#s/<session_id>?draft=<task_id>".
+
+// panelDraftFromTask maps a GET /api/sessions/{id}/tasks row (state.Task
+// JSON) onto the panel row shape, including the lifted external dependency
+// lines that taskToDraft (the Submit modal's shape) does not carry.
+function panelDraftFromTask(task) {
+  const t = task || {};
+  return {
+    id: String(t.id || ""),
+    taskId: String(t.id || ""),
+    title: String(t.title || ""),
+    body: String(t.body || ""),
+    status: String(t.status || "draft"),
+    externalRef: t.external_ref || null,
+    dependsOnTaskIds: Array.isArray(t.depends_on_task_ids) ? t.depends_on_task_ids.map(String).filter(Boolean) : [],
+    externalDependsOn: Array.isArray(t.external_depends_on) ? t.external_depends_on.map(String).filter(Boolean) : [],
+  };
+}
+
+// loadSessionDrafts resolves the panel's draft list for one session: the
+// planner's cached TaskStore rows (the same TTL-cached
+// GET /api/sessions/{id}/tasks read the board chips use, issue #734) when
+// non-empty, else the transcript marked-block fallback. Sessions of other
+// kinds never originate drafts, so the panel skips the reads for them. [] on
+// any failure (fail-closed, read-only surface).
+async function loadSessionDrafts(sessionId) {
+  const sid = String(sessionId || "");
+  if (!sid) return [];
+  const meta = H.sessions.get(sid);
+  if (String((meta && meta.session_kind) || "") !== "planner") return [];
+  try {
+    let rows = null;
+    if (typeof fetchTaskSummaries === "function") rows = await fetchTaskSummaries(sid);
+    if (Array.isArray(rows) && rows.length) return rows.map(panelDraftFromTask);
+    // Zero-task session: transcript draft-marker fallback (same parse the
+    // Submit modal uses for legacy sessions).
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/transcript`);
+    if (!r.ok) return [];
+    const data = await r.json();
+    const msgs = data && Array.isArray(data.messages) ? data.messages : [];
+    return typeof extractIssueDrafts === "function" ? extractIssueDrafts(msgs) : [];
+  } catch (_) { return []; }
+}
+
+// resolveDraftSelection (pure, issue #815): the draft id a deep link selects.
+// A known id selects it; a stale/unknown id degrades to the first draft (no
+// error toast); no requested id selects nothing.
+function resolveDraftSelection(drafts, wantId) {
+  const list = Array.isArray(drafts) ? drafts : [];
+  if (!list.length) return "";
+  const want = String(wantId || "");
+  if (!want) return "";
+  for (const d of list) if (String(d.id || "") === want) return want;
+  return String(list[0].id || "");
+}
+
+// draftDependsLabels: a draft's "Depends on" targets — the hub-lifted
+// external lines first, then native dependency task ids resolved to their
+// panel titles (falling back to the raw id for out-of-panel tasks).
+function draftDependsLabels(draft, byId) {
+  const d = draft || {};
+  const out = [];
+  for (const dep of d.externalDependsOn || []) out.push(String(dep));
+  for (const id of d.dependsOnTaskIds || []) {
+    const dep = byId.get(String(id));
+    out.push((dep && (dep.title || String(id))) || String(id));
+  }
+  return out;
+}
+
+// draftExternalRef maps a panel draft's external_ref onto the submitted
+// link: { url, label } when it has a URL, else null (unsubmitted drafts and
+// refs without a URL are not linkable). board.js's taskChipRefLabel supplies
+// the "issue #N, PR #M" wording.
+function draftExternalRef(draft) {
+  const ref = draft && draft.externalRef;
+  if (!ref || !ref.url) return null;
+  const label = typeof taskChipRefLabel === "function" ? taskChipRefLabel({ external_ref: ref }) : "";
+  return { url: String(ref.url), label: label || String(ref.url) };
+}
+
+// renderDraftsPanel repaints #drafts-panel from H.drafts: one row per draft
+// (title, taskchip status, Depends-on line, full sanitized body via
+// renderMarkdown). Abandoned rows render dimmed; the selected row (H.draftId)
+// gets the accent edge; submitted rows link to the created issue/PR. With no
+// drafts the panel hides. scrollToSelected scrolls the selected row into
+// view (deep-link/click paths only — SSE-driven repaints must not jump).
+function renderDraftsPanel(scrollToSelected = false) {
+  const panel = $("#drafts-panel");
+  const list = $("#drafts-list");
+  if (!panel || !list) return;
+  list.textContent = "";
+  const drafts = (Array.isArray(H.drafts) ? H.drafts : []).filter((d) => d && (d.title || d.body));
+  if (!drafts.length) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const byId = new Map();
+  for (const d of drafts) if (d.id) byId.set(String(d.id), d);
+  for (const d of drafts) {
+    const abandoned = String(d.status || "") === "abandoned";
+    const selected = !!d.id && d.id === H.draftId;
+    const row = el("article", "draft-row" + (abandoned ? " abandoned" : "") + (selected ? " selected" : ""));
+    if (d.id) row.setAttribute("data-draft-id", String(d.id));
+    const head = el("div", "draft-row-head");
+    head.append(el("span", "draft-title", d.title || "(untitled draft)"));
+    // Task-backed rows reuse the board's taskchip status pill (issue #734).
+    if (d.taskId && typeof makeTaskStatusChip === "function") {
+      head.append(makeTaskStatusChip({ status: d.status, external_ref: d.externalRef }));
+    }
+    const ref = draftExternalRef(d);
+    if (ref) {
+      const a = el("a", "draft-ref", ref.label);
+      a.href = ref.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      head.append(a);
+    }
+    row.append(head);
+    const deps = draftDependsLabels(d, byId);
+    if (deps.length) row.append(el("div", "draft-deps", "Depends on: " + deps.join(", ")));
+    const bodyEl = el("div", "draft-body");
+    renderMarkdown(bodyEl, d.body || "");
+    row.append(bodyEl);
+    row.onclick = () => selectDraft(String(d.id || ""));
+    list.append(row);
+  }
+  if (scrollToSelected && H.draftId) {
+    for (const c of list.children || []) {
+      if (c && typeof c.getAttribute === "function" && c.getAttribute("data-draft-id") === H.draftId) {
+        // Fake-DOM harnesses (ui/app.test.mjs) have no scrollIntoView.
+        if (typeof c.scrollIntoView === "function") c.scrollIntoView({ block: "start" });
+        break;
+      }
+    }
+  }
+}
+
+// selectDraft: an in-app panel selection — highlight the row and mirror the
+// selection into the URL via replaceState (selection churn must not spam the
+// Back stack), so the current draft is copy-shareable as
+// "#s/<id>?draft=<task_id>".
+function selectDraft(draftId) {
+  const id = String(draftId || "");
+  if (!id) return;
+  const found = (Array.isArray(H.drafts) ? H.drafts : []).some((d) => String(d.id || "") === id);
+  if (!found) return;
+  H.pendingDraftId = "";
+  H.draftId = id;
+  renderDraftsPanel(true);
+  if (H.currentId) {
+    try {
+      history.replaceState(null, "", "#s/" + H.currentId + "?draft=" + encodeURIComponent(id));
+    } catch (_) { /* URL mirroring is best-effort */ }
+  }
+}
+
+// applyDraftSelection resolves the staged deep-link draft (if any) against
+// the loaded panel rows and repaints. A no-op until the session's drafts have
+// loaded (draftsReady), so the staged id survives selectSession's own hash
+// rewrite and any intermediate hashchange.
+function applyDraftSelection() {
+  if (!H.draftsReady) return;
+  const want = String(H.pendingDraftId || "");
+  H.pendingDraftId = "";
+  H.draftId = resolveDraftSelection(H.drafts, want);
+  renderDraftsPanel(true);
+}
+
+// refreshDraftsPanel loads the current session's drafts (planner sessions
+// only — see loadSessionDrafts) and consumes any staged deep-link draft.
+async function refreshDraftsPanel() {
+  const id = H.currentId;
+  if (!id) return;
+  H.draftsReady = false;
+  const drafts = await loadSessionDrafts(id);
+  // The user may have switched sessions while the load was in flight; a
+  // stale response must not paint the panel for the new selection.
+  if (H.currentId !== id) return;
+  H.drafts = Array.isArray(drafts) ? drafts : [];
+  H.draftsReady = true;
+  applyDraftSelection();
 }
 
 // terminalOutcome(s) renders a session's archive-reported terminal outcome
@@ -2492,8 +2714,13 @@ let restoreClaim = 0;
 async function restoreInitialSession() {
   if (H.currentId) return;
   const claim = ++restoreClaim;
-  const hashId = parseViewHash(location.hash).sessionId || "";
+  const parsed = parseViewHash(location.hash);
+  const hashId = parsed.sessionId || "";
   if (hashId && H.sessions.has(hashId)) {
+    // Issue #815: a "#s/<id>?draft=<task_id>" boot deep link stages the draft
+    // so selectSession's hash rewrite preserves it and the panel selects it
+    // once the rows have loaded.
+    H.pendingDraftId = String(parsed.params.draft || "");
     await selectSession(hashId, true, claim);
     return;
   }

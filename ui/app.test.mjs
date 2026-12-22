@@ -286,6 +286,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
     "#view-menu", "#egress-modal", "#tb-egress",
     "#tb-events", "#k8s-events-modal", "#provision-events", "#deploy-modal",
+    "#drafts-panel",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -7692,22 +7693,127 @@ test("live planner session does not call /api/flush during topbar probes or sess
   });
   await waitFor(() => findButtonByText(env.element("#tb-actions"), "Issue drafts (2)"), { what: "topbar issue drafts (2) label" });
 
+  // Let the issue #815 drafts-panel boot probe settle before measuring: the
+  // panel runs its own passive transcript probe for zero-task sessions.
+  await new Promise((r) => setTimeout(r, 80));
+  const flushCalls = () => env.calls.filter((c) => c.url === "/s/sess_1/api/flush" && c.method === "POST");
+  const transcriptCalls = () => env.calls.filter((c) => c.url === "/api/sessions/sess_1/transcript");
+  const transcriptsAtRest = transcriptCalls().length;
+  assert.ok(transcriptsAtRest >= 1, "boot probes the draft sources at least once");
+
   // Simulate repeated session_updated SSE events with the same updated_at:
   // neither /api/flush nor extra /transcript probes should fire.
   env.fireHubEvent({ type: "session_updated", session: { ...livePlannerMeta } });
   env.fireHubEvent({ type: "session_updated", session: { ...livePlannerMeta } });
   await new Promise((r) => setTimeout(r, 80));
 
-  const flushCalls = () => env.calls.filter((c) => c.url === "/s/sess_1/api/flush" && c.method === "POST");
-  const transcriptCalls = () => env.calls.filter((c) => c.url === "/api/sessions/sess_1/transcript");
   assert.equal(flushCalls().length, 0, "passive topbar probes and session_updated repaints must never call /api/flush");
-  assert.equal(transcriptCalls().length, 1, "same updated_at reuses cached draft count without re-fetching transcript");
+  assert.equal(transcriptCalls().length, transcriptsAtRest, "same updated_at reuses cached draft count without re-fetching transcript");
 
   // Explicit click on the topbar button flushes once before reading the transcript.
   findButtonByText(env.element("#tb-actions"), "Issue drafts (2)").click();
   await waitFor(() => env.element("#issue-modal").hidden === false && env.element("#im-title").value === "First draft", { what: "issue modal opened from topbar" });
   assert.equal(flushCalls().length, 1, "explicit click flushes the live session once");
-  assert.equal(transcriptCalls().length, 2, "explicit click fetches fresh transcript after flush");
+  assert.equal(transcriptCalls().length, transcriptsAtRest + 1, "explicit click fetches fresh transcript after flush");
+});
+
+// ── read-only issue-drafts panel (issue #815) ──
+
+test("sessions hash carries the issue-draft deep-link param (issue #815)", () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const r = JSON.parse(vm.runInContext(`JSON.stringify({
+    params: VIEW_HASH_PARAMS[VIEWS.SESSIONS],
+    fmt: formatViewHash(VIEWS.SESSIONS, { draft: "t1" }),
+    fmtDefault: formatViewHash(VIEWS.SESSIONS, {}),
+    parsed: parseViewHash("#s/sess_1?draft=t1").params,
+    parsedPlain: parseViewHash("#s/sess_1").params,
+  })`, env.context));
+  assert.deepEqual(r.params, ["draft"], "sessions' only hash param is the drafts deep link");
+  assert.equal(r.fmt, "sessions?draft=t1", "canonical sessions hash with a staged draft");
+  assert.equal(r.fmtDefault, "sessions", "the empty draft default is omitted");
+  assert.equal(r.parsed.draft, "t1", "#s/<id>?draft=<task_id> parses the draft param");
+  assert.deepEqual(r.parsedPlain, {}, "#s/<id> carries no params");
+});
+
+test("sessions view renders the read-only issue-drafts panel from TaskStore rows (issue #815)", async () => {
+  const tasks = [
+    { id: "t1", title: "Wire the chip", body: "## Problem\nFirst problem.", status: "draft",
+      external_depends_on: ["Ship the store"], depends_on_task_ids: [] },
+    { id: "t2", title: "Filed issue", body: "Second body.", status: "submitted",
+      external_ref: { provider: "github", number: 7, url: "https://github.com/owner/repo/issues/7" },
+      external_depends_on: ["Wire the chip"], depends_on_task_ids: ["t1"] },
+    { id: "t3", title: "Dropped", body: "Third body.", status: "abandoned", external_ref: null },
+  ];
+  const env = await bootApp({ plannerTasks: tasks, metaOverride: { session_kind: "planner", repo: "owner/repo" } });
+  const panel = env.element("#drafts-panel");
+  const list = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(list, "draft-row").length === 3, { what: "three draft rows" });
+  assert.equal(panel.hidden, false, "panel visible for a planner session with drafts");
+  const text = textTree(list);
+  assert.ok(text.includes("Wire the chip") && text.includes("First problem."), "title + full body rendered");
+  assert.ok(text.includes("draft") && text.includes("submitted") && text.includes("abandoned"), "taskchip status labels");
+  assert.ok(text.includes("Depends on: Ship the store"), "external depends line rendered verbatim");
+  assert.ok(text.includes("Depends on: Wire the chip"), "native dependency id resolved to the panel title");
+  const abandoned = findChildrenByClass(list, "draft-row").filter((r) => (r.className || "").split(/\s+/).includes("abandoned"));
+  assert.equal(abandoned.length, 1, "exactly one dimmed row");
+  assert.ok(textTree(abandoned[0]).includes("Dropped"), "the abandoned draft is the dimmed row");
+  const refs = findChildrenByClass(list, "draft-ref");
+  assert.equal(refs.length, 1, "only the submitted draft links out");
+  assert.equal(refs[0].href, "https://github.com/owner/repo/issues/7", "submitted row links to the created issue");
+  assert.ok(textTree(list).includes("issue #7"), "link label carries the issue number");
+  // Read-only: the panel adds no edit/submit affordance.
+  assert.equal(findButtonByText(list, "Submit"), null, "no submit affordance in the panel");
+  // No transcript probe: task rows are the source of truth here.
+  assert.equal(env.calls.filter((c) => c.url.endsWith("/transcript")).length, 0, "task-backed panel never probes the transcript");
+});
+
+test("sessions view drafts panel hides for zero-draft sessions (issue #815)", async () => {
+  const env = await bootApp({ plannerTasks: "404" });
+  await waitFor(() => vm.runInContext("H.draftsReady === true", env.context), { what: "draft load to settle" });
+  assert.equal(env.element("#drafts-panel").hidden, true, "panel hidden with no drafts");
+});
+
+test("#s/<id>?draft=<task_id> deep link selects the draft; an in-app click mirrors the URL (issue #815)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const env = await bootApp({ hash: "#s/sess_1?draft=t2", plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  const panel = env.element("#drafts-list");
+  await waitFor(() => findChildrenByClass(panel, "selected").length === 1, { what: "a selected draft row" });
+  assert.equal(vm.runInContext("H.draftId", env.context), "t2", "the deep-linked draft is selected");
+  assert.ok(textTree(findChildrenByClass(panel, "selected")[0]).includes("Second"), "the selected row is the linked draft");
+  assert.equal(vm.runInContext("H.pendingDraftId", env.context), "", "the staged deep link is consumed once resolved");
+  // In-app selection mirrors the selection into the URL without pushing a
+  // history entry (replaceState only).
+  const pushesBefore = env.historyPushes.length;
+  findChildrenByClass(panel, "draft-row")[0].click();
+  assert.equal(vm.runInContext("H.draftId", env.context), "t1", "clicking a row selects it");
+  assert.ok(env.historyReplaces.some((h) => h === "#s/sess_1?draft=t1"), `the URL mirrors the selection: ${JSON.stringify(env.historyReplaces)}`);
+  assert.equal(env.historyPushes.length, pushesBefore, "selection churn adds no history entries");
+});
+
+test("a stale draft id degrades to the first draft with no error toast (issue #815)", async () => {
+  const tasks = [{ id: "t1", title: "Only", body: "b", status: "draft" }];
+  const env = await bootApp({ hash: "#s/sess_1?draft=gone", plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  await waitFor(() => findChildrenByClass(env.element("#drafts-list"), "selected").length === 1, { what: "a selected draft row" });
+  assert.equal(vm.runInContext("H.draftId", env.context), "t1", "an unknown draft id falls back to the first draft");
+  assert.ok(!env.calls.some((c) => c.url.includes("error")), "no error surface for a stale deep link");
+});
+
+test("hash-driven draft deep links on an already-selected session select the draft (issue #815)", async () => {
+  const tasks = [
+    { id: "t1", title: "First", body: "b1", status: "draft" },
+    { id: "t2", title: "Second", body: "b2", status: "draft" },
+  ];
+  const env = await bootApp({ plannerTasks: tasks, metaOverride: { session_kind: "planner" } });
+  await waitFor(() => vm.runInContext("H.draftsReady === true", env.context), { what: "drafts to load" });
+  assert.equal(vm.runInContext("H.draftId", env.context), "", "no selection without a deep link");
+  env.location.hash = "#s/sess_1?draft=t2";
+  env.fireHashChange();
+  await waitFor(() => vm.runInContext("H.draftId === 't2'", env.context), { what: "hash-driven selection" });
+  assert.equal(env.element("#tb-title").textContent, env.meta.session_name, "same-session selection keeps the session");
 });
 
 test("board render with multiple planner cards issues zero flush/transcript probes for card sessions", async () => {
