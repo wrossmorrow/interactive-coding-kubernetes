@@ -194,6 +194,15 @@ type PRLifecycleEvent struct {
 	ChangedFiles int    `json:"changed_files,omitempty"`
 	Additions    int    `json:"additions,omitempty"`
 	Deletions    int    `json:"deletions,omitempty"`
+	// Automerge is the merge-gate verdict for this PR at publish time
+	// (issue #785): "eligible", "blocked", or "unknown" (the verdict
+	// inputs — policy, file list, PR record — are not cached yet; the
+	// notifier renders no chip for unknown). See automergeVerdict.
+	Automerge string `json:"automerge,omitempty"`
+	// AutomergeReason is the human-readable blocked cause (missing
+	// opt-in label / blocked-path glob / over max_changed_files / over
+	// max_changed_lines). Set only when Automerge == "blocked".
+	AutomergeReason string `json:"automerge_reason,omitempty"`
 }
 
 // IssueInfo is the subset of GitHub's issues response used by the board.

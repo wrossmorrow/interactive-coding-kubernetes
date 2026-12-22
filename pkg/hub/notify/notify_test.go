@@ -1816,6 +1816,98 @@ func TestPRCompactLinesWithDiffStats(t *testing.T) {
 	}
 }
 
+// TestPRCompactLinesAutomergeChip pins the issue #785 target format: the
+// merge-gate verdict chip on the compact PR lines — "\u2014 automerge"
+// when eligible, "\u2014 no automerge (reason)" when blocked — and the
+// "unknown" verdict (verdict inputs not cached at publish time) rendering
+// no chip at all.
+func TestPRCompactLinesAutomergeChip(t *testing.T) {
+	log := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, log, ts.URL, "pr_opened,pr_review,pr_merged")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	openedPayload, _ := json.Marshal(map[string]any{
+		"repo":          "o/r",
+		"pr_number":     781,
+		"title":         "Automerge chip",
+		"html_url":      "https://github.com/o/r/pull/781",
+		"action":        "opened",
+		"changed_files": 10,
+		"additions":     1151,
+		"deletions":     13,
+		"automerge":     "eligible",
+	})
+	blockedPayload, _ := json.Marshal(map[string]any{
+		"repo":             "o/r",
+		"pr_number":        781,
+		"title":            "Automerge chip",
+		"html_url":         "https://github.com/o/r/pull/781",
+		"action":           "approved",
+		"reviewer":         "alice",
+		"automerge":        "blocked",
+		"automerge_reason": "blocked path: .github/**",
+	})
+	unknownPayload, _ := json.Marshal(map[string]any{
+		"repo":          "o/r",
+		"pr_number":     781,
+		"title":         "Automerge chip",
+		"html_url":      "https://github.com/o/r/pull/781",
+		"action":        "merged",
+		"changed_files": 10,
+		"additions":     1151,
+		"deletions":     13,
+		"automerge":     "unknown",
+	})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_opened", Repo: "o/r", Payload: openedPayload})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_review", Repo: "o/r", Payload: blockedPayload})
+	mustPublish(t, ctx, log, events.Event{Type: "pr_merged", Repo: "o/r", Payload: unknownPayload})
+
+	bodies := rec.waitForPosts(t, 3)
+	wantOpened := "*PR opened:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 10 files, +1151/\u221213 \u2014 automerge"
+	wantReview := "*PR approved:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 by @alice \u2014 no automerge (blocked path: .github/**)"
+	wantMerged := "*PR merged:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 10 files, +1151/\u221213"
+	if got := lastBodyText(t, bodies[0]); got != wantOpened {
+		t.Errorf("pr_opened line = %q, want %q", got, wantOpened)
+	}
+	if got := lastBodyText(t, bodies[1]); got != wantReview {
+		t.Errorf("pr_review line = %q, want %q", got, wantReview)
+	}
+	if got := lastBodyText(t, bodies[2]); got != wantMerged {
+		t.Errorf("pr_merged line (unknown verdict) = %q, want %q (no chip)", got, wantMerged)
+	}
+}
+
+// TestPRAutomergeChip pins the chip renderer directly: the blocked reason
+// is escaped and capped like the other dynamic segments, an empty reason
+// degrades to the bare "no automerge" chip, and any non-eligible/blocked
+// value ("unknown", empty) renders nothing.
+func TestPRAutomergeChip(t *testing.T) {
+	t.Parallel()
+	if got, want := prAutomergeChip(fields{automerge: "eligible"}), "\u2014 automerge"; got != want {
+		t.Errorf("eligible chip = %q, want %q", got, want)
+	}
+	blocked := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: .github/**"})
+	if want := "\u2014 no automerge (blocked path: .github/**)"; blocked != want {
+		t.Errorf("blocked chip = %q, want %q", blocked, want)
+	}
+	if got, want := prAutomergeChip(fields{automerge: "blocked"}), "\u2014 no automerge"; got != want {
+		t.Errorf("blocked-no-reason chip = %q, want %q", got, want)
+	}
+	escaped := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: <b>a&b>"})
+	if want := "\u2014 no automerge (blocked path: &lt;b&gt;a&amp;b&gt;)"; escaped != want {
+		t.Errorf("escaped blocked chip = %q, want %q", escaped, want)
+	}
+	if got := prAutomergeChip(fields{automerge: "unknown", automergeReason: "blocked path: .github/**"}); got != "" {
+		t.Errorf("unknown chip = %q, want empty", got)
+	}
+	if got := prAutomergeChip(fields{}); got != "" {
+		t.Errorf("absent-verdict chip = %q, want empty", got)
+	}
+}
+
 // TestPRDedupIsolation: two different PRs in the same repo both notify
 // (dedup identity carries the PR number), while a repeat of the same PR's
 // opened event is suppressed within the cooldown.
