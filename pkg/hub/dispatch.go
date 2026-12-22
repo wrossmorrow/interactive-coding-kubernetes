@@ -112,6 +112,21 @@ func (s *Server) handleInternalDispatchClose(w http.ResponseWriter, r *http.Requ
 	s.handleCloseSession(w, r)
 }
 
+// handleInternalDispatchPause pauses a session through the dispatch surface
+// (issue #776): it delegates to the handlePauseSession core, so the Slack
+// in-thread !pause command can park a /plan session from inside its thread.
+// Same failure contract as the public pause route: 404 unknown session, 502
+// live-daemon pause failure, 503 when no Spawner is wired for this replica
+// (role=web). Already-paused sessions are safe: the pause core only posts to
+// the daemon when the endpoint is live, and the daemon/pod shutdown is
+// idempotent.
+func (s *Server) handleInternalDispatchPause(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternalDispatch(w, r) {
+		return
+	}
+	s.handlePauseSession(w, r)
+}
+
 // handleInternalDispatchDrafts returns the latest planner drafts for a session
 // so a storeless ingestor replica can drive the Slack intent router through
 // the web tier (which owns the object store and Spawner).
@@ -419,7 +434,7 @@ func dispatchPathID(path string) string {
 	switch {
 	case len(segs) == 4 && segs[0] == "internal" && segs[1] == "sessions":
 		switch segs[3] {
-		case "prompt", "rejoin", "close", "drafts", "submit-drafts", "tasks":
+		case "prompt", "rejoin", "close", "pause", "drafts", "submit-drafts", "tasks":
 			return segs[2]
 		}
 	case len(segs) == 5 && segs[0] == "internal" && segs[1] == "sessions" && segs[4] == "submit":
@@ -578,6 +593,32 @@ func (c *DispatchClient) CloseSession(ctx context.Context, id string) error {
 	if c.base == "" {
 		rec := c.runInProcess(ctx, path, nil, func(rec *dispatchRecorder, req *http.Request) {
 			c.srv.handleCloseSession(rec, req)
+		})
+		if rec.Code >= 200 && rec.Code < 300 {
+			return nil
+		}
+		return dispatchErrorFrom(rec.Code, rec.Body.Bytes())
+	}
+	status, respBody, err := c.do(ctx, path, nil)
+	if err != nil {
+		return err
+	}
+	if status >= 200 && status < 300 {
+		return nil
+	}
+	return dispatchErrorFrom(status, respBody)
+}
+
+// PauseSession pauses a session through the dispatch surface (issue #776):
+// a nil error means the session is paused (the pause core is idempotent for
+// already-paused sessions); a *DispatchError carries the HTTP status (404
+// unknown session, 502 live-daemon pause failure, 503 no Spawner on this
+// replica).
+func (c *DispatchClient) PauseSession(ctx context.Context, id string) error {
+	path := "/internal/sessions/" + url.PathEscape(id) + "/pause"
+	if c.base == "" {
+		rec := c.runInProcess(ctx, path, nil, func(rec *dispatchRecorder, req *http.Request) {
+			c.srv.handlePauseSession(rec, req)
 		})
 		if rec.Code >= 200 && rec.Code < 300 {
 			return nil

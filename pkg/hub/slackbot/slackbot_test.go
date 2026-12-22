@@ -35,6 +35,8 @@ type fakeDispatch struct {
 	promptErrs  []error // consumed in order; the last entry repeats
 	resumeErrs  []error // consumed in order; the last entry repeats
 	closeErrs   []error // consumed in order; the last entry repeats
+	pauses      []string
+	pauseErrs   []error // consumed in order; the last entry repeats
 	nextSession string
 }
 
@@ -97,6 +99,20 @@ func (f *fakeDispatch) CloseSession(_ context.Context, id string) error {
 	return err
 }
 
+func (f *fakeDispatch) PauseSession(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pauses = append(f.pauses, id)
+	if len(f.pauseErrs) == 0 {
+		return nil
+	}
+	err := f.pauseErrs[0]
+	if len(f.pauseErrs) > 1 {
+		f.pauseErrs = f.pauseErrs[1:]
+	}
+	return err
+}
+
 func (f *fakeDispatch) snapshot() ([]hub.DispatchCreateRequest, []promptCall) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -107,6 +123,12 @@ func (f *fakeDispatch) closedSnapshot() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.closes...)
+}
+
+func (f *fakeDispatch) pausedSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.pauses...)
 }
 
 type fakeTokens struct {
@@ -2737,5 +2759,203 @@ func TestBangCloseishForwardsAsPrompt(t *testing.T) {
 	})
 	if got := d.closedSnapshot(); len(got) != 0 {
 		t.Fatalf("!closey closed sessions: %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// in-thread !pause session pause (issue #776)
+// ---------------------------------------------------------------------------
+
+// TestBangCommandPauseTokenMatch: "!pause" is the exact command token;
+// "!pausey" and other lookalikes are plain planner prompts.
+func TestBangCommandPauseTokenMatch(t *testing.T) {
+	for _, tc := range []struct {
+		text, action, rest string
+		ok                 bool
+	}{
+		{"!pause", "pause", "", true},
+		{"  !pause  ", "pause", "", true},
+		{"!pause now", "pause", "now", true},
+		{"!pausey", "", "", false},
+	} {
+		action, rest, ok := bangCommand(tc.text)
+		if action != tc.action || rest != tc.rest || ok != tc.ok {
+			t.Fatalf("bangCommand(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.text, action, rest, ok, tc.action, tc.rest, tc.ok)
+		}
+	}
+}
+
+// TestBangPausePausesSessionAndReplies: "!pause" in a session-keyed /plan
+// thread pauses the linked session through the dispatch surface and posts
+// the confirmation with the session deep link and resume hint in-thread.
+func TestBangPausePausesSessionAndReplies(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
+	d := &fakeDispatch{}
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1", func(c *Config) {
+		c.PublicURL = "https://hub.example"
+		c.AutoResume = true
+	})
+	drive(t, l, "events_api", "e-pause", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "333.444", TS: "333.445", Text: "!pause",
+	}))
+	waitFor(t, "pause dispatch", func() bool {
+		return len(d.pausedSnapshot()) == 1 && d.pausedSnapshot()[0] == "sess-9"
+	})
+	waitFor(t, "confirmation reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "333.444" && strings.Contains(p.Text, "Paused the session") &&
+				strings.Contains(p.Text, "https://hub.example/#s/sess-9") &&
+				strings.Contains(p.Text, "reply here later and I'll resume it") {
+				return true
+			}
+		}
+		return false
+	})
+	// The command never forwards as a planner prompt.
+	if _, prompts := d.snapshot(); len(prompts) != 0 {
+		t.Fatalf("!pause produced prompts: %v", prompts)
+	}
+}
+
+// TestBangPauseResumeLinkWordingWhenAutoResumeOff: with auto-resume off the
+// confirmation offers the resume link instead of promising an auto-resume.
+func TestBangPauseResumeLinkWordingWhenAutoResumeOff(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "444.555")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-pause-norez", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "444.555", TS: "444.556", Text: "!pause",
+	}))
+	waitFor(t, "confirmation reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "444.555" && strings.Contains(p.Text, "Paused the session") &&
+				strings.Contains(p.Text, "reply here later for the resume link") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestBangPauseReportsFailures: a dispatch pause error (e.g. unknown
+// session 404) is surfaced in-thread instead of the success confirmation.
+func TestBangPauseReportsFailures(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-9", "C1", "777.888")
+	d := &fakeDispatch{pauseErrs: []error{&hub.DispatchError{Status: http.StatusNotFound, Message: "session not found"}}}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-pause-err", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "777.888", TS: "777.889", Text: "!pause",
+	}))
+	waitFor(t, "pause error reply in thread", func() bool {
+		for _, p := range slack.snapshot() {
+			if p.ThreadTS == "777.888" && strings.Contains(p.Text, "could not pause the session") &&
+				strings.Contains(p.Text, "session not found") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestBangPauseErrorPaths: pr:/issue:/repo#N-keyed and uncorrelated threads
+// land as in-thread usage replies without any pause dispatch.
+func TestBangPauseErrorPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, threadKey, wantErr string
+	}{
+		{"pr-keyed thread", "pr:o/r#8", "only works inside a /plan session thread"},
+		{"issue-keyed thread", "issue:o/r#7", "only works inside a /plan session thread"},
+		{"uncorrelated thread", "", "usage: !pause"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slack := &slackFake{}
+			srv := newFakeServer(t, slack)
+			th := newMemThreads()
+			if tc.threadKey != "" {
+				_ = th.Put(context.Background(), tc.threadKey, "C1", "555.666")
+			}
+			d := &fakeDispatch{}
+			l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+			drive(t, l, "events_api", "e-pause-err-"+tc.name, eventsAPI(messageEvent{
+				User: "U1", Channel: "C1", ThreadTS: "555.666", TS: "555.667", Text: "!pause",
+			}))
+			waitFor(t, "usage reply in thread", func() bool {
+				for _, p := range slack.snapshot() {
+					if p.ThreadTS == "555.666" && strings.Contains(p.Text, tc.wantErr) {
+						return true
+					}
+				}
+				return false
+			})
+			if got := d.pausedSnapshot(); len(got) != 0 {
+				t.Fatalf("usage path paused sessions: %v", got)
+			}
+		})
+	}
+}
+
+// TestBangPauseEnforcesRepoWriteScope pins the issue #584 gate on !pause:
+// pausing a session requires PermWrite+ on the session's repo, so an unmapped
+// or read-only sender is denied before the dispatch surface is called, while
+// a PermWrite sender pauses the session.
+func TestBangPauseEnforcesRepoWriteScope(t *testing.T) {
+	t.Run("read-only denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermRead, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		h.message(t, "U1", "333.444", "!pause")
+		h.awaitDeny(t, "not authorized for o/r")
+		if got := h.d.pausedSnapshot(); len(got) != 0 {
+			t.Fatalf("read-only sender paused sessions: %v", got)
+		}
+		if got := az.snapshot(); len(got) == 0 || got[0] != "alice o/r" {
+			t.Fatalf("authorizer calls = %v, want one 'alice o/r' lookup", got)
+		}
+	})
+	t.Run("unmapped denied", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermAdmin, ok: true} // would allow if consulted
+		h := newAuthzHarness(t, "", az)
+		h.message(t, "U2", "333.444", "!pause")
+		h.awaitDeny(t, unmappedDenyMsg)
+		if got := h.d.pausedSnapshot(); len(got) != 0 {
+			t.Fatalf("unmapped sender paused sessions: %v", got)
+		}
+	})
+	t.Run("write allowed", func(t *testing.T) {
+		az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+		h := newAuthzHarness(t, "U1:alice", az)
+		h.message(t, "U1", "333.444", "!pause")
+		waitFor(t, "pause dispatch", func() bool {
+			return len(h.d.pausedSnapshot()) == 1 && h.d.pausedSnapshot()[0] == "sess-9"
+		})
+	})
+}
+
+// TestBangPauseyForwardsAsPrompt: "!pausey" is not the exact !pause token,
+// so it keeps forwarding as a plain planner prompt.
+func TestBangPauseyForwardsAsPrompt(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	th := newMemThreads()
+	_ = th.Put(context.Background(), "sess-3", "C1", "888.999")
+	d := &fakeDispatch{}
+	l := newTestListener(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{}, "U1")
+	drive(t, l, "events_api", "e-pausey", eventsAPI(messageEvent{
+		User: "U1", Channel: "C1", ThreadTS: "888.999", TS: "888.1000", Text: "!pausey when we get to the logs",
+	}))
+	waitFor(t, "prompt forward", func() bool {
+		_, p := d.snapshot()
+		return len(p) == 1 && p[0].id == "sess-3" && p[0].prompt == "!pausey when we get to the logs"
+	})
+	if got := d.pausedSnapshot(); len(got) != 0 {
+		t.Fatalf("!pausey paused sessions: %v", got)
 	}
 }
