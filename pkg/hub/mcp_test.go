@@ -2030,3 +2030,349 @@ func TestMCPDerivedTokenClosedGateFailsOpenObservably(t *testing.T) {
 		t.Fatalf("ErrNotFound must not be reported as a lookup failure: %q", out)
 	}
 }
+
+// TestMCPGetSessionProgressJobs pins the JobStore enrichment of
+// get_session_progress (issue #795, Phase 2.1): the response carries the
+// hub-owned job rows for the caller session's RunID (kind, status, 1-based
+// attempt, conclusion, summary — attempt-ascending across re-runs), both
+// through the task-stamped caller path (run-scoped ListJobsByRun unioned
+// with ListJobsByTask) and the run-scoped path for untasked callers, while
+// rows from other runs/tasks/repos stay out. Unstamped earlier attempts of
+// a task-stamped run resolve via the run-scoped query. Fail-open: no
+// JobStore, no run id, or no matching rows omit the jobs key.
+func TestMCPGetSessionProgressJobs(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepoA = "mcp_progress_jobs_token_secret"
+		repoA    = "wrossmorrow/github-agent-runner"
+	)
+	ctx := context.Background()
+	jobs := state.NewMemoryJobStore()
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	if err := tasks.CreateTask(ctx, &state.Task{
+		ID: "t-prog-jobs", Repo: repoA, Title: "Jobs task", Status: state.TaskStatusSolving,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seed := func(meta sessions.Metadata) {
+		b, _ := json.Marshal(meta)
+		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
+	}
+	// Task-stamped caller: RunID 9001, task t-prog-jobs.
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-task", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{900},
+		RunID: "9001", TaskID: "t-prog-jobs",
+	})
+	// Repo-window caller: no task stamp, RunID 9100.
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-run", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{901},
+		RunID: "9100",
+	})
+	// Task-stamped caller with 12 attempts of run 9500 (cap exercise).
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-cap", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{903},
+		RunID: "9500", TaskID: "t-prog-jobs",
+	})
+	// Task-stamped caller whose earlier attempts carry NO task stamp (only
+	// the latest attempt is stamped, as in archive enrichment): the
+	// run-scoped ListJobsByRun must still resolve every attempt.
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-drift", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{905},
+		RunID: "9200", TaskID: "t-prog-jobs",
+	})
+	// Repo-window caller whose run row is older than 100 newer repo rows
+	// (busy-repo window exercise).
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-old", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{904},
+		RunID: "9600",
+	})
+	// Runless caller: fail-open (no jobs key).
+	seed(sessions.Metadata{
+		SessionID: "sess-jobs-none", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{902},
+	})
+
+	seedJob := func(taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary string) {
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, TaskID: taskID, Kind: kind, Status: status,
+			Conclusion: conclusion, Summary: summary,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: runID, Attempt: attempt,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Attempt 2 seeded first: the response must still sort attempt-ascending.
+	seedJob("t-prog-jobs", "9001", 2, state.JobKindSolve, state.JobStatusSucceeded, "success", "flake recovered")
+	seedJob("t-prog-jobs", "9001", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "flaked")
+	// A different run of the same task must not appear in the session's history.
+	seedJob("t-prog-jobs", "9002", 1, state.JobKindReview, state.JobStatusRunning, "", "")
+	// The repo-window caller's row (no task stamp).
+	seedJob("", "9100", 1, state.JobKindFix, state.JobStatusFailed, "failure", "compile error")
+	// 12 attempts of run 9500 (task-stamped cap exercise): the response cap
+	// must keep the NEWEST 10 attempts.
+	seedJobWith := func(createdAt time.Time, taskID, runID string, attempt int, kind state.JobKind, status state.JobStatus, conclusion, summary string) {
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, TaskID: taskID, Kind: kind, Status: status,
+			Conclusion: conclusion, Summary: summary, CreatedAt: createdAt, UpdatedAt: createdAt,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: runID, Attempt: attempt,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unstamped earlier attempts of run 9200: attempts 1-2 keep task_id
+	// empty; only the latest attempt carries the task stamp.
+	seedJob("", "9200", 1, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake")
+	seedJob("", "9200", 2, state.JobKindSolve, state.JobStatusFailed, "failure", "unstamped flake 2")
+	seedJob("t-prog-jobs", "9200", 3, state.JobKindSolve, state.JobStatusSucceeded, "success", "stamped recovery")
+	capBase := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for attempt := 1; attempt <= 12; attempt++ {
+		seedJobWith(capBase.Add(time.Duration(attempt)*time.Minute), "t-prog-jobs", "9500", attempt, state.JobKindSolve, state.JobStatusSucceeded, "success", fmt.Sprintf("attempt %d", attempt))
+	}
+	// 100 newer filler rows of another run, plus the old caller's row
+	// (created earlier): a newest-100 repo window would miss the old row.
+	fillerBase := capBase.Add(time.Hour)
+	for attempt := 1; attempt <= 100; attempt++ {
+		seedJobWith(fillerBase.Add(time.Duration(attempt)*time.Second), "", "9700", attempt, state.JobKindCI, state.JobStatusSucceeded, "success", "filler")
+	}
+	seedJobWith(capBase, "", "9600", 1, state.JobKindFix, state.JobStatusSucceeded, "success", "old but mine")
+
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Jobs:    jobs,
+		Tasks:   tasks,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	h := srv.Routes()
+	call := func(id int, sessionID string) (string, bool) {
+		rec := mcpPost(t, h, tokRepoA, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": sessionID}},
+		})
+		return decodeMCPToolText(t, rec)
+	}
+
+	var resp struct {
+		Jobs []struct {
+			Kind       string `json:"kind"`
+			Status     string `json:"status"`
+			Attempt    int    `json:"attempt"`
+			Conclusion string `json:"conclusion"`
+			Summary    string `json:"summary"`
+		} `json:"jobs"`
+	}
+
+	// Task-stamped path: both attempts of run 9001, attempt-ascending, and
+	// nothing from other runs or tasks.
+	txt, isErr := call(1, "sess-jobs-task")
+	if isErr {
+		t.Fatalf("get_session_progress (task-stamped) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal task-stamped progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 2 {
+		t.Fatalf("task-stamped jobs = %+v, want the 2 attempts of run 9001", resp.Jobs)
+	}
+	if resp.Jobs[0].Attempt != 1 || resp.Jobs[0].Status != "failed" || resp.Jobs[0].Conclusion != "failure" || resp.Jobs[0].Summary != "flaked" {
+		t.Errorf("attempt 1 row = %+v", resp.Jobs[0])
+	}
+	if resp.Jobs[1].Attempt != 2 || resp.Jobs[1].Status != "succeeded" || resp.Jobs[1].Conclusion != "success" {
+		t.Errorf("attempt 2 row = %+v", resp.Jobs[1])
+	}
+	if strings.Contains(txt, "9002") || strings.Contains(txt, "compile error") {
+		t.Fatalf("rows from other runs/tasks leaked: %s", txt)
+	}
+
+	// Task-stamped path with unstamped earlier attempts: every attempt of
+	// run 9200 must resolve (ListJobsByRun covers the attempts that never
+	// got a task_id stamp), attempt-ascending.
+	txt, isErr = call(7, "sess-jobs-drift")
+	if isErr {
+		t.Fatalf("get_session_progress (task-stamped, unstamped attempts) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal drift progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 3 {
+		t.Fatalf("drift jobs = %+v, want all 3 attempts of run 9200 including the unstamped ones", resp.Jobs)
+	}
+	if resp.Jobs[0].Attempt != 1 || resp.Jobs[0].Summary != "unstamped flake" ||
+		resp.Jobs[1].Attempt != 2 || resp.Jobs[2].Attempt != 3 || resp.Jobs[2].Summary != "stamped recovery" {
+		t.Errorf("drift jobs = %+v, want attempts 1..3 ascending", resp.Jobs)
+	}
+
+	// Repo-window path (no task stamp): the session's run row appears.
+	txt, isErr = call(2, "sess-jobs-run")
+	if isErr {
+		t.Fatalf("get_session_progress (repo-window) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal repo-window progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 1 || resp.Jobs[0].Kind != "fix" || resp.Jobs[0].Attempt != 1 {
+		t.Fatalf("repo-window jobs = %+v, want the single attempt of run 9100", resp.Jobs)
+	}
+
+	// Busy-repo window: the old row (older than 100 newer repo rows) must
+	// still resolve — the run-scoped query has no scan window to fall out
+	// of.
+	txt, isErr = call(5, "sess-jobs-old")
+	if isErr {
+		t.Fatalf("get_session_progress (busy repo) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal busy-repo progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 1 || resp.Jobs[0].Summary != "old but mine" || resp.Jobs[0].Attempt != 1 {
+		t.Fatalf("busy-repo jobs = %+v, want the old attempt of run 9600 beyond a newest-100 window", resp.Jobs)
+	}
+
+	// Cap: 12 attempts of run 9500 truncate to the NEWEST 10 (attempts
+	// 3..12), keeping the rows that carry the current status/conclusion.
+	txt, isErr = call(6, "sess-jobs-cap")
+	if isErr {
+		t.Fatalf("get_session_progress (cap) unexpected error: %s", txt)
+	}
+	resp.Jobs = nil
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal cap progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) != 10 || resp.Jobs[0].Attempt != 3 || resp.Jobs[0].Summary != "attempt 3" || resp.Jobs[9].Attempt != 12 || resp.Jobs[9].Summary != "attempt 12" {
+		t.Fatalf("capped jobs = %+v, want attempts 3..12 (keep newest)", resp.Jobs)
+	}
+
+	// Fail-open: runless session and unconfigured JobStore omit the key.
+	txt, isErr = call(3, "sess-jobs-none")
+	if isErr {
+		t.Fatalf("get_session_progress (runless) unexpected error: %s", txt)
+	}
+	if strings.Contains(txt, `"jobs"`) {
+		t.Fatalf("runless session must omit jobs: %s", txt)
+	}
+	srvNoJobs := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		MCPTokens: []hub.MCPToken{
+			{ID: "repo-a-ro", Token: tokRepoA, Repos: []string{repoA}},
+		},
+	})
+	txt, isErr = decodeMCPToolText(t, mcpPost(t, srvNoJobs.Routes(), tokRepoA, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-jobs-task"}},
+	}))
+	if isErr {
+		t.Fatalf("get_session_progress (no job store) unexpected error: %s", txt)
+	}
+	if strings.Contains(txt, `"jobs"`) {
+		t.Fatalf("unconfigured JobStore must omit jobs: %s", txt)
+	}
+}
+
+// TestMCPGetSessionProgressJobsTrimToFit pins the jobs trim-to-fit
+// invariant of the envelope trim loop: jobRows is attempt-ascending, and
+// overflow trimming must drop from the FRONT (oldest attempt first) so the
+// highest attempt — the row carrying the current status/conclusion — is
+// the last one standing, never the first casualty.
+func TestMCPGetSessionProgressJobsTrimToFit(t *testing.T) {
+	t.Parallel()
+	store := newStore(t)
+	spawner := &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}}
+	const (
+		tokRepo = "mcp_progress_jobs_trim_token_secret"
+		repoA   = "wrossmorrow/jobs-trim"
+	)
+	ctx := context.Background()
+	jobs := state.NewMemoryJobStore()
+	tasks := state.NewMemoryTaskStore()
+	t.Cleanup(func() { _ = tasks.Close() })
+	if err := tasks.CreateTask(ctx, &state.Task{
+		ID: "t-trim", Repo: repoA, Title: "Trim task", Status: state.TaskStatusSolving,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(sessions.Metadata{
+		SessionID: "sess-jobs-trim", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{905},
+		RunID: "9900", TaskID: "t-trim",
+	})
+	if err := store.Put(ctx, sessions.MetadataKey("sess-jobs-trim"), b, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+	// 10 attempts of run 9900 with oversized summaries so the response
+	// exceeds the envelope cap and the trim loop must shed job rows.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for attempt := 1; attempt <= 10; attempt++ {
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo: repoA, TaskID: "t-trim", Kind: state.JobKindSolve, Status: state.JobStatusSucceeded,
+			Conclusion: "success", Summary: strings.Repeat("x", 4096),
+			CreatedAt: base.Add(time.Duration(attempt) * time.Minute),
+			UpdatedAt: base.Add(time.Duration(attempt) * time.Minute),
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions", RunID: "9900", Attempt: attempt,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := hub.NewServer(hub.Config{
+		Store:   store,
+		Spawner: spawner,
+		Jobs:    jobs,
+		Tasks:   tasks,
+		MCPTokens: []hub.MCPToken{
+			{ID: "trim-ro", Token: tokRepo, Repos: []string{repoA}},
+		},
+	})
+	rec := mcpPost(t, srv.Routes(), tokRepo, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "get_session_progress", "arguments": map[string]any{"session_id": "sess-jobs-trim"}},
+	})
+	txt, isErr := decodeMCPToolText(t, rec)
+	if isErr {
+		t.Fatalf("get_session_progress (trim) unexpected error: %s", txt)
+	}
+	var resp struct {
+		Items []map[string]any `json:"items"`
+		Jobs  []struct {
+			Attempt int    `json:"attempt"`
+			Summary string `json:"summary"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal trim progress: %v; text=%s", err, txt)
+	}
+	if len(resp.Jobs) == 0 {
+		t.Fatalf("trim shed every job row; response must degrade to fitting rows: %s", txt)
+	}
+	if resp.Jobs[0].Attempt == 1 {
+		t.Errorf("trim dropped from the back: oldest attempt 1 survived while newer attempts were shed: %+v", resp.Jobs)
+	}
+	last := resp.Jobs[len(resp.Jobs)-1]
+	if last.Attempt != 10 {
+		t.Errorf("highest attempt 10 must survive trimming, got last attempt = %d", last.Attempt)
+	}
+	if len(resp.Jobs) == 10 {
+		t.Fatalf("oversized summaries (40KB of job rows) should force at least one trim under the envelope cap")
+	}
+}

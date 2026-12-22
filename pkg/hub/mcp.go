@@ -556,7 +556,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_session_progress",
-			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Additionally, when the hub's JobStore is configured and the session carries a run id, the response includes a jobs array (kind, status, 1-based attempt, conclusion, summary per row, attempt-ascending) with the execution history for the session's run — every attempt of a re-run, so attempt/retry counts come straight from the hub-owned ledger with no GitHub REST calls; the key is omitted fail-open when no job rows match. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -1588,6 +1588,26 @@ type mcpProgressSession struct {
 	EndReason   string        `json:"end_reason,omitempty"`
 }
 
+// mcpProgressJob is one JobStore row enriched into a get_session_progress
+// response (issue #795, Phase 2.1): the compact execution-history projection
+// of one attempt of the caller session's run — kind, status, 1-based
+// attempt, and the bottom-line conclusion/summary — so MCP consumers see the
+// execution history plus attempt/retry counts without transcript spelunking.
+type mcpProgressJob struct {
+	Kind       state.JobKind   `json:"kind,omitempty"`
+	Status     state.JobStatus `json:"status,omitempty"`
+	Attempt    int             `json:"attempt,omitempty"`
+	Conclusion string          `json:"conclusion,omitempty"`
+	Summary    string          `json:"summary,omitempty"`
+}
+
+const (
+	// mcpProgressMaxJobs caps the job rows in a progress response (re-runs
+	// per run are few; the cap only bounds pathological rows). When the cap
+	// bites, the NEWEST attempts survive (see mcpSessionJobs).
+	mcpProgressMaxJobs = 10
+)
+
 // mcpProgressStats is the buildStats-style rollup for one item.
 type mcpProgressStats struct {
 	ReviewSessions      int    `json:"review_sessions"`
@@ -1730,6 +1750,100 @@ func mcpProgressSessions(ms []sessions.Metadata) ([]mcpProgressSession, bool) {
 		})
 	}
 	return out, truncated
+}
+
+// mcpSessionJobs returns the JobStore rows for the caller session's run
+// (issue #795, Phase 2.1): every attempt of the session's RunID in the
+// session's repo, attempt-ascending. Rows come from the hub-owned JobStore
+// only — zero GitHub REST calls. Source: the run-scoped ListJobsByRun for
+// the session's RunID, UNIONED with every job of the session's TaskID via
+// ListJobsByTask when the session carries a task stamp (task_id is only
+// stamped on some attempts — e.g. archive enrichment stamps only the latest
+// attempt — so the task query is a union member, never the sole source).
+// The union is then filtered to the github_actions natural key matching
+// meta.RunID. The mcpProgressMaxJobs cap keeps the NEWEST attempts (out is
+// attempt-ascending, so the cap drops the low end): the newest rows carry
+// the current status and final conclusion. Fail-open: a nil store, a
+// missing run id/repo, a store error on every source, or no matching rows
+// return nil (the response omits the jobs key entirely — legacy payloads
+// stay byte-identical).
+func (s *Server) mcpSessionJobs(ctx context.Context, meta *sessions.Metadata) []mcpProgressJob {
+	if s.jobs == nil || meta == nil {
+		return nil
+	}
+	runID := strings.TrimSpace(meta.RunID)
+	repo := strings.TrimSpace(meta.Repo)
+	if runID == "" || repo == "" {
+		return nil
+	}
+	// Run-scoped query (not a bounded repo window): every attempt of the run
+	// resolves even on repos whose newer rows would push the session's own
+	// attempts past a newest-first scan window, and even when earlier attempts
+	// never got a task_id stamp (the hub stamps task_id only on branch-stitched
+	// rows and on the latest attempt during archive enrichment).
+	runRows, runErr := s.jobs.ListJobsByRun(ctx, string(state.JobProviderGitHubActions), repo, runID)
+	if runErr != nil {
+		log.Printf("mcp: job history for session %s: %v", meta.SessionID, runErr)
+	}
+	// Task-scoped union member: ListJobsByTask adds rows the run-scoped query
+	// would miss only if a row's repo casing drifted (this filter is
+	// EqualFold; ListJobsByRun's repo match is exact). Dedup by job id keeps
+	// the union idempotent.
+	var taskRows []state.Job
+	if taskID := strings.TrimSpace(meta.TaskID); taskID != "" {
+		var taskErr error
+		taskRows, taskErr = s.jobs.ListJobsByTask(ctx, taskID)
+		if taskErr != nil {
+			log.Printf("mcp: job history for session %s: %v", meta.SessionID, taskErr)
+		}
+	}
+	if runErr != nil && len(taskRows) == 0 {
+		// Neither source contributed rows: fail open rather than report a
+		// partial history.
+		return nil
+	}
+	rows := runRows
+	if len(taskRows) > 0 {
+		seen := make(map[string]bool, len(rows))
+		for _, j := range rows {
+			seen[j.ID] = true
+		}
+		for _, j := range taskRows {
+			if seen[j.ID] {
+				continue
+			}
+			seen[j.ID] = true
+			rows = append(rows, j)
+		}
+	}
+	out := make([]mcpProgressJob, 0)
+	for i := range rows {
+		j := &rows[i]
+		if j.ExternalRef == nil ||
+			j.ExternalRef.Provider != string(state.JobProviderGitHubActions) ||
+			j.ExternalRef.RunID != runID ||
+			!strings.EqualFold(strings.TrimSpace(j.Repo), repo) {
+			continue
+		}
+		out = append(out, mcpProgressJob{
+			Kind:       j.Kind,
+			Status:     j.Status,
+			Attempt:    j.ExternalRef.Attempt,
+			Conclusion: j.Conclusion,
+			Summary:    j.Summary,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Attempt < out[j].Attempt })
+	if len(out) > mcpProgressMaxJobs {
+		// Keep the NEWEST attempts (out is attempt-ascending): the low end
+		// carries the stale re-runs, the tail carries the current status and
+		// final conclusion.
+		out = out[len(out)-mcpProgressMaxJobs:]
+	}
+	return out
 }
 
 // mcpProgressStatsOf computes the buildStats-style rollup (review =
@@ -2049,6 +2163,16 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		"items":           items,
 		"items_truncated": itemsTruncated,
 	}
+	// Job-history enrichment (issue #795, Phase 2.1): the JobStore rows
+	// for the caller session's run (every attempt of its RunID, kind /
+	// status / attempt / conclusion / summary), so MCP consumers get the
+	// execution history plus attempt/retry counts without transcript
+	// spelunking and without any GitHub REST call. Fail-open: no store,
+	// no run id, or no matching rows omit the key entirely.
+	jobRows := s.mcpSessionJobs(ctx, meta)
+	if len(jobRows) > 0 {
+		resp["jobs"] = jobRows
+	}
 	// Planner sessions carry their own Task list (issue #731): id, title,
 	// status, external_ref per task, newest-first (ListTasks is created_at
 	// ASC; flip it like list_drafts) and repo-filtered to the caller token's
@@ -2079,8 +2203,9 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 		}
 	}
 	// Trim-to-fit: drop trailing items (deterministic sorted order), then —
-	// only once items are exhausted — trailing tasks (oldest first) until
-	// the envelope fits, so a long-lived planner's task list can degrade the
+	// only once items are exhausted — leading job rows (oldest attempt first,
+	// keeping the newest attempts that carry the current status/conclusion)
+	// and trailing tasks, so a long-lived planner's task list can degrade the
 	// response instead of hard-erroring past the byte cap.
 	for {
 		if b, err := json.Marshal(resp); err == nil && len(b) <= mcpMaxResponseBytes {
@@ -2091,6 +2216,18 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 			itemsTruncated = true
 			resp["items"] = items
 			resp["items_truncated"] = itemsTruncated
+			continue
+		}
+		if len(jobRows) > 0 {
+			// jobRows is attempt-ascending: drop from the front (oldest attempt
+			// first), keeping the highest attempts that carry the current
+			// status/conclusion.
+			jobRows = jobRows[1:]
+			if len(jobRows) == 0 {
+				delete(resp, "jobs")
+			} else {
+				resp["jobs"] = jobRows
+			}
 			continue
 		}
 		if len(taskSummaries) == 0 {

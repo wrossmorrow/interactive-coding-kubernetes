@@ -157,6 +157,7 @@ Implemented with full parity by `MemoryJobStore` and `PostgresJobStore` (followi
 - `GetJob(ctx, id) (*Job, error)` — returns `ErrJobNotFound` when absent.
 - `LookupByExternalRef(ctx, provider, repo, runID, attempt) (*Job, error)` — exact attempt lookup (and helper for latest attempt when `attempt <= 0`).
 - `ListJobsByTask(ctx, taskID) ([]Job, error)` — ordered by `created_at ASC`.
+- `ListJobsByRun(ctx, provider, repo, runID) ([]Job, error)` — every attempt of one run, ordered by `created_at ASC` (window-free, run-scoped).
 - `ListJobsByRepo(ctx, repo, opts) ([]Job, error)` — ordered by `created_at DESC`, bounded limit.
 - `UpdateJob(ctx, id, fn) (*Job, error)` — CAS / advisory-locked mutation.
 
