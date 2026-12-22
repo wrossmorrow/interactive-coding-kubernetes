@@ -1,6 +1,6 @@
 # JobStore — Hub-Owned Execution Ledger
 
-**Status:** Design note (ready for Phase 1 implementation)
+**Status:** Implemented through Phase 3.1 (PRs #798, #800, #803, #801, #804, #799); see "Deferred" below for the remaining scope.
 
 ## Motivation
 
@@ -66,7 +66,7 @@ type JobExternalRef struct {
 	Workflow string `json:"workflow,omitempty"`  // workflow path/name or Pipeline name
 	URL      string `json:"url,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
-	TreeSHA  string `json:"tree_sha,omitempty"`  // optional test-proof git tree SHA
+	TreeSHA  string `json:"tree_sha,omitempty"`  // reserved; no writer today (see below)
 }
 
 // Job is one hub-owned immutable-per-attempt execution record.
@@ -91,7 +91,7 @@ type Job struct {
 
 - **`TaskID` on `Job` (denormalized alongside `SessionID`).** Avoids three-table joins (`jobs → sessions → tasks`) for `ListJobsByTask`, and supports non-session jobs (`ci`, `release`, `deploy`) that have no `SessionID`.
 - **`Conclusion` & `Summary`.** Carry the bottom-line verdicts the hub already produces (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`, `READY`, `HOLD`, `success`, `failure`, `cancelled`, etc.) plus a concise reason/summary string. Consumers can render execution history without opening session transcripts.
-- **`ExternalRef` (JSONB).** Keeps provider-specific metadata extensible without schema churn across providers (`github_actions`, `tekton`, `k8s`, `local`).
+- **`ExternalRef` (JSONB).** Keeps provider-specific metadata extensible without schema churn across providers (`github_actions`, `tekton`, `k8s`, `local`). `TreeSHA` is **reserved but unwritten**: no code populates it today. It is deliberately held for a future test-proof-attested enrichment — CI runs have no archive session, so `tree_sha` will arrive from test-proof attestations when attested badges land in the UI, not from webhook/archive ingestion.
 - **Telemetry excluded.** Token counts, CPU, throttling, and peak memory remain exclusively on `sessions` — `Job.SessionID` links directly to that record, avoiding dual-write drift and inflated `jobs` rows.
 
 ---
@@ -108,7 +108,7 @@ type Job struct {
 
 ---
 
-## Postgres Schema (`pkg/hub/state/migrations/012_jobs.sql`)
+## Postgres Schema (`pkg/hub/state/migrations/013_jobs.sql`)
 
 ```sql
 CREATE TABLE IF NOT EXISTS jobs (
@@ -172,7 +172,7 @@ Workflow classification lives in a single table/function mapping workflow path (
 Focus on executions that already have deep hub integrations today:
 
 - **Agent runs (`solve`, `review`, `fix`, `audit`):** created/updated from `workflow_run` webhooks and enriched on `/internal/archive` ingest (`session_id`, `task_id`, `conclusion` / verdict).
-- **CI checks (`ci`):** created/updated from `workflow_run` webhooks, optionally enriched with `test-proof` `tree_sha`.
+- **CI checks (`ci`):** created/updated from `workflow_run` webhooks. `test-proof` `tree_sha` enrichment is **deferred** (reserved `ExternalRef.TreeSHA`, no writer today — it will come from test-proof attestations, see Data Model notes).
 - **Releases & deploys (`release`, `deploy`):** created/updated from `workflow_run` webhooks and `CutRelease` dispatch.
 
 ### Explicitly Excluded Initially
@@ -185,35 +185,45 @@ Focus on executions that already have deep hub integrations today:
 
 ---
 
-## Phased Rollout Plan
+## Phased Rollout — What Landed
 
-Each PR is scoped to stay small, single-concern, and within the automerge cap (10 files / 500 lines) where possible.
+All three phases below have shipped. This section is a landed-changes record;
+remaining scope lives in "Deferred".
 
-### Phase 1 — Storage & Ingestion
+### Phase 1 — Storage & Ingestion (landed)
 
-- **PR 1.1:** `pkg/hub/state/jobs.go` + `pkg/hub/state/migrations/012_jobs.sql`
+- **PR 1.1 (merged as #798):** `pkg/hub/state/jobs.go` + `pkg/hub/state/migrations/013_jobs.sql`
   - `Job`, `JobStatus`, `JobKind`, `JobProvider`, `JobExternalRef`, `JobStore`
   - `MemoryJobStore` and `PostgresJobStore` with full parity tests
-- **PR 1.2:** Webhook + archive ingestion
+- **PR 1.2 (merged as #800, plus webhook-supersedes fix #803):** Webhook + archive ingestion
   - Parse `run_attempt` on `GitHubWebhookWorkflowRun` in `pkg/hub/webhooks.go`
   - Add workflow → `JobKind` classifier and `UpsertByExternalRef` handler
   - Resolve `TaskID` via `TaskStore.LookupByIssueRef` / PR stitch
   - Enrich matching `Job` row during `/internal/archive` ingest (`session_id`, `task_id`, `conclusion`/verdict)
 
-### Phase 2 — Read, Control & MCP Surfaces
+### Phase 2 — Read, Control & MCP Surfaces (landed)
 
-- **PR 2.1:** Read API + MCP
+- **PR 2.1 (merged as #801):** Read API + MCP
   - `GET /api/tasks/{id}/jobs` and repo-scoped `GET /api/jobs` (gated by `policyRepoRead`)
   - Enrich `get_session_progress` in `pkg/hub/mcp.go` *(automerge-blocked — human review)*
-- **PR 2.2:** UI & control paths
+- **PR 2.2 (merged as #804):** UI & control paths
   - Render `JobStore` execution history in Factory Card Detail and Flow run counts
   - Read `JobStore` in `auto-rerun` and cancel flows to cut `FetchActionsRuns` polling
 
-### Phase 3 — Provider-Agnostic `JobRunner` Seam
+### Phase 3 — Provider-Agnostic `JobRunner` Seam (landed)
 
-- **PR 3.1:** Executor abstraction
+- **PR 3.1 (merged as #799):** Executor abstraction
   - Define `JobRunner` (`Dispatch`, `Cancel`) with GitHub Actions as provider #1
   - Clean seam for adding Tekton `PipelineRun` / K8s `Job` executors without touching `TaskStore`, Slack, or UI
+
+### Deferred
+
+Not yet implemented — this is the remaining JobStore roadmap:
+
+- **Historical backfill.** Optional Postgres-only backfill from `sessions` + `board_cache` (mirroring `--backfill-tasks`). Phase 1.1/1.2 shipped forward-only.
+- **Ingestion-scope expansion.** Additional repo workflows (e.g. `pages`, `containers`, lint-only) and repo-level workflow → `JobKind` overrides.
+- **Non-GitHub executors.** Tekton `PipelineRun` / K8s `Job` / local runners behind the `JobRunner` seam (PR 3.1 landed the seam with GitHub Actions as provider #1 only).
+- **`TreeSHA` enrichment.** `JobExternalRef.TreeSHA` has no writer today; it is reserved for future test-proof-attestation enrichment when attested badges land in the UI.
 
 ---
 
@@ -222,5 +232,5 @@ Each PR is scoped to stay small, single-concern, and within the automerge cap (1
 - **Hub owns `JobStore`.** Sandboxes hold no database or cloud credentials and never write `jobs` directly; all writes happen in the hub from webhooks, dispatch calls, or `/internal/archive`.
 - **Fail-open when unconfigured.** When `JobStore` is nil (e.g. local `DirStore` / dev mode), webhook and archive paths proceed unchanged with zero regressions.
 - **No telemetry duplication.** Tokens, CPU, throttling, and memory stay solely in `sessions`.
-- **No Phase 1 backfill.** Phase 1 is forward-only. An optional Postgres-only backfill from `sessions` + `board_cache` (mirroring `--backfill-tasks`) can follow if historical job queries are needed.
+- **No backfill (yet).** Storage and ingestion shipped forward-only. An optional Postgres-only backfill from `sessions` + `board_cache` (mirroring `--backfill-tasks`) can follow if historical job queries are needed (see "Deferred").
 - **GitHub API independence.** Routine `JobStore` reads and UI rendering never call GitHub REST APIs.
