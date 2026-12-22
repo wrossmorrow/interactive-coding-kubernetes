@@ -100,7 +100,8 @@ type Job struct {
 	Kind        JobKind         `json:"kind"`
 	Status      JobStatus       `json:"status"`
 	Conclusion  string          `json:"conclusion,omitempty"` // bottom-line verdict/outcome
-	Summary     string          `json:"summary,omitempty"`    // short human-readable summary / failure reason
+	Summary     string          `json:"summary,omitempty"`    // short human-readable outcome summary
+	Error       string          `json:"error,omitempty"`      // failure reason (machine detail)
 	ExternalRef *JobExternalRef `json:"external_ref,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 	StartedAt   *time.Time      `json:"started_at,omitempty"`
@@ -586,19 +587,19 @@ func NewPostgresJobStore(s *PostgresStateStore) *PostgresJobStore {
 func (s *PostgresJobStore) Close() error { return nil }
 
 // jobSelectCols is the shared column list of every job read.
-const jobSelectCols = `id, repo, task_id, session_id, kind, status, conclusion, summary,
+const jobSelectCols = `id, repo, task_id, session_id, kind, status, conclusion, summary, error,
 	provider, external_id, attempt, external_ref, created_at, started_at, ended_at, updated_at`
 
 // jobRow is one scanned jobs row: the shared decode target of every job
 // read (plain and RETURNING queries project the same columns in the same
 // order).
 type jobRow struct {
-	id, repo, taskID, sessionID, kind, status, conclusion, summary string
-	provider, externalID                                           string
-	attempt                                                        int
-	externalRef                                                    []byte
-	createdAt, updatedAt                                           time.Time
-	startedAt, endedAt                                             *time.Time
+	id, repo, taskID, sessionID, kind, status, conclusion, summary, failureReason string
+	provider, externalID                                                          string
+	attempt                                                                       int
+	externalRef                                                                   []byte
+	createdAt, updatedAt                                                          time.Time
+	startedAt, endedAt                                                            *time.Time
 }
 
 // scanJobDest returns the scan destinations for one row, in jobSelectCols
@@ -608,7 +609,7 @@ type jobRow struct {
 //	err := row.Scan(scanJobDest(&r)...)
 func scanJobDest(r *jobRow) []any {
 	return []any{&r.id, &r.repo, &r.taskID, &r.sessionID, &r.kind, &r.status,
-		&r.conclusion, &r.summary, &r.provider, &r.externalID, &r.attempt,
+		&r.conclusion, &r.summary, &r.failureReason, &r.provider, &r.externalID, &r.attempt,
 		&r.externalRef, &r.createdAt, &r.startedAt, &r.endedAt, &r.updatedAt}
 }
 
@@ -624,6 +625,7 @@ func (r *jobRow) job() (*Job, error) {
 		Status:     JobStatus(r.status),
 		Conclusion: r.conclusion,
 		Summary:    r.summary,
+		Error:      r.failureReason,
 		CreatedAt:  r.createdAt,
 		StartedAt:  r.startedAt,
 		EndedAt:    r.endedAt,
@@ -698,7 +700,7 @@ func (s *PostgresJobStore) GetJob(ctx context.Context, id string) (*Job, error) 
 	return scanJobRow(s.pool.QueryRow(ctx, getJobSQL, id))
 }
 
-// jobRowArgs projects job onto the 16-parameter insert statement. The
+// jobRowArgs projects job onto the 17-parameter insert statement. The
 // promoted provider/external_id/attempt columns are derived from
 // job.ExternalRef (empty strings and attempt 1 when the ref is nil), the
 // same projection the update statement keeps in sync.
@@ -729,7 +731,7 @@ func jobRowArgs(job *Job) ([]any, error) {
 	}
 	return []any{
 		job.ID, job.Repo, job.TaskID, job.SessionID, string(job.Kind), string(job.Status),
-		job.Conclusion, job.Summary, provider, externalID, attempt, externalRef,
+		job.Conclusion, job.Summary, job.Error, provider, externalID, attempt, externalRef,
 		job.CreatedAt, startedAt, endedAt, job.UpdatedAt,
 	}, nil
 }
@@ -740,7 +742,7 @@ func jobRowArgs(job *Job) ([]any, error) {
 // ErrJobConflict), while a duplicate id fails on the jobs_pkey primary key
 // and surfaces as the raw error.
 const jobInsertSQL = `INSERT INTO jobs (` + jobSelectCols + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
 
 // CreateJob implements JobStore: assigns an id and timestamps when empty
 // (both written back to job), then inserts. A duplicate id fails on the
@@ -767,7 +769,7 @@ func (s *PostgresJobStore) CreateJob(ctx context.Context, job *Job) (*Job, error
 	return &cp, nil
 }
 
-// jobUpdateArgs projects job onto the update parameters $2..$14 (id is
+// jobUpdateArgs projects job onto the update parameters $2..$15 (id is
 // $1). updated_at is stamped by the store (now()), never by the caller, so
 // it is not among the args.
 func jobUpdateArgs(job *Job) ([]any, error) {
@@ -776,12 +778,12 @@ func jobUpdateArgs(job *Job) ([]any, error) {
 		return nil, err
 	}
 	// args = [id, repo, task_id, session_id, kind, status, conclusion,
-	// summary, provider, external_id, attempt, external_ref, created_at,
-	// started_at, ended_at, updated_at]; the update writes every field
-	// except id and created_at (immutable), skipping the stamped
-	// created_at/updated_at slots.
+	// summary, error, provider, external_id, attempt, external_ref,
+	// created_at, started_at, ended_at, updated_at]; the update writes
+	// every field except id and created_at (immutable), skipping the
+	// stamped created_at/updated_at slots.
 	return []any{args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-		args[8], args[9], args[10], args[11], args[13], args[14]}, nil
+		args[8], args[9], args[10], args[11], args[12], args[14], args[15]}, nil
 }
 
 // updateJobSQL persists fn's result under the row lock; the store stamps
@@ -791,8 +793,8 @@ func jobUpdateArgs(job *Job) ([]any, error) {
 // never drift apart.
 const updateJobSQL = `UPDATE jobs SET
 	repo = $2, task_id = $3, session_id = $4, kind = $5, status = $6,
-	conclusion = $7, summary = $8, provider = $9, external_id = $10, attempt = $11,
-	external_ref = $12, started_at = $13, ended_at = $14, updated_at = now()
+	conclusion = $7, summary = $8, error = $9, provider = $10, external_id = $11,
+	attempt = $12, external_ref = $13, started_at = $14, ended_at = $15, updated_at = now()
 WHERE id = $1
 RETURNING ` + jobSelectCols
 

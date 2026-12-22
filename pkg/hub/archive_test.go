@@ -28,7 +28,22 @@ func buildArchiveRequest(t *testing.T, token string, extra map[string]any) *http
 	return buildArchiveRequestWithSessionID(t, token, "ar-review-1234", extra)
 }
 
+// defaultArchiveTranscriptJSONL is the standard review-session transcript
+// body of buildArchiveRequestWithSessionID: a user prompt and a plain-text
+// (non-JSON) final assistant message.
+const defaultArchiveTranscriptJSONL = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"review PR #42\"}]}}\n" +
+	"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Found 2 issues.\"}]}}\n"
+
 func buildArchiveRequestWithSessionID(t *testing.T, token, sessionID string, extra map[string]any) *http.Request {
+	t.Helper()
+	return buildArchiveRequestWithSessionIDAndTranscript(t, token, sessionID, extra, defaultArchiveTranscriptJSONL)
+}
+
+// buildArchiveRequestWithSessionIDAndTranscript is the full archive-request
+// builder: standard review-session metadata (extra fields overlaid) plus a
+// custom gzipped transcript JSONL part. An empty transcriptJSONL omits the
+// transcript part entirely (the metadata-only flush path).
+func buildArchiveRequestWithSessionIDAndTranscript(t *testing.T, token, sessionID string, extra map[string]any, transcriptJSONL string) *http.Request {
 	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -69,20 +84,20 @@ func buildArchiveRequestWithSessionID(t *testing.T, token, sessionID string, ext
 	b, _ := json.Marshal(metaJSON)
 	_, _ = mp.Write(b)
 
-	jsonl := `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"review PR #42"}]}}` + "\n" +
-		`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Found 2 issues."}]}}` + "\n"
-	gz, err := sessions.GzipBytes([]byte(jsonl))
-	if err != nil {
-		t.Fatal(err)
+	if transcriptJSONL != "" {
+		gz, err := sessions.GzipBytes([]byte(transcriptJSONL))
+		if err != nil {
+			t.Fatal(err)
+		}
+		trHeader := make(textproto.MIMEHeader)
+		trHeader.Set("Content-Disposition", `form-data; name="transcript"; filename="transcript.jsonl.gz"`)
+		trHeader.Set("Content-Type", "application/gzip")
+		tp, err := mw.CreatePart(trHeader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tp.Write(gz)
 	}
-	trHeader := make(textproto.MIMEHeader)
-	trHeader.Set("Content-Disposition", `form-data; name="transcript"; filename="transcript.jsonl.gz"`)
-	trHeader.Set("Content-Type", "application/gzip")
-	tp, err := mw.CreatePart(trHeader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = tp.Write(gz)
 	_ = mw.Close()
 
 	req := httptest.NewRequest(http.MethodPost, "/internal/archive", &body)
@@ -225,6 +240,68 @@ func TestAgentrunnerArchivePreservesRunLinkage(t *testing.T) {
 	}
 	if meta3.RunAttempt != 0 {
 		t.Fatalf("RunAttempt = %d, want 0 (stale attempt from the old run must not be preserved)", meta3.RunAttempt)
+	}
+}
+
+// TestAgentrunnerArchiveEnrichSplitsSummaryAndError drives the full
+// archive-ingest path over a seeded JobStore row (issue #825): the archived
+// transcript's structured agent-response summary lands on Job.Summary while
+// the metadata error reason lands on Job.Error — and a metadata-only flush
+// (no transcript part) fails open to an empty Summary.
+func TestAgentrunnerArchiveEnrichSplitsSummaryAndError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	jobs := state.NewMemoryJobStore()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-token",
+		Jobs:             jobs,
+	})
+
+	// Review-session transcript whose final assistant message carries the
+	// structured agent response: the summary lands on Job.Summary and the
+	// metadata error on Job.Error (never on Summary).
+	reviewed := seedJob(t, jobs, "987654321", 1)
+	reviewTranscript := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"{\"verdict\":\"APPROVE\",\"summary\":\"LGTM with nits\"}"}]}}` + "\n"
+	w := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(w, buildArchiveRequestWithSessionIDAndTranscript(t, "sink-token", "ar-review-1234",
+		map[string]any{"error": "exit status 1"}, reviewTranscript))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	job, err := jobs.GetJob(ctx, reviewed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Summary != "LGTM with nits" {
+		t.Fatalf("job Summary = %q, want %q", job.Summary, "LGTM with nits")
+	}
+	if job.Error != "exit status 1" {
+		t.Fatalf("job Error = %q, want %q", job.Error, "exit status 1")
+	}
+
+	// Metadata-only terminal flush (no transcript part) for another run:
+	// fail-open — the failure reason lands on Error and Summary stays empty.
+	metadataOnly := seedJob(t, jobs, "555000", 1)
+	w2 := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(w2, buildArchiveRequestWithSessionIDAndTranscript(t, "sink-token", "ar-solve-555",
+		map[string]any{"run_id": "555000", "verdict": "", "exit_code": 1, "error": "boom"}, ""))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("metadata-only archive status = %d, want 200 (%s)", w2.Code, w2.Body.String())
+	}
+	job2, err := jobs.GetJob(ctx, metadataOnly.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job2.Error != "boom" {
+		t.Fatalf("metadata-only job Error = %q, want boom", job2.Error)
+	}
+	if job2.Summary != "" {
+		t.Fatalf("metadata-only job Summary = %q, want empty (fail-open)", job2.Summary)
 	}
 }
 
