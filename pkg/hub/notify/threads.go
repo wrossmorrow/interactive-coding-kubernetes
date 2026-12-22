@@ -12,8 +12,9 @@ import (
 // event sequence (created → needs-attention → resumed → closed) threads into
 // one root message, and the mapping survives notifier restarts when backed
 // by Postgres (state.NewPostgresNotifyThreadStore, issue #505). The plain
-// (channel, thread_ts) values keep the interface implementable outside this
-// package (pkg/hub/state satisfies it structurally without importing notify).
+// (channel, thread_ts, created_by) values keep the interface implementable
+// outside this package (pkg/hub/state satisfies it structurally without
+// importing notify).
 //
 // Implementations must be safe for concurrent use. Entries older than the
 // configured TTL are treated as absent (a fresh root is opened); pruning of
@@ -22,9 +23,13 @@ import (
 // open — a duplicate root is better than a silent notifier).
 type ThreadStore interface {
 	// Lookup returns the stored (channel, thread_ts) reference for key when
-	// one exists and is within its TTL. ok=false with a nil error means no
-	// (or expired) entry.
-	Lookup(ctx context.Context, key string) (channel, threadTS string, ok bool, err error)
+	// one exists and is within its TTL, together with the entry's creator
+	// (createdBy): the Slack member ID recorded at Put time by the
+	// listeners that know the invoking user (slackbot runPlan/runAudit,
+	// issue #786), or "" when the row has no creator (notifier-authored
+	// roots, pre-#786 rows). ok=false with a nil error means no (or
+	// expired) entry.
+	Lookup(ctx context.Context, key string) (channel, threadTS, createdBy string, ok bool, err error)
 	// LookupByThread is the reverse lookup (issue #532): an inbound Slack
 	// thread reply arrives as (channel, thread_ts) and must be resolved to
 	// the correlated session/PR key. Same TTL semantics as Lookup: an
@@ -41,8 +46,15 @@ type ThreadStore interface {
 	// need the newest target-shaped key while LookupByThread deliberately
 	// keeps preferring the session key for reply forwarding.
 	LookupAllByThread(ctx context.Context, channel, threadTS string) (keys []string, err error)
-	// Put upserts the reference for key, (re)starting its TTL.
-	Put(ctx context.Context, key, channel, threadTS string) error
+	// Put upserts the reference for key, (re)starting its TTL, and records
+	// createdBy as the entry's creator ("" = no creator: notifier-authored
+	// roots and draft/task seam keys record ""; the slackbot listeners pass
+	// the invoking Slack member ID so a later needs-attention / approved-not-
+	// automergeable alert can @-mention the human whose conversation started
+	// the thread, issue #786). Alias/mirror writers (mirrorIssueThread,
+	// aliasIssueThread) propagate the source row's creator so the
+	// issue:/pr: keys inherit it through the alias chain.
+	Put(ctx context.Context, key, channel, threadTS, createdBy string) error
 }
 
 // maxThreadKeys bounds the in-memory store so a long-lived hub cannot leak
@@ -61,9 +73,10 @@ type memoryThreadStore struct {
 }
 
 type memoryThread struct {
-	channel  string
-	threadTS string
-	at       time.Time
+	channel   string
+	threadTS  string
+	createdBy string
+	at        time.Time
 }
 
 func newMemoryThreadStore(ttl time.Duration, now func() time.Time) *memoryThreadStore {
@@ -82,18 +95,18 @@ func NewMemoryThreadStore(ttl time.Duration) ThreadStore {
 	return newMemoryThreadStore(ttl, time.Now)
 }
 
-func (s *memoryThreadStore) Lookup(_ context.Context, key string) (string, string, bool, error) {
+func (s *memoryThreadStore) Lookup(_ context.Context, key string) (string, string, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.m[key]
 	if !ok {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	if s.now().Sub(e.at) >= s.ttl {
 		delete(s.m, key)
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
-	return e.channel, e.threadTS, true, nil
+	return e.channel, e.threadTS, e.createdBy, true, nil
 }
 
 // LookupByThread implements the reverse lookup: scan the (small) map for
@@ -170,7 +183,7 @@ func (s *memoryThreadStore) LookupAllByThread(_ context.Context, channel, thread
 	return keys, nil
 }
 
-func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS string) error {
+func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS, createdBy string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.m) > maxThreadKeys {
@@ -181,6 +194,6 @@ func (s *memoryThreadStore) Put(_ context.Context, key, channel, threadTS string
 			}
 		}
 	}
-	s.m[key] = memoryThread{channel: channel, threadTS: threadTS, at: s.now()}
+	s.m[key] = memoryThread{channel: channel, threadTS: threadTS, createdBy: createdBy, at: s.now()}
 	return nil
 }

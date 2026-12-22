@@ -49,27 +49,34 @@ func NewPostgresNotifyThreadStore(s *PostgresStateStore, ttl time.Duration) *Pos
 	return &PostgresNotifyThreadStore{pool: s.pool, ttl: ttl}
 }
 
-// notifyThreadLookupSQL selects a live (unexpired) mapping for the key; the
-// cutoff is computed by the caller so tests do not depend on the database
-// clock agreeing with the hub's.
-const notifyThreadLookupSQL = `SELECT channel, thread_ts FROM notify_threads WHERE thread_key = $1 AND updated_at >= $2`
+// notifyThreadLookupSQL selects a live (unexpired) mapping for the key;
+// the cutoff is computed by the caller so tests do not depend on the
+// database clock agreeing with the hub's. created_by (nullable, issue
+// #786) scans into a *string: NULL (pre-#786 rows, notifier-authored roots)
+// reads as "".
+const notifyThreadLookupSQL = `SELECT channel, thread_ts, created_by FROM notify_threads WHERE thread_key = $1 AND updated_at >= $2`
 
 // Lookup implements notify.ThreadStore: an expired or absent row scans as
 // ok=false with a nil error (the notifier opens a fresh root).
-func (s *PostgresNotifyThreadStore) Lookup(ctx context.Context, key string) (string, string, bool, error) {
+func (s *PostgresNotifyThreadStore) Lookup(ctx context.Context, key string) (string, string, string, bool, error) {
 	return lookupNotifyThread(ctx, s.pool, key, time.Now().Add(-s.ttl))
 }
 
-func lookupNotifyThread(ctx context.Context, q notifyThreadQuerier, key string, cutoff time.Time) (string, string, bool, error) {
+func lookupNotifyThread(ctx context.Context, q notifyThreadQuerier, key string, cutoff time.Time) (string, string, string, bool, error) {
 	var channel, ts string
-	err := q.QueryRow(ctx, notifyThreadLookupSQL, key, cutoff).Scan(&channel, &ts)
+	var createdBy *string
+	err := q.QueryRow(ctx, notifyThreadLookupSQL, key, cutoff).Scan(&channel, &ts, &createdBy)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	return channel, ts, true, nil
+	creator := ""
+	if createdBy != nil {
+		creator = *createdBy
+	}
+	return channel, ts, creator, true, nil
 }
 
 // notifyThreadByThreadSQL is the reverse lookup (issue #532): an inbound
@@ -146,21 +153,25 @@ func lookupNotifyThreadsByThread(ctx context.Context, q notifyThreadRowsQuerier,
 }
 
 // notifyThreadUpsertSQL is the trivially-keyed upsert: one row per
-// correlation key, last-write-wins on (channel, thread_ts), updated_at
-// bumped so the row's TTL restarts with every re-root.
-const notifyThreadUpsertSQL = `INSERT INTO notify_threads (thread_key, channel, thread_ts, updated_at)
-VALUES ($1, $2, $3, now())
+// correlation key, last-write-wins on (channel, thread_ts, created_by),
+// updated_at bumped so the row's TTL restarts with every re-root. created_by
+// (issue #786) records the invoking Slack member ID the listeners know at
+// Put time ("" = no creator; the slackbot mirrors the memory store's
+// last-write-wins semantics for it too).
+const notifyThreadUpsertSQL = `INSERT INTO notify_threads (thread_key, channel, thread_ts, created_by, updated_at)
+VALUES ($1, $2, $3, $4, now())
 ON CONFLICT (thread_key) DO UPDATE SET
 	channel    = EXCLUDED.channel,
 	thread_ts  = EXCLUDED.thread_ts,
+	created_by = EXCLUDED.created_by,
 	updated_at = now()`
 
 // Put implements notify.ThreadStore.
-func (s *PostgresNotifyThreadStore) Put(ctx context.Context, key, channel, threadTS string) error {
-	return upsertNotifyThread(ctx, s.pool, key, channel, threadTS)
+func (s *PostgresNotifyThreadStore) Put(ctx context.Context, key, channel, threadTS, createdBy string) error {
+	return upsertNotifyThread(ctx, s.pool, key, channel, threadTS, createdBy)
 }
 
-func upsertNotifyThread(ctx context.Context, ex notifyThreadExecer, key, channel, threadTS string) error {
-	_, err := ex.Exec(ctx, notifyThreadUpsertSQL, key, channel, threadTS)
+func upsertNotifyThread(ctx context.Context, ex notifyThreadExecer, key, channel, threadTS, createdBy string) error {
+	_, err := ex.Exec(ctx, notifyThreadUpsertSQL, key, channel, threadTS, createdBy)
 	return err
 }

@@ -74,9 +74,9 @@ func newReleaseHarness(t *testing.T, userMap string, az *fakeAuthorizer, tokens 
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-audit", "C1", "444.555")
-	_ = th.Put(context.Background(), "sess-plan", "C1", "666.777")
-	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "888.999")
+	_ = th.Put(context.Background(), "sess-audit", "C1", "444.555", "")
+	_ = th.Put(context.Background(), "sess-plan", "C1", "666.777", "")
+	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "888.999", "")
 	d := &fakeDispatch{}
 	h := &releaseHarness{d: d, th: th, slack: slack, az: az}
 	h.rec = &releaseRecorder{}
@@ -393,7 +393,7 @@ func TestBangReleaseWithoutCreator(t *testing.T) {
 	slack := &slackFake{}
 	srv := newFakeServer(t, slack)
 	th := newMemThreads()
-	_ = th.Put(context.Background(), "sess-audit", "C1", "444.555")
+	_ = th.Put(context.Background(), "sess-audit", "C1", "444.555", "")
 	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{token: "ghs_test"}, "U1", func(c *Config) {
 		// Deliberately leave AuditReleaseTarget/ReleaseCreator unset.
 	})

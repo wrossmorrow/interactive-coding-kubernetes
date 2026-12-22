@@ -2855,13 +2855,15 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 	// forwarding is ambiguous — fine for a one-shot wrap-up fork, whose
 	// thread replies may resolve to either key.
 	if s.notifyThreadStore != nil {
-		switch ch, ts, ok, lerr := s.notifyThreadStore.Lookup(ctx, srcID); {
+		switch ch, ts, creator, ok, lerr := s.notifyThreadStore.Lookup(ctx, srcID); {
 		case lerr != nil:
 			log.Printf("fork %s: thread mapping lookup for source %s failed: %v", newID, srcID, lerr)
 		case !ok:
 			log.Printf("fork %s: no thread mapping for source %s; the fork's first notification opens a fresh root", newID, srcID)
 		default:
-			if perr := s.notifyThreadStore.Put(ctx, newID, ch, ts); perr != nil {
+			// The creator rides along (issue #786): a fork of a Slack-rooted
+			// session keeps the human the fork's alerts can @-mention.
+			if perr := s.notifyThreadStore.Put(ctx, newID, ch, ts, creator); perr != nil {
 				log.Printf("fork %s: failed to inherit thread mapping from %s: %v", newID, srcID, perr)
 			}
 		}

@@ -12,22 +12,26 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// fakeNotifyRow is a pgx.Row serving a canned (channel, thread_ts) pair.
+// fakeNotifyRow is a pgx.Row serving a canned (channel, thread_ts,
+// created_by) triple. createdBy nil simulates the nullable column's NULL
+// (a pre-#786 row or a notifier-authored root); the store reads it as "".
 type fakeNotifyRow struct {
-	channel string
-	ts      string
-	err     error
+	channel   string
+	ts        string
+	createdBy *string
+	err       error
 }
 
 func (r *fakeNotifyRow) Scan(dest ...any) error {
 	if r.err != nil {
 		return r.err
 	}
-	if len(dest) != 2 {
-		return errors.New("fakeNotifyRow: expected two scan targets")
+	if len(dest) != 3 {
+		return errors.New("fakeNotifyRow: expected three scan targets")
 	}
 	*dest[0].(*string) = r.channel
 	*dest[1].(*string) = r.ts
+	*dest[2].(**string) = r.createdBy
 	return nil
 }
 
@@ -216,15 +220,16 @@ func TestNotifyThreadLookupSQLShape(t *testing.T) {
 	ctx := context.Background()
 	cutoff := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-	q := &fakeNotifyQuerier{row: &fakeNotifyRow{channel: "C1", ts: "111.222"}}
-	channel, ts, ok, err := lookupNotifyThread(ctx, q, "sess-1", cutoff)
+	q := &fakeNotifyQuerier{row: &fakeNotifyRow{channel: "C1", ts: "111.222", createdBy: strPtr("U786CREATOR")}}
+	channel, ts, creator, ok, err := lookupNotifyThread(ctx, q, "sess-1", cutoff)
 	if err != nil || !ok {
-		t.Fatalf("lookup = (%q, %q, %v, %v); want a hit", channel, ts, ok, err)
+		t.Fatalf("lookup = (%q, %q, %q, %v, %v); want a hit", channel, ts, creator, ok, err)
 	}
-	if channel != "C1" || ts != "111.222" {
-		t.Errorf("lookup = (%q, %q), want (C1, 111.222)", channel, ts)
+	if channel != "C1" || ts != "111.222" || creator != "U786CREATOR" {
+		t.Errorf("lookup = (%q, %q, %q), want (C1, 111.222, U786CREATOR)", channel, ts, creator)
 	}
 	if len(q.sqls) != 1 || !strings.Contains(q.sqls[0], "notify_threads") ||
+		!strings.Contains(q.sqls[0], "created_by") ||
 		!strings.Contains(q.sqls[0], "thread_key = $1") || !strings.Contains(q.sqls[0], "updated_at >= $2") {
 		t.Fatalf("unexpected lookup SQL: %v", q.sqls)
 	}
@@ -232,16 +237,22 @@ func TestNotifyThreadLookupSQLShape(t *testing.T) {
 		t.Fatalf("lookup args = %v, want [sess-1 cutoff]", q.args[0])
 	}
 
+	// A NULL created_by (pre-#786 row / notifier-authored root) scans as "".
+	qNull := &fakeNotifyQuerier{row: &fakeNotifyRow{channel: "C1", ts: "111.222"}}
+	if _, _, creator, ok, err := lookupNotifyThread(ctx, qNull, "sess-1", cutoff); err != nil || !ok || creator != "" {
+		t.Fatalf("NULL-creator lookup = (%q, %v, %v), want (\"\", true, nil)", creator, ok, err)
+	}
+
 	// An expired/absent row (pgx.ErrNoRows) is ok=false, never an error.
 	q2 := &fakeNotifyQuerier{row: &fakeNotifyRow{err: pgx.ErrNoRows}}
-	if _, _, ok, err := lookupNotifyThread(ctx, q2, "sess-1", cutoff); err != nil || ok {
+	if _, _, _, ok, err := lookupNotifyThread(ctx, q2, "sess-1", cutoff); err != nil || ok {
 		t.Fatalf("absent lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
 
 	// Query failures surface (the notifier fails open).
 	boom := errors.New("boom")
 	q3 := &fakeNotifyQuerier{row: &fakeNotifyRow{err: boom}}
-	if _, _, _, err := lookupNotifyThread(ctx, q3, "sess-1", cutoff); !errors.Is(err, boom) {
+	if _, _, _, _, err := lookupNotifyThread(ctx, q3, "sess-1", cutoff); !errors.Is(err, boom) {
 		t.Fatalf("lookup err = %v, want %v", err, boom)
 	}
 }
@@ -298,7 +309,7 @@ func TestNotifyThreadUpsertSQLShape(t *testing.T) {
 	ctx := context.Background()
 
 	ex := &fakeNotifyExecer{}
-	if err := upsertNotifyThread(ctx, ex, "sess-1", "C1", "111.222"); err != nil {
+	if err := upsertNotifyThread(ctx, ex, "sess-1", "C1", "111.222", "U786CREATOR"); err != nil {
 		t.Fatal(err)
 	}
 	if len(ex.sqls) != 1 {
@@ -308,15 +319,47 @@ func TestNotifyThreadUpsertSQLShape(t *testing.T) {
 	if !strings.Contains(sql, "INSERT INTO notify_threads") || !strings.Contains(sql, "ON CONFLICT (thread_key) DO UPDATE") {
 		t.Fatalf("unexpected upsert SQL: %s", sql)
 	}
-	if len(ex.args) != 1 || len(ex.args[0]) != 3 ||
-		ex.args[0][0] != any("sess-1") || ex.args[0][1] != any("C1") || ex.args[0][2] != any("111.222") {
-		t.Fatalf("upsert args = %v, want [sess-1 C1 111.222]", ex.args[0])
+	if !strings.Contains(sql, "created_by") || !strings.Contains(sql, "created_by = EXCLUDED.created_by") {
+		t.Fatalf("upsert SQL must persist created_by (issue #786): %s", sql)
+	}
+	if len(ex.args) != 1 || len(ex.args[0]) != 4 ||
+		ex.args[0][0] != any("sess-1") || ex.args[0][1] != any("C1") || ex.args[0][2] != any("111.222") ||
+		ex.args[0][3] != any("U786CREATOR") {
+		t.Fatalf("upsert args = %v, want [sess-1 C1 111.222 U786CREATOR]", ex.args[0])
 	}
 
 	boom := errors.New("boom")
 	ex2 := &fakeNotifyExecer{err: boom}
-	if err := upsertNotifyThread(ctx, ex2, "k", "c", "t"); !errors.Is(err, boom) {
+	if err := upsertNotifyThread(ctx, ex2, "k", "c", "t", ""); !errors.Is(err, boom) {
 		t.Fatalf("upsert err = %v, want %v", err, boom)
+	}
+}
+
+// strPtr is a tiny helper for the nullable created_by scan tests.
+func strPtr(s string) *string { return &s }
+
+// TestMigration012AddsNotifyThreadsCreatedBy pins the issue #786 migration:
+// version 12 exists among the embedded migrations and adds the nullable
+// created_by TEXT column to notify_threads (runMigrations applies it
+// alongside 001–011).
+func TestMigration012AddsNotifyThreadsCreatedBy(t *testing.T) {
+	t.Parallel()
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, m := range migrations {
+		if m.version != 12 {
+			continue
+		}
+		found = true
+		if !strings.Contains(m.sql, "ALTER TABLE notify_threads ADD COLUMN IF NOT EXISTS created_by TEXT") {
+			t.Errorf("migration %s does not add the nullable created_by column: %s", m.name, m.sql)
+		}
+	}
+	if !found {
+		t.Fatal("no migration version 12 found")
 	}
 }
 
@@ -403,18 +446,18 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	key := "itest-" + t.Name()
 
-	if _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
+	if _, _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
 		t.Fatalf("absent Lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
 	if key2, ok, err := s.LookupByThread(ctx, "C1", "111.222"); err != nil || ok || key2 != "" {
 		t.Fatalf("absent LookupByThread = (%q, %v, %v), want (\"\", false, nil)", key2, ok, err)
 	}
-	if err := s.Put(ctx, key, "C1", "111.222"); err != nil {
+	if err := s.Put(ctx, key, "C1", "111.222", "U786CREATOR"); err != nil {
 		t.Fatal(err)
 	}
-	channel, ts, ok, err := s.Lookup(ctx, key)
-	if err != nil || !ok || channel != "C1" || ts != "111.222" {
-		t.Fatalf("Lookup = (%q, %q, %v, %v), want (C1, 111.222, true, nil)", channel, ts, ok, err)
+	channel, ts, creator, ok, err := s.Lookup(ctx, key)
+	if err != nil || !ok || channel != "C1" || ts != "111.222" || creator != "U786CREATOR" {
+		t.Fatalf("Lookup = (%q, %q, %q, %v, %v), want (C1, 111.222, U786CREATOR, true, nil)", channel, ts, creator, ok, err)
 	}
 	// Reverse lookup (issue #532): the same (channel, thread_ts) pair
 	// resolves back to the correlation key.
@@ -422,7 +465,9 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 		t.Fatalf("LookupByThread = (%q, %v, %v), want (%q, true, nil)", key2, ok, err, key)
 	}
 	// Upsert on the same key overwrites (re-root refresh), never duplicates.
-	if err := s.Put(ctx, key, "C2", "333.444"); err != nil {
+	// The re-root with an empty creator clears the column (last-write-wins,
+	// matching the memory store).
+	if err := s.Put(ctx, key, "C2", "333.444", ""); err != nil {
 		t.Fatal(err)
 	}
 	// The re-root overwrote the row: the OLD (channel, thread_ts) pair no
@@ -433,9 +478,9 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 	if key2, ok, err := s.LookupByThread(ctx, "C2", "333.444"); err != nil || !ok || key2 != key {
 		t.Fatalf("LookupByThread = (%q, %v, %v), want (%q, true, nil)", key2, ok, err, key)
 	}
-	channel, ts, ok, err = s.Lookup(ctx, key)
-	if err != nil || !ok || channel != "C2" || ts != "333.444" {
-		t.Fatalf("Lookup after re-root = (%q, %q, %v, %v), want (C2, 333.444, true, nil)", channel, ts, ok, err)
+	channel, ts, creator, ok, err = s.Lookup(ctx, key)
+	if err != nil || !ok || channel != "C2" || ts != "333.444" || creator != "" {
+		t.Fatalf("Lookup after re-root = (%q, %q, %q, %v, %v), want (C2, 333.444, \"\", true, nil)", channel, ts, creator, ok, err)
 	}
 	var n int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM notify_threads WHERE thread_key = $1`, key).Scan(&n); err != nil {
@@ -450,7 +495,7 @@ func TestPostgresNotifyThreadStoreRoundTrip(t *testing.T) {
 	if _, err := s.pool.Exec(ctx, `UPDATE notify_threads SET updated_at = now() - interval '30 days' WHERE thread_key = $1`, key); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
+	if _, _, _, ok, err := s.Lookup(ctx, key); err != nil || ok {
 		t.Fatalf("expired Lookup = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
 	if _, ok, err := s.LookupByThread(ctx, "C2", "333.444"); err != nil || ok {

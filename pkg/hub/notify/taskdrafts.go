@@ -90,7 +90,7 @@ func (n *Notifier) postTaskDraftMessages(ctx context.Context, key, sessionID str
 	defer cancel()
 	var threadChannel, threadTS string
 	if key != "" {
-		ch, ts, ok, err := n.threads.Lookup(ctx, key)
+		ch, ts, _, ok, err := n.threads.Lookup(ctx, key)
 		switch {
 		case err != nil:
 			n.logThreadErr("thread lookup", err)
@@ -123,7 +123,7 @@ func (n *Notifier) deliverTaskDraft(ctx context.Context, sessionID string, task 
 		seamKey = draftseam.TaskKey(sessionID, task.ID)
 	}
 	if seamKey != "" && n.taskDraftUpdatable(ctx, seamKey, task) {
-		ch, ts, _, _ := n.threads.Lookup(ctx, seamKey) // guaranteed present by the check above
+		ch, ts, _, _, _ := n.threads.Lookup(ctx, seamKey) // guaranteed present by the check above
 		if uerr := n.taskDraftUpdate(ctx, ch, ts, text); uerr == nil {
 			return
 		} else if !errors.Is(uerr, errStaleThread) {
@@ -146,7 +146,7 @@ func (n *Notifier) taskDraftUpdatable(ctx context.Context, seamKey string, task 
 	if n.tasks == nil {
 		return false
 	}
-	ch, ts, ok, err := n.threads.Lookup(ctx, seamKey)
+	ch, ts, _, ok, err := n.threads.Lookup(ctx, seamKey)
 	if err != nil || !ok || ts == "" || ch == "" {
 		return false
 	}
@@ -239,7 +239,7 @@ func (n *Notifier) postTaskDraft(ctx context.Context, text, seamKey string, task
 		if err == nil {
 			if seamKey != "" && res.TS != "" {
 				ch := firstNonEmpty(res.Channel, threadChannel)
-				if perr := n.threads.Put(ctx, seamKey, ch, res.TS); perr != nil {
+				if perr := n.threads.Put(ctx, seamKey, ch, res.TS, ""); perr != nil {
 					n.logThreadErr("thread record", perr)
 				}
 				if n.tasks != nil && task.ID != "" {

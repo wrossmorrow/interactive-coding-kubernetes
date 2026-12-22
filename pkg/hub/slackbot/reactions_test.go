@@ -34,9 +34,9 @@ func reactionAPI(eventType, user, reaction, channel, ts, itemType string) map[st
 func seamThreads(t *testing.T) *memThreads {
 	t.Helper()
 	th := newMemThreads()
-	_ = th.Put(context.Background(), draftseam.Key("sess-9", 1, draftseam.TitleFingerprint(threeDrafts()[1].Title)), "C1", "444.555")
-	_ = th.Put(context.Background(), "sess-9", "C1", "333.444")
-	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333")
+	_ = th.Put(context.Background(), draftseam.Key("sess-9", 1, draftseam.TitleFingerprint(threeDrafts()[1].Title)), "C1", "444.555", "")
+	_ = th.Put(context.Background(), "sess-9", "C1", "333.444", "")
+	_ = th.Put(context.Background(), "pr:o/r#7", "C1", "222.333", "")
 	return th
 }
 
@@ -465,7 +465,7 @@ func TestReactionStaleDraftRefused(t *testing.T) {
 		slack := &slackFake{}
 		srv := newFakeServer(t, slack)
 		th := newMemThreads()
-		_ = th.Put(context.Background(), seamKey, "C1", "444.555")
+		_ = th.Put(context.Background(), seamKey, "C1", "444.555", "")
 		selector := &fakeSelector{}
 		l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", &fakeDispatch{}, th, &fakeTokens{}, "U1", func(c *Config) {
 			c.DraftSelector = selector

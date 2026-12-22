@@ -151,7 +151,7 @@ func TestAuditWaveWrapClosedForkKeepsAuditRootThread(t *testing.T) {
 	markAuditWaveFixture(t, srv, "HOLD")
 	threads := notify.NewMemoryThreadStore(time.Hour)
 	srv.notifyThreadStore = threads
-	if err := threads.Put(ctx, "sess-wave", "C-audit", "222.333"); err != nil {
+	if err := threads.Put(ctx, "sess-wave", "C-audit", "222.333", ""); err != nil {
 		t.Fatal(err)
 	}
 	seedWaveTask(t, tasks, "task-af-1", 1, state.TaskStatusSolving)
@@ -175,7 +175,7 @@ func TestAuditWaveWrapClosedForkKeepsAuditRootThread(t *testing.T) {
 	}
 	// The fork re-threads onto the audit root (issue #665 chat.update
 	// refresh keys on the recorded root, not the fork's own name).
-	ch, tsRef, ok, err := threads.Lookup(ctx, forkID)
+	ch, tsRef, _, ok, err := threads.Lookup(ctx, forkID)
 	if err != nil {
 		t.Fatal(err)
 	}

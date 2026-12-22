@@ -546,6 +546,7 @@ type fields struct {
 	deletions       int    // deleted lines (pr_merged)
 	automerge       string // merge-gate verdict (pr_* events; issue #785): eligible/blocked/unknown
 	automergeReason string // blocked-verdict cause (pr_* events; issue #785)
+	mention         string // controlled "<@USERID>" token for a human-loop trigger (issue #786); empty = no mention. Already pattern-validated at resolve time — never runs through slackEscape (the escape would kill the mention); the token is built only from IDs matching slackUserIDPattern.
 	linkedIssue     int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
 	summary         string // final-assistant-message excerpt (planner_turn_end, issue #554)
 	fullText        string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
@@ -721,7 +722,7 @@ func (n *Notifier) rootPlannerSession(ctx context.Context, ev events.Event) {
 	if strings.HasPrefix(name, slackPlanNamePrefix) {
 		return // /plan-originated (name guard): slackbot owns the root
 	}
-	if _, ts, ok, err := n.threads.Lookup(ctx, sessionID); err != nil {
+	if _, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err != nil {
 		// Fail closed: the origin is undeterminable while the store is
 		// erroring; posting a root anyway would guarantee a duplicate for a
 		// Slack-originated session that slackbot has not mapped yet.
@@ -1402,13 +1403,15 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 	// existing thread, and the render drops the redundant planner-turn
 	// chrome exactly when it does.
 	threaded := false
-	var threadChannel, threadTS string
+	var threadChannel, threadTS, creator string
 	if key != "" {
 		// The stored channel is informational (an incoming webhook always
-		// posts to its bound channel); thread_ts drives the reply.
+		// posts to its bound channel); thread_ts drives the reply. createdBy
+		// rides the same row (issue #786): the invoking Slack member the
+		// listeners recorded when they rooted the thread.
 		var ok bool
 		var err error
-		threadChannel, threadTS, ok, err = n.threads.Lookup(ctx, key)
+		threadChannel, threadTS, creator, ok, err = n.threads.Lookup(ctx, key)
 		switch {
 		case err != nil:
 			n.logThreadErr("thread lookup", err)
@@ -1423,11 +1426,23 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// pr_merged for the same PR find it directly (and a restart with
 			// a Postgres-backed store keeps it); a miss falls through to
 			// today's behavior — the PR roots under its own key.
-			if _, ts, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
+			if _, ts, ac, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
 				threaded = true
 				threadTS = ts
+				creator = ac
 			}
 		}
+	}
+	// Mention resolution (issue #786): when this delivery is a human-loop
+	// trigger (an APPROVE'd PR the hub cannot automerge, or a session that
+	// stalled awaiting a human turn), @-mention the thread's original author
+	// so the moment is not a silent line in a busy channel. The creator
+	// rides the thread row already resolved above (or the alias hit); no
+	// creator, an expired row, a store error, or an ID outside the strict
+	// Slack pattern renders the message as before — the mention is purely
+	// additive and never gates delivery.
+	if mentionTriggered(ev.Type, f) && slackUserIDPattern.MatchString(creator) {
+		f.mention = "<@" + creator + ">"
 	}
 	payload := n.slackPayloadFor(ev, f, draftCount, threaded)
 	if threaded {
@@ -1456,11 +1471,13 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// root's TTL must not be perpetually extended by activity.
 			if !threaded {
 				n.recordThread(ctx, key, res)
-				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS)
+				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS, "")
 			} else {
 				// A threaded post replies into the root the existing mapping
-				// points at; mirror the issue alias onto that same root.
-				n.mirrorIssueThread(ctx, ev, f, threadChannel, threadTS)
+				// points at; mirror the issue alias onto that same root,
+				// propagating the source row's creator so the issue:/pr:
+				// keys inherit it (issue #786).
+				n.mirrorIssueThread(ctx, ev, f, threadChannel, threadTS, creator)
 			}
 			if len(drafts) > 0 {
 				// Fan-out only after the overview landed: the per-draft
@@ -1528,32 +1545,35 @@ func (n *Notifier) slackPayloadFor(ev events.Event, f fields, drafts int, thread
 // ("issue:<repo>#<M>") and, on a hit, copy it under the PR key so later
 // lifecycle events (pr_review/pr_merged) thread into the same /plan thread
 // without re-deriving. The issue mapping is written by mirrorIssueThread on
-// every issue_created delivery. Returns the aliased (channel, ts) on a hit;
-// on a miss (the issue was never planned via a mapped session, or the alias
-// entry expired) nothing is recorded and the caller falls through to its own
-// root.
-func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.Event, f fields) (string, string, bool) {
+// every issue_created delivery. The aliased creator (issue #786) rides
+// along: the PR key inherits the issue row's creator, so a pr_review
+// approved-not-automergeable trigger resolves the /plan session's Slack
+// author through the pr:→issue: alias chain. Returns the aliased
+// (channel, ts, creator) on a hit; on a miss (the issue was never planned
+// via a mapped session, or the alias entry expired) nothing is recorded and
+// the caller falls through to its own root.
+func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.Event, f fields) (string, string, string, bool) {
 	if ev.Type != "pr_opened" || f.linkedIssue <= 0 || !strings.HasPrefix(key, "pr:") {
-		return "", "", false
+		return "", "", "", false
 	}
 	repo := firstNonEmpty(f.repo, ev.Repo)
 	if repo == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	issueKey := "issue:" + repo + "#" + strconv.Itoa(f.linkedIssue)
-	ch, ts, ok, err := n.threads.Lookup(ctx, issueKey)
+	ch, ts, creator, ok, err := n.threads.Lookup(ctx, issueKey)
 	if err != nil {
 		n.logThreadErr("thread lookup", err)
-		return "", "", false
+		return "", "", "", false
 	}
 	if !ok || ts == "" {
 		// Alias miss: root the PR normally; never record a bogus alias.
-		return "", "", false
+		return "", "", "", false
 	}
-	if err := n.threads.Put(ctx, key, ch, ts); err != nil {
+	if err := n.threads.Put(ctx, key, ch, ts, creator); err != nil {
 		n.logThreadErr("thread record", err)
 	}
-	return ch, ts, true
+	return ch, ts, creator, true
 }
 
 // mirrorIssueThread records the planner-thread alias for issue_created
@@ -1569,7 +1589,11 @@ func (n *Notifier) aliasIssueThread(ctx context.Context, key string, ev events.E
 // both the memory and Postgres stores) deterministically prefers non-"#"
 // session keys, so slackbot.forwardThreadReply never resolves a
 // planner-thread reply to a dropped "#" key (the #555 review invariant).
-func (n *Notifier) mirrorIssueThread(ctx context.Context, ev events.Event, f fields, channel, ts string) {
+// createdBy (issue #786) is the source row's creator: "" when the event
+// rooted fresh (the notifier knows no human), or the Slack member ID of the
+// thread it replied into, so the issue key inherits the /plan session's
+// author for the pr:→issue: mention chain.
+func (n *Notifier) mirrorIssueThread(ctx context.Context, ev events.Event, f fields, channel, ts, createdBy string) {
 	if ev.Type != "issue_created" || channel == "" || ts == "" || f.issueNumber <= 0 {
 		return
 	}
@@ -1577,7 +1601,7 @@ func (n *Notifier) mirrorIssueThread(ctx context.Context, ev events.Event, f fie
 	if repo == "" {
 		return
 	}
-	if err := n.threads.Put(ctx, "issue:"+repo+"#"+strconv.Itoa(f.issueNumber), channel, ts); err != nil {
+	if err := n.threads.Put(ctx, "issue:"+repo+"#"+strconv.Itoa(f.issueNumber), channel, ts, createdBy); err != nil {
 		n.logThreadErr("thread record", err)
 	}
 }
@@ -1604,7 +1628,7 @@ func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostRe
 		}
 		return
 	}
-	if err := n.threads.Put(ctx, key, res.Channel, res.TS); err != nil {
+	if err := n.threads.Put(ctx, key, res.Channel, res.TS, ""); err != nil {
 		n.logThreadErr("thread record", err)
 	}
 }
@@ -2067,6 +2091,16 @@ func compactStatusLine(eventType string, f fields) (string, bool) {
 	default:
 		return "", false
 	}
+	// Mention lead-in (issue #786): a human-loop trigger (approved-but-
+	// blocked PR, needs-attention stall) @-mentions the thread's original
+	// author as the first body segment. The token is built ONLY from a
+	// creator that matched slackUserIDPattern (deliver's resolver), so it
+	// deliberately bypasses slackEscape — escaping would render the
+	// mention inert — exactly the way the validated session/task link
+	// tokens below bypass it (TestSessionLinkNotEscaped).
+	if f.mention != "" {
+		parts = append([]string{f.mention}, parts...)
+	}
 	// Deep links close the line inline: the board task card (when the event
 	// carries one) then the session view, matching the old render's trailing
 	// link lines.
@@ -2117,6 +2151,35 @@ func prAutomergeChip(f fields) string {
 	default:
 		return ""
 	}
+}
+
+// slackUserIDPattern is the strict Slack user-ID pattern a stored thread
+// creator must match before it becomes a live <@USERID> mention (issue
+// #786): a user/bot/workspace-app ID starts with U/W and is followed by at
+// least 5 uppercase-alphanumeric characters, anchored end-to-end so no
+// mrkdwn-breaking tail can ride along. Anchoring matters because the token
+// bypasses slackEscape (the escape would kill the mention): an injected or
+// corrupted stored value that fails the pattern renders as nothing at all
+// (fail open — the message renders as before), never as escaped text or a
+// forged mention. Same bypass-by-validation posture as the session/task
+// deep links (sessionIDPattern, TestSessionLinkNotEscaped).
+var slackUserIDPattern = regexp.MustCompile(`^[USW][A-Z0-9]{5,}$`)
+
+// mentionTriggered reports whether an event is a human-loop trigger whose
+// delivery should @-mention the thread's original author (issue #786): a
+// pr_review whose derived state is "approved" while the automerge verdict
+// (issue #785) is "blocked" — the PR needs a human to merge it — and a
+// session_updated needs-attention stall awaiting a human turn. Future
+// human-loop signals (e.g. the board's needs-human label) reuse the same
+// predicate plus the creator resolver in deliver.
+func mentionTriggered(eventType string, f fields) bool {
+	switch eventType {
+	case "session_updated":
+		return f.status == "needs-attention"
+	case "pr_review":
+		return f.status == "approved" && f.automerge == "blocked"
+	}
+	return false
 }
 
 // issueURLPattern mirrors prURLPattern for issues: the strict github.com

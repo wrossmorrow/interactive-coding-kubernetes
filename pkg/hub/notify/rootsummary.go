@@ -625,7 +625,7 @@ func (n *Notifier) updateRoot(ctx context.Context, key string) {
 	if !changed {
 		return
 	}
-	ch, ts, ok, err := n.threads.Lookup(ctx, key)
+	ch, ts, _, ok, err := n.threads.Lookup(ctx, key)
 	if err != nil {
 		n.logRootErr("root summary thread lookup", err)
 		return

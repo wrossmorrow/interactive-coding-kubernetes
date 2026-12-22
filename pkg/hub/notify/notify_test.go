@@ -1471,12 +1471,12 @@ func waitForMapping(t *testing.T, store ThreadStore, key, wantChannel, wantTS st
 	t.Helper()
 	deadline := time.After(5 * time.Second)
 	for {
-		if ch, ts, ok, err := store.Lookup(context.Background(), key); err == nil && ok && ch == wantChannel && ts == wantTS {
+		if ch, ts, _, ok, err := store.Lookup(context.Background(), key); err == nil && ok && ch == wantChannel && ts == wantTS {
 			return
 		}
 		select {
 		case <-deadline:
-			ch, ts, ok, err := store.Lookup(context.Background(), key)
+			ch, ts, _, ok, err := store.Lookup(context.Background(), key)
 			t.Fatalf("mapping %s = (%q, %q, %v, %v), want (%q, %q, true, nil)", key, ch, ts, ok, err, wantChannel, wantTS)
 		case <-time.After(5 * time.Millisecond):
 		}
@@ -1492,7 +1492,7 @@ func TestPREventIssueAliasThreadsIntoPlannerThread(t *testing.T) {
 	stub, srv := newSlackStub(t)
 	store := newMemoryThreadStore(time.Hour, time.Now)
 	ctx0 := context.Background()
-	if err := store.Put(ctx0, "issue:o/r#7", "C1", "222.0001"); err != nil {
+	if err := store.Put(ctx0, "issue:o/r#7", "C1", "222.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "pr_opened,pr_review,pr_merged", func(c *Config) {
@@ -1510,7 +1510,7 @@ func TestPREventIssueAliasThreadsIntoPlannerThread(t *testing.T) {
 	}
 	// The alias was recorded under the PR key with the issue thread's
 	// channel/ts (survives a restart with a Postgres-backed store).
-	if ch, ts, ok, err := store.Lookup(ctx, "pr:o/r#42"); err != nil || !ok || ch != "C1" || ts != "222.0001" {
+	if ch, ts, _, ok, err := store.Lookup(ctx, "pr:o/r#42"); err != nil || !ok || ch != "C1" || ts != "222.0001" {
 		t.Fatalf("pr:o/r#42 alias = (%q, %q, %v, %v), want (C1, 222.0001, true, nil)", ch, ts, ok, err)
 	}
 
@@ -1579,7 +1579,7 @@ func TestPREventIssueAliasMissRootsNormally(t *testing.T) {
 	// No bogus alias: the PR key maps to its own root, and the issue key is
 	// still absent.
 	waitForMapping(t, store, "pr:o/r#42", "C1", tsAt(1))
-	if _, _, ok, _ := store.Lookup(ctx, "issue:o/r#7"); ok {
+	if _, _, _, ok, _ := store.Lookup(ctx, "issue:o/r#7"); ok {
 		t.Fatal("alias miss must not create an issue:o/r#7 entry")
 	}
 	// A follow-up review still threads under the PR's own root (alias path
@@ -2086,7 +2086,7 @@ func TestBotTokenTransportThreadsViaChatPostMessage(t *testing.T) {
 	if threads.puts.Load() != 1 {
 		t.Fatalf("ThreadStore.Put calls = %d, want 1 (root ts persisted)", threads.puts.Load())
 	}
-	if ch, ts, ok, err := threads.memory.Lookup(ctx, "s1"); err != nil || !ok || ts != tsAt(1) || ch != "C1" {
+	if ch, ts, _, ok, err := threads.memory.Lookup(ctx, "s1"); err != nil || !ok || ts != tsAt(1) || ch != "C1" {
 		t.Fatalf("thread mapping = (%q, %q, %v, %v), want (%q, %q, true, nil)", ch, ts, ok, err, "C1", tsAt(1))
 	}
 
@@ -2143,7 +2143,7 @@ func TestDeploymentUpdatedThreadsPerRepoTag(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	if ch, ts, ok, err := threads.memory.Lookup(ctx, "deployment:o/r#v1.2.3"); err != nil || !ok || ts != tsAt(1) || ch != "C1" {
+	if ch, ts, _, ok, err := threads.memory.Lookup(ctx, "deployment:o/r#v1.2.3"); err != nil || !ok || ts != tsAt(1) || ch != "C1" {
 		t.Fatalf("thread mapping = (%q, %q, %v, %v), want (\"C1\", %q, true, nil)", ch, ts, ok, err, tsAt(1))
 	}
 
@@ -2178,7 +2178,7 @@ func TestDeploymentUpdatedThreadsPerRepoTag(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	if ch, ts, ok, err := threads.memory.Lookup(ctx, "deployment:o/r#v2.0.0"); err != nil || !ok || ts != tsAt(3) || ch != "C1" {
+	if ch, ts, _, ok, err := threads.memory.Lookup(ctx, "deployment:o/r#v2.0.0"); err != nil || !ok || ts != tsAt(3) || ch != "C1" {
 		t.Fatalf("v2.0.0 mapping = (%q, %q, %v, %v), want (\"C1\", %q, true, nil)", ch, ts, ok, err, tsAt(3))
 	}
 }
@@ -2765,7 +2765,7 @@ func TestIssueCreatedThreadsUnderSessionRoot(t *testing.T) {
 	ctx := context.Background()
 	// The /plan root was recorded for the session (e.g. by the slackbot
 	// listener or a prior notifier event).
-	if err := threads.Put(ctx, "s1", "C1", tsAt(1)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(1), ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "issue_created", func(c *Config) {
@@ -2996,7 +2996,7 @@ func TestPlannerTurnEndThreadsUnderSessionRoot(t *testing.T) {
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
 	ctx := context.Background()
-	if err := threads.Put(ctx, "s1", "C1", tsAt(1)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(1), ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) {
@@ -3035,7 +3035,7 @@ func TestThreadedPlannerTurnDropsRootChrome(t *testing.T) {
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
 	ctx := context.Background()
-	if err := threads.Put(ctx, "s1", "C1", tsAt(5)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(5), ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) {
@@ -3128,7 +3128,7 @@ func TestThreadedPlannerTurnEmptyBodyFallback(t *testing.T) {
 	stub, srv := newSlackStub(t)
 	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
 	ctx := context.Background()
-	if err := threads.Put(ctx, "s1", "C1", tsAt(7)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(7), ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "planner_turn_end", func(c *Config) {
@@ -3936,7 +3936,7 @@ func TestPlannerSessionStartedSlackOriginSkipped(t *testing.T) {
 	n.Start(ctx)
 
 	// Audit session with a recorded slackbot root: nothing posts.
-	if err := threads.Put(ctx, "audit-9", "C1", tsAt(1)); err != nil {
+	if err := threads.Put(ctx, "audit-9", "C1", tsAt(1), ""); err != nil {
 		t.Fatal(err)
 	}
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "audit-9",
@@ -3977,8 +3977,8 @@ func TestPlannerSessionStartedThreadLookupErrorSkipsRoot(t *testing.T) {
 // review): it drives the notifier's fail-closed Lookup-error path.
 type errThreadStore struct{ err error }
 
-func (e errThreadStore) Lookup(context.Context, string) (string, string, bool, error) {
-	return "", "", false, e.err
+func (e errThreadStore) Lookup(context.Context, string) (string, string, string, bool, error) {
+	return "", "", "", false, e.err
 }
 
 func (e errThreadStore) LookupByThread(context.Context, string, string) (string, bool, error) {
@@ -3989,7 +3989,7 @@ func (e errThreadStore) LookupAllByThread(context.Context, string, string) ([]st
 	return nil, e.err
 }
 
-func (e errThreadStore) Put(context.Context, string, string, string) error { return e.err }
+func (e errThreadStore) Put(context.Context, string, string, string, string) error { return e.err }
 
 // TestPlannerSessionStartedUnconfiguredNotifierInert: with no sink
 // configured the notifier cannot even be constructed — a UI audit never
@@ -4117,7 +4117,7 @@ func TestReleaseCreatedThreadsUnderAuditSessionRoot(t *testing.T) {
 	ctx := context.Background()
 	// The /audit root was recorded for the session (by the slackbot listener
 	// or the notifier's planner-session root).
-	if err := threads.Put(ctx, "s-audit", "C1", tsAt(1)); err != nil {
+	if err := threads.Put(ctx, "s-audit", "C1", tsAt(1), ""); err != nil {
 		t.Fatal(err)
 	}
 	n := newTestNotifier(t, evtLog, srv.URL, "release_created", func(c *Config) {
@@ -4163,4 +4163,247 @@ func TestReleaseCreatedSlackOriginSuppressed(t *testing.T) {
 	mustPublish(t, ctx, log, events.Event{Type: "release_created", Repo: "o/r", SessionID: "s-audit",
 		Payload: releaseCreatedPayload("v1.0.1", "s-audit", "")})
 	rec.waitForPosts(t, 1)
+}
+
+// ---------- @-mentioning the thread's original author (issue #786) ----------
+
+// prBlockedReviewPayload builds a pr_review "approved" payload carrying the
+// automerge verdict "blocked" (issue #785) — the human-loop trigger whose
+// delivery must @-mention the thread's creator (issue #786).
+func prBlockedReviewPayload(prNumber int) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"repo":             "o/r",
+		"pr_number":        prNumber,
+		"title":            "Mention me",
+		"html_url":         fmt.Sprintf("https://github.com/o/r/pull/%d", prNumber),
+		"action":           "approved",
+		"reviewer":         "rev",
+		"automerge":        "blocked",
+		"automerge_reason": "blocked path: .github/**",
+	})
+	return b
+}
+
+// stubBodyText returns the last mrkdwn text line of the i-th recorded stub
+// body (lastBodyText works on the raw body string).
+func stubBodyText(t *testing.T, s *slackStub, i int) string {
+	t.Helper()
+	b, err := json.Marshal(s.bodyOf(t, i))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lastBodyText(t, string(b))
+}
+
+// TestMentionBlockedApprovalMentionsThreadCreator: a pr_review that is
+// approved while the automerge verdict is "blocked" @-mentions the creator
+// stored on the thread's row. The creator arrives via the #553 alias chain:
+// the seeded issue row's creator is inherited by the pr: alias key, so the
+// mention resolves without a hand-seeded pr: entry.
+func TestMentionBlockedApprovalMentionsThreadCreator(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	if err := store.Put(context.Background(), "issue:o/r#7", "C1", "222.0001", "U786AUTH"); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "pr_opened,pr_review", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_opened", Repo: "o/r",
+		Payload: prLifecyclePayloadHead(42, "Fix", "bot/issue-7")})
+	stub.waitForPosts(t, 1)
+	// The alias inherits the source row's creator (issue #786 propagation).
+	ch, ts, creator, ok, err := store.Lookup(ctx, "pr:o/r#42")
+	if err != nil || !ok || ch != "C1" || ts != "222.0001" || creator != "U786AUTH" {
+		t.Fatalf("pr:o/r#42 alias = (%q, %q, %q, %v, %v), want (C1, 222.0001, U786AUTH, true, nil)", ch, ts, creator, ok, err)
+	}
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prBlockedReviewPayload(42)})
+	stub.waitForPosts(t, 2)
+	if ts, ok := stub.threadTSOf(t, 1); !ok || ts != "222.0001" {
+		t.Fatalf("pr_review thread_ts = (%q, %v), want (\"222.0001\", true)", ts, ok)
+	}
+	if got := stubBodyText(t, stub, 1); !strings.Contains(got, "<@U786AUTH>") {
+		t.Fatalf("blocked approval line = %q, want the live <@U786AUTH> mention", got)
+	}
+}
+
+// TestMentionNeedsAttentionMentionsThreadCreator: a needs-attention session
+// stall @-mentions the creator stored on the session's thread row.
+func TestMentionNeedsAttentionMentionsThreadCreator(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	if err := store.Put(context.Background(), "s786", "C1", "111.222", "U786AUTH"); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "needs-attention", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s786",
+		Payload: sessionUpdatedPayload(t, "s786", "needs-attention")})
+	stub.waitForPosts(t, 1)
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != "111.222" {
+		t.Fatalf("needs-attention thread_ts = (%q, %v), want (\"111.222\", true)", ts, ok)
+	}
+	if got := stubBodyText(t, stub, 0); !strings.Contains(got, "<@U786AUTH>") {
+		t.Fatalf("needs-attention line = %q, want the live <@U786AUTH> mention", got)
+	}
+}
+
+// TestMentionMirrorAliasInheritsSessionCreator: the issue_created mirror
+// (mirrorIssueThread) propagates the threaded row's creator onto the
+// issue: alias key, so a later blocked pr_review mentioning the creator
+// resolves even though the issue thread is the session's thread.
+func TestMentionMirrorAliasInheritsSessionCreator(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	if err := store.Put(context.Background(), "s786", "C1", "111.222", "U786AUTH"); err != nil {
+		t.Fatal(err)
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "issue_created,pr_review", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r",
+		Payload: issueCreatedPayload(7, "Fix the thing", "s786", false, false)})
+	stub.waitForPosts(t, 1)
+	// The mirror Put lands after the post response is read: poll for it.
+	var creator string
+	var ok bool
+	deadline := time.After(5 * time.Second)
+	for {
+		var err error
+		_, _, creator, ok, err = store.Lookup(ctx, "issue:o/r#7")
+		if err == nil && ok {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("issue:o/r#7 mirror never landed (ok=%v, err=%v), want creator U786AUTH", ok, err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if creator != "U786AUTH" {
+		t.Fatalf("issue:o/r#7 mirror creator = %q, want U786AUTH (the threaded row's creator)", creator)
+	}
+}
+
+// TestMentionInvalidStoredCreatorRendersInert: an injected or malformed
+// stored creator ID never becomes a live mention — the strict Slack pattern
+// gates the bypass-by-validation, so the line renders exactly as it would
+// without a creator (no "<@" token, no forwarded "<!here").
+func TestMentionInvalidStoredCreatorRendersInert(t *testing.T) {
+	for _, bad := range []string{
+		"U12345><!here", // mention-syntax injection
+		"u786auth",      // lowercase
+		"U123",          // too short for the {5,} tail
+		"U786 AUTH",     // embedded space
+		"<@U786AUTH>",   // already-token form
+		"BOT123456",     // wrong prefix
+		"",              // absent creator (notifier-authored root)
+	} {
+		name := "creator=" + bad
+		if bad == "" {
+			name = "creator=<absent>"
+		}
+		t.Run(name, func(t *testing.T) {
+			evtLog := events.NewMemoryEventLog(64)
+			stub, srv := newSlackStub(t)
+			store := newMemoryThreadStore(time.Hour, time.Now)
+			if err := store.Put(context.Background(), "s-bad", "C1", "111.222", bad); err != nil {
+				t.Fatal(err)
+			}
+			n := newTestNotifier(t, evtLog, srv.URL, "needs-attention", func(c *Config) {
+				c.ThreadStore = store
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n.Start(ctx)
+
+			mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "s-bad",
+				Payload: sessionUpdatedPayload(t, "s-bad", "needs-attention")})
+			stub.waitForPosts(t, 1)
+			got := stubBodyText(t, stub, 0)
+			if strings.Contains(got, "<@") || strings.Contains(got, "<!here") {
+				t.Fatalf("invalid creator %q leaked live mention syntax: %q", bad, got)
+			}
+		})
+	}
+}
+
+// TestMentionFailOpenOnStoreError: a failing thread store (lookup error) is
+// a fail-open path — the message still posts, rendered exactly as before,
+// with no mention.
+func TestMentionFailOpenOnStoreError(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	rec, ts := newRecorder(t)
+	n := newTestNotifier(t, evtLog, ts.URL, "pr_review", func(c *Config) {
+		c.ThreadStore = brokenThreadStore{}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_review", Repo: "o/r",
+		Payload: prBlockedReviewPayload(42)})
+	bodies := rec.waitForPosts(t, 1)
+	if got := lastBodyText(t, bodies[0]); strings.Contains(got, "<@") {
+		t.Fatalf("blocked approval on a store error leaked a mention: %q", got)
+	}
+}
+
+// TestSlackUserIDPatternAndMentionTriggered pins the two gates: the strict
+// Slack user-ID pattern an unsafe store value must match, and the
+// human-loop trigger predicate.
+func TestSlackUserIDPatternAndMentionTriggered(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"U786AUTH", true},
+		{"USERS123", true},
+		{"W123456789", true},
+		{"", false},
+		{"u786auth", false},
+		{"U1234", false}, // tail shorter than 5
+		{"U786AUTH>", false},
+		{"<@U786AUTH>", false},
+		{"BOT123456", false},
+		{"U786AUTH ", false},
+	} {
+		if got := slackUserIDPattern.MatchString(tc.id); got != tc.want {
+			t.Errorf("slackUserIDPattern.MatchString(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		eventType string
+		f         fields
+		want      bool
+	}{
+		{"session_updated", fields{status: "needs-attention"}, true},
+		{"session_updated", fields{status: "active"}, false},
+		{"pr_review", fields{status: "approved", automerge: "blocked"}, true},
+		{"pr_review", fields{status: "approved", automerge: "eligible"}, false},
+		{"pr_review", fields{status: "changes_requested", automerge: "blocked"}, false},
+		{"pr_opened", fields{status: "approved", automerge: "blocked"}, false},
+	} {
+		if got := mentionTriggered(tc.eventType, tc.f); got != tc.want {
+			t.Errorf("mentionTriggered(%q, %+v) = %v, want %v", tc.eventType, tc.f, got, tc.want)
+		}
+	}
 }

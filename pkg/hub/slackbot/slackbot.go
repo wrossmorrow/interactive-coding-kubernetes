@@ -902,8 +902,10 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 	// notified event as soon as the session exists, and its Lookup miss would
 	// post its own root whose recordThread Put could land after and overwrite
 	// this one (session-key convention: the key IS the session id). Recorded
-	// regardless of the prompt outcome.
-	if perr := l.threads.Put(ctx, id, rootChannel, rootTS); perr != nil {
+	// regardless of the prompt outcome. The invoking member rides the row
+	// (issue #786): a later needs-attention stall @-mentions the human whose
+	// /plan started the conversation.
+	if perr := l.threads.Put(ctx, id, rootChannel, rootTS, sp.UserID); perr != nil {
 		l.logf("slackbot: /plan thread record failed for %s: %v", id, perr)
 	}
 	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)
@@ -1019,8 +1021,9 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 	}
 	id := meta.SessionID
 	// Record the mapping before the daemon wait, mirroring runPlan: a
-	// notified event in that window must never orphan the /audit root.
-	if perr := l.threads.Put(ctx, id, rootChannel, rootTS); perr != nil {
+	// notified event in that window must never orphan the /audit root. The
+	// invoking member rides the row (issue #786).
+	if perr := l.threads.Put(ctx, id, rootChannel, rootTS, sp.UserID); perr != nil {
 		l.logf("slackbot: /audit thread record failed for %s: %v", id, perr)
 	}
 	promptErr := l.waitForDaemonAndPrompt(ctx, id, prompt)

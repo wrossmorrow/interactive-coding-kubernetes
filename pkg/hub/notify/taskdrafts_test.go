@@ -96,7 +96,7 @@ func TestTaskDraftFanOutOneMessagePerTaskWithReceipts(t *testing.T) {
 	t.Cleanup(func() { _ = tasks.Close() })
 	a, b := seedTaskDrafts(t, tasks, "s1")
 	stub, threads := taskDraftNotifier(t, evtLog, tasks)
-	if err := threads.Put(ctx, "s1", "C1", tsAt(99)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
 		t.Fatal(err)
 	}
 	// The transcript carries NO draft blocks — the tasks alone drive the
@@ -122,13 +122,13 @@ func TestTaskDraftFanOutOneMessagePerTaskWithReceipts(t *testing.T) {
 	// Seam keys + task notification receipts recorded for both drafts
 	// (the recording lands right after the post arrives: poll).
 	stubWaitFor(t, "task seam keys", func() bool {
-		_, _, aok, _ := threads.Lookup(ctx, draftseam.TaskKey("s1", a.ID))
-		_, _, bok, _ := threads.Lookup(ctx, draftseam.TaskKey("s1", b.ID))
+		_, _, _, aok, _ := threads.Lookup(ctx, draftseam.TaskKey("s1", a.ID))
+		_, _, _, bok, _ := threads.Lookup(ctx, draftseam.TaskKey("s1", b.ID))
 		return aok && bok
 	})
 	for _, task := range []*state.Task{a, b} {
 		key := draftseam.TaskKey("s1", task.ID)
-		ch, ts, ok, err := threads.Lookup(ctx, key)
+		ch, ts, _, ok, err := threads.Lookup(ctx, key)
 		if err != nil || !ok {
 			t.Fatalf("seam key %s not recorded (found=%t err=%v)", key, ok, err)
 		}
@@ -156,7 +156,7 @@ func TestTaskDraftFanOutReRenderChatUpdatesInPlace(t *testing.T) {
 	t.Cleanup(func() { _ = tasks.Close() })
 	a, b := seedTaskDrafts(t, tasks, "s1")
 	stub, threads := taskDraftNotifier(t, evtLog, tasks)
-	if err := threads.Put(ctx, "s1", "C1", tsAt(99)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
 		t.Fatal(err)
 	}
 	first := plannerTurnEndFullPayload("s1", "Planned a chain.")
@@ -218,7 +218,7 @@ func TestTaskDraftFanOutZeroTasksUsesTranscriptFallback(t *testing.T) {
 	tasks := state.NewMemoryTaskStore()
 	t.Cleanup(func() { _ = tasks.Close() })
 	stub, threads := taskDraftNotifier(t, evtLog, tasks)
-	if err := threads.Put(ctx, "s1", "C1", tsAt(99)); err != nil {
+	if err := threads.Put(ctx, "s1", "C1", tsAt(99), ""); err != nil {
 		t.Fatal(err)
 	}
 	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_turn_end", Repo: "o/r", SessionID: "s1",

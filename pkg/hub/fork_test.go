@@ -622,7 +622,7 @@ func TestForkSessionInheritsSlackThreadMapping(t *testing.T) {
 		Size:        sessions.SizeSmall,
 	})
 	threads := notify.NewMemoryThreadStore(time.Hour)
-	if err := threads.Put(ctx, "sess-fork-src", "C-wave", "111.222"); err != nil {
+	if err := threads.Put(ctx, "sess-fork-src", "C-wave", "111.222", ""); err != nil {
 		t.Fatal(err)
 	}
 	sp := &forkRecordingSpawner{}
@@ -641,7 +641,7 @@ func TestForkSessionInheritsSlackThreadMapping(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	ch, tsRef, ok, err := threads.Lookup(ctx, forked.SessionID)
+	ch, tsRef, _, ok, err := threads.Lookup(ctx, forked.SessionID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -685,7 +685,7 @@ func TestForkSessionThreadMappingAbsentDegrades(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	if _, _, ok, err := threads.Lookup(ctx, forked.SessionID); err != nil || ok {
+	if _, _, _, ok, err := threads.Lookup(ctx, forked.SessionID); err != nil || ok {
 		t.Fatalf("fork thread lookup = (ok=%v, err=%v), want (false, nil): fresh root degradation", ok, err)
 	}
 }

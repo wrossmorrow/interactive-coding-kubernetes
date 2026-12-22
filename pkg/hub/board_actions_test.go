@@ -1479,7 +1479,7 @@ func TestBoardCreateIssueKeepsThreadStoreForwardable(t *testing.T) {
 
 	threads := notify.NewMemoryThreadStore(time.Hour)
 	ctx := context.Background()
-	if err := threads.Put(ctx, "s-1", "C1", "100.0001"); err != nil {
+	if err := threads.Put(ctx, "s-1", "C1", "100.0001", ""); err != nil {
 		t.Fatal(err)
 	}
 	store, err := sessions.NewDirStore(t.TempDir())
@@ -1507,7 +1507,7 @@ func TestBoardCreateIssueKeepsThreadStoreForwardable(t *testing.T) {
 	// No issue-scoped alias may exist, and the reverse lookup must keep
 	// resolving the /plan thread to the session key (repeat: the memory
 	// store iterates randomized map order).
-	if _, _, ok, err := threads.Lookup(ctx, "issue:owner/name#42"); err != nil || ok {
+	if _, _, _, ok, err := threads.Lookup(ctx, "issue:owner/name#42"); err != nil || ok {
 		t.Fatalf("issue alias must not be written: ok=%v, err=%v", ok, err)
 	}
 	for i := 0; i < 20; i++ {
