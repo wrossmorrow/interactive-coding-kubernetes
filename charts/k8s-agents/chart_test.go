@@ -3110,9 +3110,10 @@ networkPolicy:
 		"--oidc-issuer-url=https://github.com/login/oauth",
 		"--pass-user-headers=true",
 		"--proxy-websockets=true",
+		"--email-domain=*",
 		"--skip-auth-route=POST=^/webhooks/github$",
 		"--github-org=myorg",
-		"http://session-hub:8787",
+		"--upstream=http://session-hub:8787",
 		"path: /ping",
 		"readOnlyRootFilesystem: true",
 		"runAsNonRoot: true",
@@ -3125,9 +3126,9 @@ networkPolicy:
 	}
 	// Credentials only via secretKeyRef env from the existing Secret.
 	for _, want := range []string{
-		"name: OIDC_CLIENT_ID",
-		"name: OIDC_CLIENT_SECRET",
-		"name: OIDC_COOKIE_SECRET",
+		"name: OAUTH2_PROXY_CLIENT_ID",
+		"name: OAUTH2_PROXY_CLIENT_SECRET",
+		"name: OAUTH2_PROXY_COOKIE_SECRET",
 		"name: oauth2-creds",
 		"key: client-id",
 		"key: client-secret",
@@ -3152,9 +3153,10 @@ networkPolicy:
 }
 
 // TestOauth2ProxyUserGateDerivation pins the fail-closed user gate:
-// --github-org from oauth2Proxy.githubOrg, or an anchored --github-user
-// alternation regex derived from users:[].github merged with
-// auth.allowedUsers; a render with neither source fails.
+// --github-org from oauth2Proxy.githubOrg, or a --github-user allowlist
+// (one flag per login — oauth2-proxy matches logins literally) derived from
+// users:[].github merged with auth.allowedUsers; a render with neither
+// source fails.
 func TestOauth2ProxyUserGateDerivation(t *testing.T) {
 	// Org gate wins as the explicit source.
 	out := renderChartValues(t, `
@@ -3168,7 +3170,7 @@ users:
 	if dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n"); !strings.Contains(dep, "--github-org=acme") || strings.Contains(dep, "--github-user") {
 		t.Errorf("expected --github-org=acme and no --github-user, got:\n%s", dep)
 	}
-	// No org: derive the anchored alternation from users: + auth.allowedUsers.
+	// No org: derive the --github-user allowlist from users: + auth.allowedUsers.
 	out = renderChartValues(t, `
 oauth2Proxy:
   enabled: true
@@ -3180,8 +3182,18 @@ users:
   - github: bob
 `)
 	dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
-	if !strings.Contains(dep, "--github-user=(root|alice|bob)") {
-		t.Errorf("expected --github-user=(root|alice|bob), got:\n%s", dep)
+	for _, want := range []string{
+		"- --github-user=root\n",
+		"- --github-user=alice\n",
+		"- --github-user=bob\n",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("expected %q (one --github-user flag per login), got:\n%s", want, dep)
+		}
+	}
+	// The allowlist must not be rendered as a single regex alternation.
+	if strings.Contains(dep, "--github-user=(") {
+		t.Errorf("--github-user must be per-login flags, not an alternation regex, got:\n%s", dep)
 	}
 	// auth.allowedUsers alone is enough.
 	out = renderChartValues(t, `
@@ -3192,8 +3204,8 @@ auth:
   allowedUsers: [solo]
 `)
 	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
-	if !strings.Contains(dep, "--github-user=(solo)") {
-		t.Errorf("expected --github-user=(solo), got:\n%s", dep)
+	if !strings.Contains(dep, "- --github-user=solo\n") {
+		t.Errorf("expected --github-user=solo, got:\n%s", dep)
 	}
 	// Neither source: fail closed.
 	expectChartRenderFail(t, `

@@ -596,13 +596,14 @@ auth:
 # output stays byte-identical to the pre-#853 chart). When enabled:
 #   - oauth2Proxy.existingSecret is REQUIRED: an existing Secret in the
 #     release namespace with keys client-id, client-secret and cookie-secret
-#     (wired via secretKeyRef as OIDC_CLIENT_ID / OIDC_CLIENT_SECRET /
-#     OIDC_COOKIE_SECRET; credentials are never inlined into values). The
+#     (wired via secretKeyRef as OAUTH2_PROXY_CLIENT_ID /
+#     OAUTH2_PROXY_CLIENT_SECRET / OAUTH2_PROXY_COOKIE_SECRET; credentials
+#     are never inlined into values). The
 #     render fails when it is missing.
 #   - A user gate is REQUIRED (fail-closed): either oauth2Proxy.githubOrg
 #     (rendered as --github-org) or at least one GitHub identity across the
-#     unified users: list / auth.allowedUsers (rendered as an anchored
-#     --github-user alternation regex, e.g. (alice|bob)). A render with
+#     unified users: list / auth.allowedUsers (rendered as a --github-user
+#     allowlist: one --github-user=<login> flag per login). A render with
 #     neither fails — an ungated front end would admit any GitHub login.
 #   - The HMAC-verified webhook receiver (POST /webhooks/github) is exempted
 #     from auth via --skip-auth-route so GitHub deliveries still arrive.
