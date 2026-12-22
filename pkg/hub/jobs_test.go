@@ -62,6 +62,97 @@ func workflowRunBody(action, conclusion string, runID, attempt int) string {
 		`,"repository":{"full_name":"o/r"}}`
 }
 
+// k8sRepoWorkflowRunBody is workflowRunBody aimed at the archive payload's
+// repo/run id (wrossmorrow/k8s-agents / 987654321) so a signed workflow_run
+// delivery and POST /internal/archive operate on the same JobStore row.
+func k8sRepoWorkflowRunBody(action, conclusion string) string {
+	return `{"action":"` + action + `","workflow_run":{"id":987654321,` +
+		`"name":"Agent Review","path":".github/workflows/agent-review.yml",` +
+		`"run_attempt":1,"head_branch":"bot/issue-7","head_sha":"deadbeef",` +
+		`"status":"` + action + `","conclusion":"` + conclusion +
+		`","html_url":"https://github.com/o/r/actions/runs/987654321"},` +
+		`"repository":{"full_name":"wrossmorrow/k8s-agents"}}`
+}
+
+// TestWebhookConclusionPrecedence covers the merge-side conclusion
+// precedence (issue #794 review): the archive normally lands before the
+// completed workflow_run webhook fires, so a provisional session outcome
+// stamped by enrichment must yield to the webhook's authoritative GitHub
+// conclusion — while a session verdict stays authoritative and a terminal
+// webhook's first observation is never overwritten by a redelivery.
+func TestWebhookConclusionPrecedence(t *testing.T) {
+	t.Parallel()
+	t.Run("session outcome yields to webhook conclusion", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		ctx := context.Background()
+
+		// queued, then the archive lands (no verdict, clean exit → the
+		// provisional derived "success") — before the completed webhook.
+		postWorkflowRun(t, srv, k8sRepoWorkflowRunBody("requested", ""))
+		enrichSrv := hub.NewServer(hub.Config{Store: newStore(t), ArchiveSinkToken: "sink-token", Jobs: jobs})
+		postArchive(t, enrichSrv, map[string]any{"verdict": "", "exit_code": 0, "error": ""})
+		job, err := jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Conclusion != "success" || job.Status != state.JobStatusQueued {
+			t.Fatalf("after enrich: conclusion %q status %q, want success/queued", job.Conclusion, job.Status)
+		}
+
+		// The completed webhook (concurrency cancellation) supersedes the
+		// provisional outcome: conclusion "cancelled" lands, not a stale "success".
+		postWorkflowRun(t, srv, k8sRepoWorkflowRunBody("completed", "cancelled"))
+		job, err = jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Status != state.JobStatusCancelled || job.Conclusion != "cancelled" {
+			t.Fatalf("after completed(cancelled): status %q conclusion %q, want cancelled/cancelled", job.Status, job.Conclusion)
+		}
+	})
+	t.Run("session verdict outranks webhook conclusion", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		ctx := context.Background()
+
+		postWorkflowRun(t, srv, k8sRepoWorkflowRunBody("requested", ""))
+		enrichSrv := hub.NewServer(hub.Config{Store: newStore(t), ArchiveSinkToken: "sink-token", Jobs: jobs})
+		postArchive(t, enrichSrv, nil) // verdict REQUEST_CHANGES
+		job, err := jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Conclusion != "REQUEST_CHANGES" {
+			t.Fatalf("after enrich: conclusion %q, want REQUEST_CHANGES", job.Conclusion)
+		}
+
+		// A successful workflow completion advances the status but must not
+		// overwrite the review verdict.
+		postWorkflowRun(t, srv, k8sRepoWorkflowRunBody("completed", "success"))
+		job, err = jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Status != state.JobStatusSucceeded || job.Conclusion != "REQUEST_CHANGES" {
+			t.Fatalf("after completed(success): status %q conclusion %q, want succeeded/REQUEST_CHANGES", job.Status, job.Conclusion)
+		}
+
+		// A terminal delivery's conclusion is first-observation-wins: a later
+		// redelivery with a different conclusion never regresses it.
+		postWorkflowRun(t, srv, k8sRepoWorkflowRunBody("completed", "failure"))
+		job, err = jobs.LookupByExternalRef(ctx, "github_actions", "wrossmorrow/k8s-agents", "987654321", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Conclusion != "REQUEST_CHANGES" {
+			t.Fatalf("terminal conclusion regressed on redelivery: %q", job.Conclusion)
+		}
+	})
+}
+
 // TestWebhookWorkflowRunJobIngest drives the full lifecycle for one run:
 // queued → running → completed(failed), with a duplicate terminal delivery
 // (idempotent, no regression) and a re-run attempt landing on its own row.

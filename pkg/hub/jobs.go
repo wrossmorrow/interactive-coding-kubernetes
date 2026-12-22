@@ -87,9 +87,16 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 // terminal observation wins — the store's monotonic guard rejects any
 // regression, and a repeated identical delivery is an idempotent no-op),
 // timestamps keep their first observation, and metadata fields are filled
-// from whichever payload carries them.
+// from whichever payload carries them. The one field with precedence rules
+// is Conclusion: see the merge block below.
 func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 	out := *existing
+	// The stored status before this delivery merges in: a non-terminal stored
+	// status with a non-empty conclusion means the conclusion came from
+	// archive enrichment (webhookJobRun only stamps conclusions on terminal
+	// deliveries), so it is session-derived and subject to the precedence
+	// rule below.
+	storedStatus := existing.Status
 	if jobStatusRankOf(incoming.Status) > jobStatusRankOf(existing.Status) {
 		out.Status = incoming.Status
 	}
@@ -99,8 +106,23 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 	if out.EndedAt == nil {
 		out.EndedAt = incoming.EndedAt
 	}
-	if out.Conclusion == "" {
-		out.Conclusion = incoming.Conclusion
+	// Conclusion precedence (issue #794 review): the archive normally lands
+	// BEFORE the completed workflow_run webhook fires (agentrunner uploads at
+	// the end of the agent step, ahead of the run's remaining steps), so a
+	// non-terminal row usually carries a conclusion already stamped by
+	// enrichArchivedSessionJob. When the incoming delivery carries a
+	// conclusion (terminal webhooks only), it wins over that session-derived
+	// fill — a provisional session outcome ("success"/"failure" derived from
+	// the session's exit code/error) is not the workflow's authoritative
+	// outcome (a post-archive step failure or a concurrency cancellation
+	// would otherwise be discarded forever) — while a session verdict stays
+	// authoritative over the workflow conclusion. Conclusions already
+	// recorded on a terminal row (first terminal observation wins) and every
+	// non-outcome stored value are never overwritten.
+	if incoming.Conclusion != "" {
+		if out.Conclusion == "" || (!jobStatusIsTerminal(storedStatus) && isSessionOutcomeConclusion(out.Conclusion)) {
+			out.Conclusion = incoming.Conclusion
+		}
 	}
 	if out.SessionID == "" {
 		out.SessionID = incoming.SessionID
@@ -157,8 +179,10 @@ func (w *TaskWatcher) resolveJobTaskID(ctx context.Context, repo, headBranch str
 // yet), the session linkage (SessionID, TaskID) and the bottom-line verdict
 // (Conclusion, Summary) are recorded on the matching Job. Best-effort and
 // fail-open: a nil store, a missing run id/repo, or no matching row leave
-// the archive path unchanged; stored values are only filled when empty (the
-// webhook's earlier observation is authoritative).
+// the archive path unchanged; stored values are only filled when empty. A
+// verdict (meta.Verdict) is authoritative against later webhook conclusions;
+// a derived success/failure outcome is provisional and is superseded when
+// the completed workflow_run webhook lands (see mergeWorkflowRunJob).
 func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Metadata) {
 	if s == nil || s.jobs == nil || meta == nil {
 		return
@@ -194,6 +218,11 @@ func (s *Server) enrichArchivedSessionJob(ctx context.Context, meta *sessions.Me
 		if j.TaskID == "" {
 			j.TaskID = taskID
 		}
+		// Fill only when empty: in the abnormal ordering where a terminal
+		// webhook delivery landed before the archive, GitHub's conclusion is
+		// kept (the merge-side precedence in mergeWorkflowRunJob handles the
+		// normal ordering — archive first, completed webhook after — where the
+		// webhook supersedes a provisional session outcome but never a verdict).
 		if j.Conclusion == "" {
 			j.Conclusion = conclusion
 		}
