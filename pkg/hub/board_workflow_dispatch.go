@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // boardReleaseWorkflowPaths are the workflow paths a repo's cut-release
@@ -98,19 +100,17 @@ func (s *Server) findReleaseWorkflow(ctx context.Context, token, repo string) (p
 
 // dispatchReleaseWorkflow POSTs a workflow_dispatch event for the repo's
 // workflow (issue #723, shared by the board dispatch handler and the
-// dispatch-aware cut core). GitHub answers 204 No Content with no run object
-// (the run appears asynchronously), so a nil return is the confirmation; the
-// workflow must be a bare filename (boardWorkflowFilenamePattern) so no URL
-// segment can be injected.
-func (s *Server) dispatchReleaseWorkflow(ctx context.Context, token, repo, workflow, ref string, inputs map[string]string) error {
-	payload := struct {
-		Ref    string            `json:"ref"`
-		Inputs map[string]string `json:"inputs"`
-	}{Ref: ref, Inputs: inputs}
-	// GitHub answers 204 No Content: pass nil as out so no response body is
-	// decoded.
-	return s.githubPost(ctx, token,
-		s.githubPath(repo, "actions/workflows", workflow, "dispatches"), payload, nil)
+// dispatch-aware cut core). Since issue #797 (JobRunner Phase 3.1) it is a
+// thin shim over the provider-agnostic JobRunner seam: the runner performs
+// the identical API call and best-effort persists the queued ledger row.
+func (s *Server) dispatchReleaseWorkflow(ctx context.Context, token, repo, workflow, ref string, inputs map[string]string) (*state.Job, error) {
+	return s.githubJobRunner(token).Dispatch(ctx, JobSpec{
+		Kind:     state.JobKindOther,
+		Repo:     repo,
+		Workflow: workflow,
+		Ref:      ref,
+		Inputs:   inputs,
+	})
 }
 
 // handleBoardWorkflowDispatch serves POST /api/board/workflow-dispatches:
@@ -156,7 +156,7 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if err := s.dispatchReleaseWorkflow(r.Context(), id.AccessToken, req.Repo, req.Workflow, req.Ref, req.Inputs); err != nil {
+	if _, err := s.dispatchReleaseWorkflow(r.Context(), id.AccessToken, req.Repo, req.Workflow, req.Ref, req.Inputs); err != nil {
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
