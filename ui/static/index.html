@@ -105,6 +105,14 @@
     </div>
 
     <main id="scroll">
+      <!-- Issue #815: read-only issue-drafts panel (planner sessions). app.js
+           renderDraftsPanel() populates it and keeps it hidden until the
+           selected session has drafts; the #s/<id>?draft=<task_id> deep link
+           selects/scrolls to one row. -->
+      <section id="drafts-panel" class="drafts-panel" aria-label="Issue drafts" hidden>
+        <div class="drafts-panel-head">Issue drafts</div>
+        <div id="drafts-list" class="drafts-list"></div>
+      </section>
       <div id="transcript"></div>
       <div id="working" hidden>
         <span id="spinner"></span>
