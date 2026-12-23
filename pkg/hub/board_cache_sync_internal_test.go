@@ -1253,3 +1253,399 @@ func TestNotifyMarkMaxWiseMerge(t *testing.T) {
 		t.Fatalf("legacy envelope watermark = %+v, want zero", legacy.Notified)
 	}
 }
+
+// mixedVersionFilesRow is a PRCacheRecord.Data envelope whose files section
+// was written by a peer in a shape this binary's cachedPullFiles decoder
+// cannot parse (mixed-version rollout drift, issue #903): a plain whole-
+// envelope json.Unmarshal fails on it, but every other section is intact.
+const mixedVersionFilesRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[42],` +
+	`"reviews":[{"id":7,"state":"approved","user":{"login":"rev"}}],` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true,` +
+	`"notified":{"opened":true,"merged":true}}`
+
+// TestEnvelopeMixedVersionFilesSectionRecovery pins issue #903: an envelope
+// row whose files section arrives in an unreadable shape must not cost the
+// record's whole hydration. The per-section fallback recovers the Pull
+// payload, reviews, checks/runs hydration, and notification watermarks,
+// dropping only the files section.
+func TestEnvelopeMixedVersionFilesSectionRecovery(t *testing.T) {
+	t.Parallel()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
+	snap := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Forge: boardCacheForge, Number: 52, Data: []byte(mixedVersionFilesRow),
+	}}}
+	if !w.applyBoardSnapshotLocked(snap) {
+		t.Fatal("recovered envelope reported no change; expected hydration")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if pr := w.prData["o/r#52"]; pr == nil || pr.HeadSHA != "abc123" || !pr.Merged {
+		t.Errorf("pull payload not recovered: %+v", pr)
+	}
+	if len(w.filesData["o/r#52"]) != 0 {
+		t.Errorf("unreadable files section must be dropped, got %+v", w.filesData["o/r#52"])
+	}
+	if rv := w.reviewsData["o/r#52"]; len(rv) != 1 || rv[0].ID != 7 {
+		t.Errorf("reviews not recovered: %+v", rv)
+	}
+	if ck := w.checksData["o/r#abc123"]; len(ck) != 1 || ck[0].Name != "ci" {
+		t.Errorf("checks not recovered: %+v", ck)
+	}
+	if rn := w.runsData["o/r#deadbeef"]; len(rn) != 1 || rn[0].Path != ".github/workflows/ci.yml" {
+		t.Errorf("runs not recovered: %+v", rn)
+	}
+	if !w.runsFetched["o/r#deadbeef"] {
+		t.Error("runs_known not recovered from unreadable-files envelope")
+	}
+	if m := w.prNotified["o/r#52"]; !m.Opened || !m.Merged {
+		t.Errorf("notification watermarks not recovered: %+v", m)
+	}
+}
+
+// TestDecodePREnvelopeShapes covers the decode helper's shape matrix: the
+// new []PullFileDetail shape, the legacy []string shape, a mixed-version
+// unreadable files shape (per-section recovery), and a fully undecodable
+// payload (false).
+func TestDecodePREnvelopeShapes(t *testing.T) {
+	t.Parallel()
+
+	env, ok := decodePREnvelope([]byte(`{"pull":{"number":1},"files":[{"filename":"a.go","additions":3,"deletions":1}]}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 1 {
+		t.Fatalf("new-shape envelope decode failed: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if len(env.Files) != 1 || env.Files[0].Filename != "a.go" || env.Files[0].Additions != 3 {
+		t.Fatalf("new-shape files decode = %+v", env.Files)
+	}
+
+	env, ok = decodePREnvelope([]byte(`{"pull":{"number":2},"files":["a.go","b.go"]}`))
+	if !ok || len(env.Files) != 2 || env.Files[0].Filename != "a.go" || !env.Files[0].NoCounts {
+		t.Fatalf("legacy []string envelope decode = ok=%v files=%+v", ok, env.Files)
+	}
+
+	env, ok = decodePREnvelope([]byte(`{"pull":{"number":3,"head_sha":"s1"},"files":[42],"notified":{"ready":true}}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 3 {
+		t.Fatalf("unreadable files section must recover the pull: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if len(env.Files) != 0 {
+		t.Fatalf("unreadable files section must decode empty, got %+v", env.Files)
+	}
+	if !env.Notified.Ready {
+		t.Fatalf("unreadable files section must not cost the watermark: %+v", env.Notified)
+	}
+
+	if _, ok := decodePREnvelope([]byte(`"not-an-envelope"`)); ok {
+		t.Fatal("non-object payload must report no decodable envelope")
+	}
+}
+
+// TestDecodePREnvelopeSectionAllOrNothing pins the #906 review fix: a
+// section whose decode FAILS must not commit its partially-decoded value
+// (encoding/json does not roll back dst). A bad field type in the pull
+// section used to hydrate a truncated non-nil PullInfo; a bad element in
+// the reviews section used to append a phantom zero-Id entry. Both must now
+// drop the whole section while sibling sections still recover, and the
+// failed sections' raw values must be reported for preservation.
+func TestDecodePREnvelopeSectionAllOrNothing(t *testing.T) {
+	t.Parallel()
+
+	// pull has a wrong-typed head_sha (123); reviews has a bad element (42).
+	env, ok, failed := decodePREnvelopeDetailed([]byte(`{"pull":{"number":52,` +
+		`"updated_at":"2026-01-02T03:04:05Z","head_sha":123},` +
+		`"files":[{"filename":"a.go"}],` +
+		`"reviews":[{"id":7},42],` +
+		`"notified":{"ready":true}}`))
+	if !ok {
+		t.Fatal("partially bad envelope must still decode")
+	}
+	if env.Pull != nil {
+		t.Fatalf("partially decoded pull committed (truncated PullInfo): %+v", *env.Pull)
+	}
+	if len(env.Reviews) != 0 {
+		t.Fatalf("phantom partial reviews committed: %+v", env.Reviews)
+	}
+	if len(env.Files) != 1 || env.Files[0].Filename != "a.go" {
+		t.Fatalf("sibling files section lost: %+v", env.Files)
+	}
+	if !env.Notified.Ready {
+		t.Fatalf("sibling notified section lost: %+v", env.Notified)
+	}
+	for _, key := range []string{"pull", "reviews"} {
+		if _, bad := failed[key]; !bad {
+			t.Fatalf("failed section %q not reported for preservation", key)
+		}
+	}
+
+	// A bad field in the value-struct notified section drops the whole mark
+	// (no fields-decoded-so-far commit) without costing siblings.
+	env, ok, failed = decodePREnvelopeDetailed([]byte(`{"pull":{"number":53},` +
+		`"notified":{"ready":true,"last_review_id":"x"}}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 53 {
+		t.Fatalf("pull recovery alongside bad notified failed: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if env.Notified != (prNotifyMark{}) {
+		t.Fatalf("partially decoded notified committed: %+v", env.Notified)
+	}
+	if _, bad := failed["notified"]; !bad {
+		t.Fatal("failed notified section not reported for preservation")
+	}
+}
+
+// repairedVersionFilesRow is mixedVersionFilesRow with the files section
+// repaired to a shape this binary can parse (a replica rewrote the row).
+const repairedVersionFilesRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"notified":{"opened":true,"merged":true}}`
+
+// TestUnparseableFilesPreservedAcrossWriteThrough pins the #906 review fix
+// on the WRITE side: "present but unparseable" files data is distinct from
+// "absent". The preservation lives solely in store.UpdatePR's row-locked
+// mutate callback (no watcher-side retention): a write-through of the row
+// carrying no local files (merged-delivery webhook / release-invalidation
+// flush) must re-emit the stored raw section verbatim instead of persisting
+// a files-less envelope that erases the peer's data; a repaired row
+// (parseable files) supersedes it on the next write-through.
+func TestUnparseableFilesPreservedAcrossWriteThrough(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+	snap := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Forge: boardCacheForge, Number: 52, Data: []byte(mixedVersionFilesRow),
+	}}}
+	if !w.applyBoardSnapshotLocked(snap) {
+		t.Fatal("recovered envelope reported no change; expected hydration")
+	}
+	// Seed the shared row as the peer wrote it (in production the watcher
+	// loaded this very snapshot from the store).
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			Data: []byte(mixedVersionFilesRow),
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+	loadData := func() []byte {
+		t.Helper()
+		s, err := store.LoadBoardCache(ctx)
+		if err != nil {
+			t.Fatalf("load board cache: %v", err)
+		}
+		for _, r := range s.PRs {
+			if r.Repo == "o/r" && r.Number == 52 {
+				return r.Data
+			}
+		}
+		t.Fatal("no PR row for o/r#52 in store")
+		return nil
+	}
+
+	env, ok, failed := decodePREnvelopeDetailed(loadData())
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	if _, bad := failed["files"]; !bad {
+		t.Fatal("write-through erased the preserved files section")
+	}
+	if string(failed["files"]) != "[42]" {
+		t.Fatalf("preserved files section not re-emitted verbatim: %s", failed["files"])
+	}
+	if env.Pull == nil || env.Pull.HeadSHA != "abc123" {
+		t.Fatalf("pull payload lost from written row: %+v", env.Pull)
+	}
+
+	// A repaired row (parseable files) supersedes the stored raw section:
+	// applying it hydrates parsed local files, which win on write-through.
+	snap = &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Forge: boardCacheForge, Number: 52, Data: []byte(repairedVersionFilesRow),
+	}}}
+	w.applyBoardSnapshotLocked(snap)
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("second upsertPRCacheErr: %v", err)
+	}
+	env, ok, failed = decodePREnvelopeDetailed(loadData())
+	if !ok || len(failed) != 0 {
+		t.Fatalf("second write-through: ok=%v failed=%v", ok, failed)
+	}
+	if len(env.Files) != 1 || env.Files[0].Filename != "a.go" {
+		t.Fatalf("repaired files section not persisted: %+v", env.Files)
+	}
+}
+
+// repairedNoMarkRow is repairedVersionFilesRow without the notified section
+// (zero watermark), for exercising the plain rec-return write path.
+const repairedNoMarkRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}]}`
+
+// TestStoreCarriesStoredFilesOnFileslessWriteThrough pins the #906 review
+// follow-up: preservation is the STORE ROW's responsibility under the row
+// lock, not a replica-local retention that depends on this replica having
+// applied a snapshot. When this replica holds no files for the key and
+// never applied the stored row (no retention could exist), a files-less
+// write-through must still carry the stored files section — parseable
+// (re-marshaled) or unparseable (verbatim raw) — or the only copy of the
+// payload (worst case: a terminal merged PR that is never re-polled) is
+// erased cluster-wide.
+func TestStoreCarriesStoredFilesOnFileslessWriteThrough(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		row       string
+		mine      prNotifyMark // this replica's watermark; the row's drives the path
+		wantRaw   string       // expected verbatim files section (empty = parseable)
+		wantFiles string       // expected parsed files payload (empty = raw path)
+	}{
+		{
+			// No snapshot apply at all: the row was written by a peer and
+			// this replica's files section is unparseable here.
+			name:      "unparseable stored files, no retention",
+			row:       mixedVersionFilesRow,
+			wantRaw:   "[42]",
+			wantFiles: "",
+		},
+		{
+			// Stored row ahead of ours -> the mergedEnv re-marshal path.
+			name:      "parseable stored files, mergedEnv path",
+			row:       repairedVersionFilesRow,
+			mine:      prNotifyMark{Opened: true},
+			wantFiles: "a.go",
+		},
+		{
+			// Stored and local watermarks both zero -> the plain rec path.
+			name:      "parseable stored files, plain path",
+			row:       repairedNoMarkRow,
+			wantFiles: "a.go",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryBoardCacheStore()
+			w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+			key := "o/r#52"
+
+			// Seed the shared row directly, as a peer replica would have;
+			// this replica has NOT applied it and holds no files or
+			// watermark state beyond tc.mine.
+			if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+				return state.PRCacheRecord{
+					Repo: "o/r", Forge: boardCacheForge, Number: 52,
+					Data: []byte(tc.row),
+				}
+			}); err != nil {
+				t.Fatalf("seed store row: %v", err)
+			}
+			w.mu.Lock()
+			w.prNotified[key] = tc.mine
+			w.mu.Unlock()
+
+			if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+				t.Fatalf("upsertPRCacheErr: %v", err)
+			}
+
+			snap, err := store.LoadBoardCache(ctx)
+			if err != nil {
+				t.Fatalf("load board cache: %v", err)
+			}
+			var data []byte
+			for _, r := range snap.PRs {
+				if r.Repo == "o/r" && r.Number == 52 {
+					data = r.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("no PR row for o/r#52 in store")
+			}
+			env, ok, failed := decodePREnvelopeDetailed(data)
+			if !ok {
+				t.Fatal("written row does not decode as an envelope")
+			}
+			if tc.wantRaw != "" {
+				raw, bad := failed["files"]
+				if !bad || string(raw) != tc.wantRaw {
+					t.Fatalf("unparseable files section not re-emitted verbatim: bad=%v raw=%s", bad, raw)
+				}
+				return
+			}
+			if len(failed) != 0 {
+				t.Fatalf("stored files section clobbered by files-less write-through: failed=%v", failed)
+			}
+			if len(env.Files) != 1 || env.Files[0].Filename != tc.wantFiles {
+				t.Fatalf("stored parseable files section not carried into the written row: %+v", env.Files)
+			}
+		})
+	}
+}
+
+// TestUpsertPRCacheLocalFilesOverrideStored pins the #906 review follow-up:
+// local parsed files always win on write-through. When this replica holds
+// fresh parsed files AND the stored row carries an unparseable files section
+// AND the peer's stored watermark is ahead of ours (forcing the mergedEnv
+// path inside the store mutate callback), the freshly marshaled files section
+// must survive — the stored raw blob must not clobber it (there may be no
+// later write-through to repair a terminal merged PR's row).
+func TestUpsertPRCacheLocalFilesOverrideStored(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+	key := "o/r#52"
+
+	// Seed the shared row with an unreadable files section and a watermark
+	// (opened+merged) ahead of ours, so the mergedEnv re-marshal path runs
+	// on the write-through.
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			Data: []byte(mixedVersionFilesRow),
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	w.mu.Lock()
+	w.prNotified[key] = prNotifyMark{Opened: true} // behind the peer's mark
+	w.filesData[key] = []PullFileDetail{{Filename: "fresh.go", Additions: 3}}
+	w.mu.Unlock()
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var data []byte
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			data = r.Data
+		}
+	}
+	if data == nil {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	env, ok, failed := decodePREnvelopeDetailed(data)
+	if !ok || len(failed) != 0 {
+		t.Fatalf("merged-env write-through clobbered fresh files with the stored raw section: ok=%v failed=%v", ok, failed)
+	}
+	if len(env.Files) != 1 || env.Files[0].Filename != "fresh.go" {
+		t.Fatalf("fresh files section lost from stored row: %+v", env.Files)
+	}
+}

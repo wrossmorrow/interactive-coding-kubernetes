@@ -84,8 +84,87 @@ type prCacheEnvelope struct {
 // versions hold plain []string path lists. Decoding tolerates both shapes:
 // a legacy []string payload decodes to filename-only records flagged
 // NoCounts, so line comparisons fall back to the raw PR sums. The raw patch
-// text is never part of either shape.
+// text is never part of either shape. A files section in some OTHER shape
+// (mixed-version rollout drift, future schema) is tolerated too: the
+// whole-envelope decode fails, but decodePREnvelope's per-section fallback
+// keeps every other section of the record (issue #903).
 type cachedPullFiles []PullFileDetail
+
+// decodePREnvelope decodes a PRCacheRecord.Data envelope with a
+// per-section fallback (issue #903). The fast path is a plain whole-envelope
+// decode; when any section's persisted shape does not fit this binary's
+// types — e.g. a mixed-version rollout where a newer or older peer wrote a
+// files section this decoder cannot parse — it re-decodes section by
+// section, so one unreadable section drops only itself instead of the
+// record's whole hydration (Pull payload, reviews, checks/runs, and
+// notification watermarks still recover). The second return reports whether
+// the payload was an envelope at all: a completely undecodable record
+// returns false. Note: replicas running a PRE-#900 binary decode with the
+// plain whole-envelope path only (no fallback exists there); such readers
+// fail open during the rollout window and self-heal once the rollout
+// completes and the row is rewritten by a current-version replica. The
+// self-heal is only as safe as the WRITE side: a replica that cannot parse
+// a files section must not erase it from the shared row on write-through
+// (the row-locked mutate callback in upsertPRCacheErr preserves the
+// stored files section for exactly that).
+func decodePREnvelope(b []byte) (prCacheEnvelope, bool) {
+	env, ok, _ := decodePREnvelopeDetailed(b)
+	return env, ok
+}
+
+// decodePREnvelopeDetailed is decodePREnvelope plus the RAW persisted
+// values of the sections whose per-section decode failed, keyed by section
+// name (populated only on the per-section fallback path; nil on the fast
+// path or for a fully undecodable payload). Callers that must not silently
+// drop unreadable-but-present data (the files-section preservation on the
+// write-through side) re-emit the raw value verbatim instead of persisting
+// an envelope without the section.
+func decodePREnvelopeDetailed(b []byte) (prCacheEnvelope, bool, map[string]json.RawMessage) {
+	var env prCacheEnvelope
+	if json.Unmarshal(b, &env) == nil {
+		return env, true, nil
+	}
+	var sections map[string]json.RawMessage
+	if json.Unmarshal(b, &sections) != nil {
+		return prCacheEnvelope{}, false, nil
+	}
+	var out prCacheEnvelope
+	failed := map[string]json.RawMessage{}
+	decodeEnvelopeSection(sections, "pull", &out.Pull, failed)
+	decodeEnvelopeSection(sections, "files", &out.Files, failed)
+	decodeEnvelopeSection(sections, "reviews", &out.Reviews, failed)
+	decodeEnvelopeSection(sections, "checks", &out.Checks, failed)
+	decodeEnvelopeSection(sections, "runs", &out.Runs, failed)
+	decodeEnvelopeSection(sections, "runs_known", &out.RunsKnown, failed)
+	decodeEnvelopeSection(sections, "notified", &out.Notified, failed)
+	return out, true, failed
+}
+
+// decodeEnvelopeSection decodes one section's raw value into dst, keeping
+// the section all-or-nothing (#906 review): encoding/json does NOT roll
+// back dst on failure, so decoding into dst directly would commit a
+// partially-decoded value — a truncated *PullInfo holding every field
+// decoded before the bad one, a slice keeping all elements with zero values
+// at the failing positions (phantom zero-Id checks/reviews), a value struct
+// keeping fields decoded so far. Instead the section is decoded into a
+// throwaway of T and committed to *dst only on success: an unreadable
+// section keeps its zero value and never costs its sibling sections. When
+// failed is non-nil, a failing section's raw persisted value is recorded
+// under key so callers can preserve it.
+func decodeEnvelopeSection[T any](sections map[string]json.RawMessage, key string, dst *T, failed map[string]json.RawMessage) {
+	raw, ok := sections[key]
+	if !ok {
+		return
+	}
+	var tmp T
+	if err := json.Unmarshal(raw, &tmp); err == nil {
+		*dst = tmp
+		return
+	}
+	if failed != nil {
+		failed[key] = raw
+	}
+}
 
 func (c *cachedPullFiles) UnmarshalJSON(b []byte) error {
 	var details []PullFileDetail
@@ -434,7 +513,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 		var env prCacheEnvelope
 		var haveEnv bool
 		if len(rec.Data) > 0 {
-			haveEnv = json.Unmarshal(rec.Data, &env) == nil
+			env, haveEnv = decodePREnvelope(rec.Data)
 		}
 		// Notification-watermark merge (issue #518): a store row merges into the
 		// in-memory marks MAX-WISE, so a stale or older peer envelope with
@@ -1049,6 +1128,15 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	if b, err := json.Marshal(env); err == nil {
 		rec.Data = b
 	}
+	// Files-section preservation (#906 review): a write-through of this row
+	// must not erase the stored row's files section when this replica holds
+	// no files of its own. The decision lives entirely in the store-side
+	// mutate callback below (the single source of truth under the row lock),
+	// not in watcher state: the stored row is consulted at write time, so a
+	// peer's repair — or unreadable-but-present raw the peer wrote — is
+	// honored no matter which write path fires (merged-delivery webhook,
+	// release-invalidation flush) or whether this replica ever applied a
+	// snapshot for the key.
 	w.mu.Unlock()
 	// Watermark merge (issue #518): the read/apply side merges watermarks
 	// max-wise (applyBoardSnapshotLocked), so the write side must too. A
@@ -1077,17 +1165,40 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		current := w.prNotified[key]
 		w.mu.Unlock()
 		merged := current
+		// filesRaw: the stored row's files section carried over onto this
+		// write-through when it carries no files of its own
+		// (len(env.Files)==0) — single source of truth under the row lock
+		// (#906 review). Parseable stored files are re-marshaled; a stored
+		// files section this binary cannot parse is preserved verbatim via
+		// its raw bytes, so an unreadable-but-present payload (possibly
+		// parseable by a newer replica elsewhere) is never erased. Local
+		// parsed files always win when present.
+		var filesRaw json.RawMessage
 		if existing != nil && len(existing.Data) > 0 {
-			var seen prCacheEnvelope
-			if json.Unmarshal(existing.Data, &seen) == nil {
+			seen, ok, failed := decodePREnvelopeDetailed(existing.Data)
+			if ok {
 				if seen.Notified != (prNotifyMark{}) {
 					storedMark = seen.Notified
+				}
+				if len(env.Files) == 0 {
+					if len(seen.Files) > 0 {
+						if b, err := json.Marshal(seen.Files); err == nil {
+							filesRaw = b
+						}
+					} else if raw, bad := failed["files"]; bad && len(raw) > 0 {
+						filesRaw = raw
+					}
 				}
 				merged = mergeNotifyMark(seen.Notified, current)
 			}
 		}
+		// withRawFilesSection is a no-op when filesRaw is nil (local files
+		// present, or nothing stored to preserve) or the envelope bytes do
+		// not parse as an object.
 		if merged == env.Notified {
-			return rec
+			out := rec
+			out.Data = withRawFilesSection(rec.Data, filesRaw)
+			return out
 		}
 		mergedEnv := env
 		mergedEnv.Notified = merged
@@ -1096,7 +1207,7 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 			return rec
 		}
 		out := rec
-		out.Data = b
+		out.Data = withRawFilesSection(b, filesRaw)
 		return out
 	}); err != nil {
 		return err
@@ -1110,6 +1221,26 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		w.mu.Unlock()
 	}
 	return nil
+}
+
+// withRawFilesSection re-emits a preserved files section into a marshaled
+// envelope's JSON, so a write-through never drops the only copy of the
+// stored row's files payload (store-side files preservation, #906 review).
+// A no-op when raw is empty, the envelope bytes are empty, or the envelope
+// does not parse as a JSON object (then the envelope is persisted as-is).
+func withRawFilesSection(envData []byte, raw json.RawMessage) []byte {
+	if len(raw) == 0 || len(envData) == 0 {
+		return envData
+	}
+	var sections map[string]json.RawMessage
+	if json.Unmarshal(envData, &sections) != nil {
+		return envData
+	}
+	sections["files"] = raw
+	if b, err := json.Marshal(sections); err == nil {
+		return b
+	}
+	return envData
 }
 
 // claimDueRepos registers the discovered repos with the shared board cache

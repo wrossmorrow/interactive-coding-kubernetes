@@ -398,8 +398,8 @@ func decodeBackfillPR(rec state.PRCacheRecord) backfillPRInfo {
 	if len(rec.Data) == 0 {
 		return info
 	}
-	var env prCacheEnvelope
-	if err := json.Unmarshal(rec.Data, &env); err != nil || env.Pull == nil {
+	env, ok := decodePREnvelope(rec.Data)
+	if !ok || env.Pull == nil {
 		return info
 	}
 	info.head = env.Pull.Head
