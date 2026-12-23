@@ -291,7 +291,11 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 // collaborator. The caller and any bootstrap-seeded user (AddedBy ==
 // "bootstrap", of any role) cannot be deleted: startup re-seeding would
 // resurrect the row on the next hub restart, so bootstrap users must be
-// removed from the Helm/startup auth flags instead.
+// removed from the Helm/startup auth flags instead. Deleting an admin
+// that would vacate every hub admin — including the concurrent
+// mutual-deletion the per-row self guard cannot see — is refused (409)
+// by the store's last-admin guard, the delete analogue of the demotion
+// guard on the PATCH path (issue #883).
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireUserAdmin(w, r)
 	if !ok {
@@ -317,6 +321,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.users.DeleteUser(r.Context(), id); err != nil {
+		if errors.Is(err, state.ErrLastAdmin) {
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot remove the last hub admin: at least one admin must remain"})
+			return
+		}
 		writeUserStoreError(w, err)
 		return
 	}

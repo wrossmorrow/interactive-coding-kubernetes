@@ -707,19 +707,29 @@ func TestMemoryUserStoreTouchThrottle(t *testing.T) {
 }
 
 // clearAdminUsers deletes every admin-role row from st so the last-admin
-// guard tests start from a known population.
+// guard tests start from a known population. The #883 last-admin guard
+// (by design) refuses any API path that would vacate the hub, so the zero-
+// admin baseline is reset through the concrete backend instead (these are
+// internal tests); without the guard the old DeleteUser path still works.
 func clearAdminUsers(t *testing.T, st UserStore) {
 	t.Helper()
-	users, err := st.ListUsers(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, u := range users {
-		if u.Role == UserRoleAdmin {
-			if err := st.DeleteUser(context.Background(), u.ID); err != nil {
-				t.Fatal(err)
+	ctx := context.Background()
+	switch s := st.(type) {
+	case *MemoryUserStore:
+		s.mu.Lock()
+		for id, u := range s.users {
+			if u.Role == UserRoleAdmin {
+				delete(s.users, id)
+				delete(s.lastTouch, id)
 			}
 		}
+		s.mu.Unlock()
+	case *PostgresUserStore:
+		if _, err := s.pool.Exec(ctx, `DELETE FROM users WHERE role = 'admin'`); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("clearAdminUsers: unsupported store type %T", st)
 	}
 }
 
@@ -819,6 +829,100 @@ func TestUserStoreConcurrentAdminDemotionParity(t *testing.T) {
 		}
 		if succeeded != 1 {
 			t.Fatalf("%d of 2 concurrent demotions succeeded, want exactly 1 (errs: %v, %v)", succeeded, errs[0], errs[1])
+		}
+		admins := 0
+		for _, id := range []string{a.ID, b.ID} {
+			if got, err := st.GetUser(ctx, id); err == nil && got.Role == UserRoleAdmin {
+				admins++
+			}
+		}
+		if admins != 1 {
+			t.Fatalf("admin population after the race = %d, want 1", admins)
+		}
+	})
+}
+
+// TestUserStoreLastAdminDeleteGuardParity pins the issue #883 delete
+// guard: DeleteUser refuses to remove the last admin user (ErrLastAdmin)
+// without deleting the row; deleting a non-last admin and any non-admin
+// user always succeeds.
+func TestUserStoreLastAdminDeleteGuardParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		clearAdminUsers(t, st)
+		a, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		member, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleMember})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Deleting a (b remains admin) is allowed; deleting b — the last
+		// admin — is refused and removes nothing.
+		if err := st.DeleteUser(ctx, a.ID); err != nil {
+			t.Fatalf("deleting a non-last admin = %v, want nil", err)
+		}
+		if err := st.DeleteUser(ctx, b.ID); !errors.Is(err, ErrLastAdmin) {
+			t.Fatalf("deleting the last admin = %v, want ErrLastAdmin", err)
+		}
+		if got, err := st.GetUser(ctx, b.ID); err != nil || got.Role != UserRoleAdmin {
+			t.Fatalf("refused deletion wrote the row: %+v (%v)", got, err)
+		}
+		// A non-admin deletion is never guarded.
+		if err := st.DeleteUser(ctx, member.ID); err != nil {
+			t.Fatalf("deleting a member = %v, want nil", err)
+		}
+		// Absent users remain ErrUserNotFound (the guard never masks it).
+		if err := st.DeleteUser(ctx, fmt.Sprintf("missing-%s", uuid.NewString())); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("DeleteUser(missing) = %v, want ErrUserNotFound", err)
+		}
+	})
+}
+
+// TestUserStoreConcurrentAdminDeleteParity pins the issue #883 race on
+// the delete path: two admins deleting each other concurrently must not
+// vacate the hub — exactly one deletion lands, the loser is refused
+// (ErrLastAdmin or ErrUserNotFound once the winner removed the row), and
+// exactly one admin remains.
+func TestUserStoreConcurrentAdminDeleteParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		clearAdminUsers(t, st)
+		a, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i, id := range []string{a.ID, b.ID} {
+			wg.Add(1)
+			go func(i int, id string) {
+				defer wg.Done()
+				errs[i] = st.DeleteUser(ctx, id)
+			}(i, id)
+		}
+		wg.Wait()
+		succeeded := 0
+		for i, err := range errs {
+			switch {
+			case err == nil:
+				succeeded++
+			case errors.Is(err, ErrLastAdmin), errors.Is(err, ErrUserNotFound):
+			default:
+				t.Fatalf("concurrent delete %d = %v, want nil, ErrLastAdmin, or ErrUserNotFound", i, err)
+			}
+		}
+		if succeeded != 1 {
+			t.Fatalf("%d of 2 concurrent deletes succeeded, want exactly 1 (errs: %v, %v)", succeeded, errs[0], errs[1])
 		}
 		admins := 0
 		for _, id := range []string{a.ID, b.ID} {

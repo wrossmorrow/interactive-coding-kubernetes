@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -504,6 +505,78 @@ func TestAdminUsersLastAdminGuard(t *testing.T) {
 		}
 		if admins == 0 {
 			t.Fatal("both admins demoted — the hub was vacated")
+		}
+	}
+	srv.WaitProvisions()
+}
+
+// TestAdminUsersDeleteLastAdminGuard pins the issue #883 delete-side
+// guard: two of the hub's only two admins deleting each other
+// concurrently must never vacate the hub either. Over repeated rounds each
+// round lands at most one deletion, the loser is 409 (the store's
+// last-admin guard), 404 (the winner already removed the target row), or
+// 403, and at least one admin row remains. The deterministic
+// ErrLastAdmin rejection is pinned in pkg/hub/state
+// (TestUserStoreLastAdminDeleteGuardParity).
+func TestAdminUsersDeleteLastAdminGuard(t *testing.T) {
+	t.Parallel()
+	srv, users := newRoleTestServer(t)
+	h := srv.Routes()
+
+	for round := range 10 {
+		// Two runtime (non-bootstrap) admins with fresh logins each round;
+		// demote the seeded bootstrap admin so frank and gustav are the
+		// ONLY admins.
+		frank, err := users.CreateUser(context.Background(), &state.User{GitHubLogin: fmt.Sprintf("frank-%d", round), Role: state.UserRoleAdmin, AddedBy: "alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gustav, err := users.CreateUser(context.Background(), &state.User{GitHubLogin: fmt.Sprintf("gustav-%d", round), Role: state.UserRoleAdmin, AddedBy: "alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alice, err := users.LookupByGitHub(context.Background(), "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := users.UpdateUser(context.Background(), alice.ID, func(u *state.User) (*state.User, error) {
+			u.Role = state.UserRoleMember
+			return u, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// frank deletes gustav while gustav deletes frank, concurrently.
+		codes := make([]int, 2)
+		var wg sync.WaitGroup
+		for i, rc := range [2]struct{ caller, target string }{{"frank", gustav.ID}, {"gustav", frank.ID}} {
+			wg.Add(1)
+			go func(i int, rc struct{ caller, target string }) {
+				defer wg.Done()
+				codes[i] = doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+rc.target, rc.caller, "").Code
+			}(i, rc)
+		}
+		wg.Wait()
+		succeeded := 0
+		for i, code := range codes {
+			switch code {
+			case http.StatusOK:
+				succeeded++
+			case http.StatusForbidden, http.StatusNotFound, http.StatusConflict: // loser: guard, pre-read 404, or last-admin guard
+			default:
+				t.Fatalf("delete %d status = %d, want 200/403/404/409", i, code)
+			}
+		}
+		if succeeded > 1 {
+			t.Fatalf("%d deletions succeeded, want at most 1 (codes=%v)", succeeded, codes)
+		}
+		admins := 0
+		for _, id := range []string{frank.ID, gustav.ID} {
+			if got, err := users.GetUser(context.Background(), id); err == nil && got.Role == state.UserRoleAdmin {
+				admins++
+			}
+		}
+		if admins == 0 {
+			t.Fatal("both admins deleted — the hub was vacated")
 		}
 	}
 	srv.WaitProvisions()

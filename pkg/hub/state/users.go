@@ -91,11 +91,14 @@ var ErrUserNotFound = errors.New("state: user not found")
 // enforces the same keys. A duplicate id remains a raw primary-key error.
 var ErrUserConflict = errors.New("state: user identity conflict")
 
-// ErrLastAdmin is returned by UpdateUser when the update would demote the
-// last admin user (issue #883): the per-row admin guards see the caller and
-// target rows only, so both stores evaluate the post-change admin
-// population inside their serialization lock and refuse the write.
-var ErrLastAdmin = errors.New("state: refusing demotion that would leave zero admin users")
+// ErrLastAdmin is returned by UpdateUser and DeleteUser when the write
+// would demote or delete the last admin user (issue #883): the per-row
+// admin guards see the caller and target rows only, so both stores
+// evaluate the post-change admin population inside their serialization
+// lock and refuse the write. Demotion and deletion share the check (and,
+// in Postgres, the same demotion-scoped advisory lock), so a concurrent
+// demote+delete pair cannot vacate the hub either.
+var ErrLastAdmin = errors.New("state: refusing demotion or deletion that would leave zero admin users")
 
 // userTouchThrottle bounds how often a single user's last_login_at is
 // rewritten by TouchLastLogin in the memory store (at most once per 5
@@ -192,6 +195,10 @@ type UserStore interface {
 	// and a demotion that would leave zero admin users is ErrLastAdmin.
 	UpdateUser(ctx context.Context, id string, fn func(*User) (*User, error)) (*User, error)
 	// DeleteUser removes the user for id; ErrUserNotFound when absent.
+	// Deleting an admin that would vacate every hub admin (no other admin
+	// remains after the delete) is ErrLastAdmin, evaluated under the same
+	// serialization point as UpdateUser's demotion guard so a concurrent
+	// demote+delete pair cannot bypass the admin floor (issue #883).
 	DeleteUser(ctx context.Context, id string) error
 	// GetUser returns a copy of the user for id, or ErrUserNotFound.
 	GetUser(ctx context.Context, id string) (*User, error)
@@ -453,12 +460,21 @@ func (m *MemoryUserStore) UpdateUser(_ context.Context, id string, fn func(*User
 	return &cp, nil
 }
 
-// DeleteUser implements UserStore: ErrUserNotFound when the user is absent.
+// DeleteUser implements UserStore: ErrUserNotFound when the user is absent
+// and ErrLastAdmin when the user is the last hub admin (issue #883, the
+// delete analogue of UpdateUser's demotion guard — evaluated under the
+// same store mutex so a concurrent demote+delete cannot vacate the hub).
 func (m *MemoryUserStore) DeleteUser(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.users[id]; !ok {
+	stored, ok := m.users[id]
+	if !ok {
 		return ErrUserNotFound
+	}
+	// Issue #883: refuse a deletion that would vacate every hub admin —
+	// the target is still in the map until deleted, so it is excluded.
+	if stored.Role == UserRoleAdmin && !userHasOtherAdminLocked(m.users, id) {
+		return ErrLastAdmin
 	}
 	delete(m.users, id)
 	delete(m.lastTouch, id)
@@ -902,14 +918,51 @@ func (s *PostgresUserStore) UpdateUser(ctx context.Context, id string, fn func(*
 	return result, nil
 }
 
-// DeleteUser implements UserStore: ErrUserNotFound when the user is absent.
+// DeleteUser implements UserStore in one transaction with the same lock
+// discipline as UpdateUser: the per-user advisory lock serializes
+// concurrent Update/Delete pairs on the same row, the row is selected FOR
+// UPDATE (absent → ErrUserNotFound), and an admin target additionally
+// takes the demotion-scoped advisory lock shared with UpdateUser's
+// demotion guard before counting the admin population — so deleting the
+// last admin, or a concurrent demote+delete pair vacating the hub, is
+// refused with ErrLastAdmin (issue #883).
 func (s *PostgresUserStore) DeleteUser(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(id)); err != nil {
+		return fmt.Errorf("state: advisory lock user %s: %w", id, err)
+	}
+	var role string
+	err = tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 FOR UPDATE`, id).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUserNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// Issue #883: the target row is still admin in the table until the
+	// DELETE below, so <= 1 admin means this delete would be the last one
+	// out — the same check and lock UpdateUser's demotion guard uses.
+	if UserRole(role) == UserRoleAdmin {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey("users-admin-demote")); err != nil {
+			return fmt.Errorf("state: admin deletion lock: %w", err)
+		}
+		var admins int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = $1`, string(UserRoleAdmin)).Scan(&admins); err != nil {
+			return err
+		}
+		if admins <= 1 {
+			return ErrLastAdmin // rollback via defer: nothing written
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("state: commit delete user %s: %w", id, err)
 	}
 	return nil
 }
