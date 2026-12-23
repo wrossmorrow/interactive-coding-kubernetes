@@ -25,8 +25,8 @@ func TestSettingsMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 17 {
-		t.Fatalf("embedded migration count = %d, want 17", len(migrations))
+	if len(migrations) != 18 {
+		t.Fatalf("embedded migration count = %d, want 18", len(migrations))
 	}
 	m := migrations[15]
 	if m.version != 16 || m.name != "016_settings.sql" {

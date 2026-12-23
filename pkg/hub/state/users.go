@@ -48,6 +48,12 @@ const (
 	UserRoleReadOnly UserRole = "readonly"
 )
 
+// The Slack-link provenance values of User.SlackLinkSource.
+const (
+	SlackLinkSourceFlag    = "flag"    // stamped or refreshed by the startup seed
+	SlackLinkSourceRuntime = "runtime" // linked or unlinked through the admin API
+)
+
 // User is a hub-known human identity linking GitHub and Slack accounts. ID
 // is a UUIDv7 assigned by CreateUser/UpsertBootstrapUsers when empty.
 // GitHubLogin is unique (case-insensitive) and SlackUserID unique when
@@ -65,6 +71,13 @@ type User struct {
 	AddedAt     time.Time  `json:"added_at"`
 	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+
+	// SlackLinkSource is how the current SlackUserID link came to be
+	// (SlackLinkSourceFlag from the startup seed, SlackLinkSourceRuntime
+	// from the admin API, "" when never linked): the bootstrap re-seed
+	// never re-applies a seed's Slack id over a runtime-owned link, so a
+	// runtime unlink/re-link survives restarts (issue #883).
+	SlackLinkSource string `json:"slack_link_source,omitempty"`
 }
 
 // ErrUserNotFound is returned by UserStore reads when no user exists for
@@ -77,6 +90,15 @@ var ErrUserNotFound = errors.New("state: user not found")
 // those indexes' 23505 violations to this error, and MemoryUserStore
 // enforces the same keys. A duplicate id remains a raw primary-key error.
 var ErrUserConflict = errors.New("state: user identity conflict")
+
+// ErrLastAdmin is returned by UpdateUser and DeleteUser when the write
+// would demote or delete the last admin user (issue #883): the per-row
+// admin guards see the caller and target rows only, so both stores
+// evaluate the post-change admin population inside their serialization
+// lock and refuse the write. Demotion and deletion share the check (and,
+// in Postgres, the same demotion-scoped advisory lock), so a concurrent
+// demote+delete pair cannot vacate the hub either.
+var ErrLastAdmin = errors.New("state: refusing demotion or deletion that would leave zero admin users")
 
 // userTouchThrottle bounds how often a single user's last_login_at is
 // rewritten by TouchLastLogin in the memory store (at most once per 5
@@ -153,7 +175,8 @@ type UserStore interface {
 	// seed carries a non-empty value — buildBootstrapUsers stamps no
 	// display name or email, so a runtime profile edit on a
 	// bootstrap-seeded row must survive every hub restart instead of
-	// being blanked by a display-name-less seed.
+	// being blanked by a display-name-less seed. The seed's Slack id is
+	// likewise never applied over a runtime-owned link (issue #883).
 	// Every entry must carry a non-empty GitHub login and a valid role.
 	UpsertBootstrapUsers(ctx context.Context, users []User) error
 	// CreateUser persists u. An empty u.ID is assigned a UUIDv7 and empty
@@ -168,9 +191,14 @@ type UserStore interface {
 	// fn error is returned without persisting; fn returning (nil, nil) is
 	// a no-op returning (nil, nil). The returned user's ID must be empty or
 	// equal to id. The store stamps UpdatedAt and preserves the immutable
-	// AddedBy/AddedAt provenance; an identity collision is ErrUserConflict.
+	// AddedBy/AddedAt provenance; an identity collision is ErrUserConflict,
+	// and a demotion that would leave zero admin users is ErrLastAdmin.
 	UpdateUser(ctx context.Context, id string, fn func(*User) (*User, error)) (*User, error)
 	// DeleteUser removes the user for id; ErrUserNotFound when absent.
+	// Deleting an admin that would vacate every hub admin (no other admin
+	// remains after the delete) is ErrLastAdmin, evaluated under the same
+	// serialization point as UpdateUser's demotion guard so a concurrent
+	// demote+delete pair cannot bypass the admin floor (issue #883).
 	DeleteUser(ctx context.Context, id string) error
 	// GetUser returns a copy of the user for id, or ErrUserNotFound.
 	GetUser(ctx context.Context, id string) (*User, error)
@@ -223,6 +251,17 @@ func (m *MemoryUserStore) clock() time.Time {
 		return m.now()
 	}
 	return time.Now()
+}
+
+// userHasOtherAdminLocked reports whether any user other than id carries
+// the admin role. The caller must hold m.mu.
+func userHasOtherAdminLocked(users map[string]User, id string) bool {
+	for uid, u := range users {
+		if uid != id && u.Role == UserRoleAdmin {
+			return true
+		}
+	}
+	return false
 }
 
 // findUserLocked returns a copy of the user in users matching id or (when
@@ -280,6 +319,8 @@ func checkIdentityFreeLocked(users map[string]User, id, loginKey, slackID string
 // inserted with stamped id/timestamps. The whole batch is applied to a
 // scratch copy and committed only on success — a mid-batch conflict leaves
 // the store untouched, matching PostgresUserStore's transactional rollback.
+// A seed-carried Slack id is never applied over a runtime-owned link
+// (issue #883): a runtime unlink/re-link survives the restart re-seed.
 func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) error {
 	for _, in := range users {
 		if in.GitHubLogin == "" {
@@ -311,8 +352,10 @@ func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) 
 			if in.Email != "" {
 				existing.Email = in.Email
 			}
-			if in.SlackUserID != "" {
+			// Issue #883: the seed never re-applies a Slack id over a runtime-owned link.
+			if in.SlackUserID != "" && existing.SlackLinkSource != SlackLinkSourceRuntime {
 				existing.SlackUserID = in.SlackUserID
+				existing.SlackLinkSource = SlackLinkSourceFlag
 			}
 			existing.Role = in.Role
 			existing.UpdatedAt = m.clock().UTC()
@@ -330,6 +373,9 @@ func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) 
 		user := in
 		if err := stampUser(&user); err != nil {
 			return err
+		}
+		if user.SlackUserID != "" && user.SlackLinkSource == "" {
+			user.SlackLinkSource = SlackLinkSourceFlag
 		}
 		if err := checkIdentityFreeLocked(scratch, user.ID, loginKey, user.SlackUserID); err != nil {
 			return err
@@ -395,6 +441,12 @@ func (m *MemoryUserStore) UpdateUser(_ context.Context, id string, fn func(*User
 	if !userRoleValid(out.Role) {
 		return nil, fmt.Errorf("state: unknown user role %q", out.Role)
 	}
+	// Issue #883: refuse a demotion that would vacate every hub admin —
+	// evaluated under the store mutex; the target is still admin until
+	// the write, so it is excluded from the count.
+	if stored.Role == UserRoleAdmin && out.Role != UserRoleAdmin && !userHasOtherAdminLocked(m.users, id) {
+		return nil, ErrLastAdmin
+	}
 	user := *out
 	user.ID = id
 	user.AddedBy = stored.AddedBy // provenance is immutable
@@ -408,12 +460,21 @@ func (m *MemoryUserStore) UpdateUser(_ context.Context, id string, fn func(*User
 	return &cp, nil
 }
 
-// DeleteUser implements UserStore: ErrUserNotFound when the user is absent.
+// DeleteUser implements UserStore: ErrUserNotFound when the user is absent
+// and ErrLastAdmin when the user is the last hub admin (issue #883, the
+// delete analogue of UpdateUser's demotion guard — evaluated under the
+// same store mutex so a concurrent demote+delete cannot vacate the hub).
 func (m *MemoryUserStore) DeleteUser(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.users[id]; !ok {
+	stored, ok := m.users[id]
+	if !ok {
 		return ErrUserNotFound
+	}
+	// Issue #883: refuse a deletion that would vacate every hub admin —
+	// the target is still in the map until deleted, so it is excluded.
+	if stored.Role == UserRoleAdmin && !userHasOtherAdminLocked(m.users, id) {
+		return ErrLastAdmin
 	}
 	delete(m.users, id)
 	delete(m.lastTouch, id)
@@ -527,7 +588,7 @@ func NewPostgresUserStore(s *PostgresStateStore) *PostgresUserStore {
 }
 
 // userSelectCols is the shared column list of every user read.
-const userSelectCols = `id, display_name, github_login, email, slack_user_id, role,
+const userSelectCols = `id, display_name, github_login, email, slack_user_id, slack_link_source, role,
 	added_by, added_at, last_login_at, updated_at`
 
 // userRow is one scanned users row: the shared decode target of every user
@@ -538,6 +599,7 @@ type userRow struct {
 	addedBy                                                string
 	addedAt, updatedAt                                     time.Time
 	lastLoginAt                                            *time.Time
+	slackLinkSource                                        string
 }
 
 // scanUserDest returns the scan destinations for one row, in
@@ -546,13 +608,13 @@ type userRow struct {
 //	var r userRow
 //	err := row.Scan(scanUserDest(&r)...)
 func scanUserDest(r *userRow) []any {
-	return []any{&r.id, &r.displayName, &r.githubLogin, &r.email, &r.slackUserID,
+	return []any{&r.id, &r.displayName, &r.githubLogin, &r.email, &r.slackUserID, &r.slackLinkSource,
 		&r.role, &r.addedBy, &r.addedAt, &r.lastLoginAt, &r.updatedAt}
 }
 
 // user assembles the scanned row into a User.
 func (r *userRow) user() *User {
-	return &User{
+	u := &User{
 		ID:          r.id,
 		DisplayName: r.displayName,
 		GitHubLogin: r.githubLogin,
@@ -564,6 +626,8 @@ func (r *userRow) user() *User {
 		LastLoginAt: r.lastLoginAt,
 		UpdatedAt:   r.updatedAt,
 	}
+	u.SlackLinkSource = r.slackLinkSource
+	return u
 }
 
 // scanUserRow scans one user row and maps a missing row to ErrUserNotFound.
@@ -637,7 +701,7 @@ ORDER BY added_at ASC, id ASC`
 // ErrUserConflict), while a duplicate id fails on the users_pkey primary
 // key and surfaces as the raw error.
 const userInsertSQL = `INSERT INTO users (` + userSelectCols + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 
 // updateUsersSQL persists fn's result under the row lock; the store stamps
 // updated_at = now() and the RETURNING clause hands back the committed row.
@@ -646,8 +710,8 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
 // returned user wholesale, so both stores must honor a fn that changes it
 // (fn's result carries the stored value unchanged when it does not).
 const updateUsersSQL = `UPDATE users SET
-	display_name = $2, github_login = $3, email = $4, slack_user_id = $5, role = $6,
-	last_login_at = $7, updated_at = now()
+	display_name = $2, github_login = $3, email = $4, slack_user_id = $5, slack_link_source = $6, role = $7,
+	last_login_at = $8, updated_at = now()
 WHERE id = $1
 RETURNING ` + userSelectCols
 
@@ -671,7 +735,7 @@ func (s *PostgresUserStore) CreateUser(ctx context.Context, u *User) (*User, err
 		return nil, err
 	}
 	_, err := s.pool.Exec(ctx, userInsertSQL,
-		u.ID, u.DisplayName, u.GitHubLogin, u.Email, u.SlackUserID, string(u.Role),
+		u.ID, u.DisplayName, u.GitHubLogin, u.Email, u.SlackUserID, u.SlackLinkSource, string(u.Role),
 		u.AddedBy, u.AddedAt, u.LastLoginAt, u.UpdatedAt)
 	if err != nil {
 		return nil, mapUserUniqueViolation(err)
@@ -689,7 +753,8 @@ func (s *PostgresUserStore) CreateUser(ctx context.Context, u *User) (*User, err
 // admin downgrade through repeated seeds), a non-admin is refreshed with
 // the seed's role and its display name, email, and Slack id applied only
 // when the seed carries a non-empty value — and an absent entry is
-// inserted with stamped id/timestamps.
+// inserted with stamped id/timestamps. A seed-carried Slack id is never
+// applied over a runtime-owned link (issue #883).
 func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []User) error {
 	for _, in := range users {
 		if in.GitHubLogin == "" {
@@ -754,8 +819,11 @@ func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []Us
 				user.AddedAt = now
 			}
 			user.UpdatedAt = now
+			if user.SlackUserID != "" && user.SlackLinkSource == "" {
+				user.SlackLinkSource = SlackLinkSourceFlag
+			}
 			if _, err := tx.Exec(ctx, userInsertSQL,
-				user.ID, user.DisplayName, user.GitHubLogin, user.Email, user.SlackUserID, string(user.Role),
+				user.ID, user.DisplayName, user.GitHubLogin, user.Email, user.SlackUserID, user.SlackLinkSource, string(user.Role),
 				user.AddedBy, user.AddedAt, user.LastLoginAt, user.UpdatedAt); err != nil {
 				return mapUserUniqueViolation(err)
 			}
@@ -765,18 +833,20 @@ func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []Us
 			continue // never downgrade a bootstrap admin
 		}
 		displayName, email, slack := existing.displayName, existing.email, existing.slackUserID
+		slackSource := existing.slackLinkSource
 		if in.DisplayName != "" {
 			displayName = in.DisplayName
 		}
 		if in.Email != "" {
 			email = in.Email
 		}
-		if in.SlackUserID != "" {
+		if in.SlackUserID != "" && slackSource != SlackLinkSourceRuntime {
 			slack = in.SlackUserID
+			slackSource = SlackLinkSourceFlag
 		}
 		if _, err := tx.Exec(ctx, `UPDATE users SET
-	display_name = $2, email = $3, slack_user_id = $4, role = $5, updated_at = now()
-WHERE id = $1`, existing.id, displayName, email, slack, string(in.Role)); err != nil {
+	display_name = $2, email = $3, slack_user_id = $4, slack_link_source = $5, role = $6, updated_at = now()
+WHERE id = $1`, existing.id, displayName, email, slack, slackSource, string(in.Role)); err != nil {
 			return mapUserUniqueViolation(err)
 		}
 	}
@@ -821,8 +891,24 @@ func (s *PostgresUserStore) UpdateUser(ctx context.Context, id string, fn func(*
 	if !userRoleValid(out.Role) {
 		return nil, fmt.Errorf("state: unknown user role %q", out.Role)
 	}
+	// Issue #883: refuse a demotion that would vacate every hub admin. A
+	// demotion-scoped advisory lock serializes demotions across replicas;
+	// the target row is still admin in the table until the UPDATE below,
+	// so <= 1 admin means this update would be the last one out.
+	if existing.Role == UserRoleAdmin && out.Role != UserRoleAdmin {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey("users-admin-demote")); err != nil {
+			return nil, fmt.Errorf("state: admin demotion lock: %w", err)
+		}
+		var admins int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = $1`, string(UserRoleAdmin)).Scan(&admins); err != nil {
+			return nil, err
+		}
+		if admins <= 1 {
+			return nil, ErrLastAdmin // rollback via defer: nothing written
+		}
+	}
 	result, err := scanUserRow(tx.QueryRow(ctx, updateUsersSQL,
-		id, out.DisplayName, out.GitHubLogin, out.Email, out.SlackUserID, string(out.Role), out.LastLoginAt))
+		id, out.DisplayName, out.GitHubLogin, out.Email, out.SlackUserID, out.SlackLinkSource, string(out.Role), out.LastLoginAt))
 	if err != nil {
 		return nil, mapUserUniqueViolation(err)
 	}
@@ -832,14 +918,51 @@ func (s *PostgresUserStore) UpdateUser(ctx context.Context, id string, fn func(*
 	return result, nil
 }
 
-// DeleteUser implements UserStore: ErrUserNotFound when the user is absent.
+// DeleteUser implements UserStore in one transaction with the same lock
+// discipline as UpdateUser: the per-user advisory lock serializes
+// concurrent Update/Delete pairs on the same row, the row is selected FOR
+// UPDATE (absent → ErrUserNotFound), and an admin target additionally
+// takes the demotion-scoped advisory lock shared with UpdateUser's
+// demotion guard before counting the admin population — so deleting the
+// last admin, or a concurrent demote+delete pair vacating the hub, is
+// refused with ErrLastAdmin (issue #883).
 func (s *PostgresUserStore) DeleteUser(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(id)); err != nil {
+		return fmt.Errorf("state: advisory lock user %s: %w", id, err)
+	}
+	var role string
+	err = tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 FOR UPDATE`, id).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUserNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// Issue #883: the target row is still admin in the table until the
+	// DELETE below, so <= 1 admin means this delete would be the last one
+	// out — the same check and lock UpdateUser's demotion guard uses.
+	if UserRole(role) == UserRoleAdmin {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey("users-admin-demote")); err != nil {
+			return fmt.Errorf("state: admin deletion lock: %w", err)
+		}
+		var admins int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = $1`, string(UserRoleAdmin)).Scan(&admins); err != nil {
+			return err
+		}
+		if admins <= 1 {
+			return ErrLastAdmin // rollback via defer: nothing written
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("state: commit delete user %s: %w", id, err)
 	}
 	return nil
 }

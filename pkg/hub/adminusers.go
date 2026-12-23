@@ -34,8 +34,9 @@ import (
 // name and email edits are allowed on bootstrap rows and persist across
 // restarts, because UpsertBootstrapUsers only overwrites profile fields
 // the seed actually carries (buildBootstrapUsers stamps no display name
-// or email); a seed-carried Slack id is likewise flag-owned and is
-// re-applied on restart.
+// or email). A seed-carried Slack id is re-applied on restart only while
+// the row's link stays flag-sourced: the first runtime link/unlink stamps
+// SlackLinkSource "runtime" and the re-seed never clobbers it (issue #883).
 
 // requireUserAdmin answers 403 unless a UserStore is configured and the
 // request's context UserRole (issue #870) is admin. Unlike requireAdmin
@@ -133,14 +134,19 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		role = parsed
 	}
-	created, err := s.users.CreateUser(r.Context(), &state.User{
+	// A Slack id invited through the API is runtime-owned provenance (issue #883).
+	newUser := &state.User{
 		DisplayName: strings.TrimSpace(req.DisplayName),
 		GitHubLogin: req.GitHubLogin,
 		Email:       strings.TrimSpace(req.Email),
 		SlackUserID: strings.TrimSpace(req.SlackUserID),
 		Role:        role,
 		AddedBy:     caller.User,
-	})
+	}
+	if newUser.SlackUserID != "" {
+		newUser.SlackLinkSource = state.SlackLinkSourceRuntime
+	}
+	created, err := s.users.CreateUser(r.Context(), newUser)
 	if err != nil {
 		writeUserStoreError(w, err)
 		return
@@ -173,7 +179,10 @@ var (
 // under the store's serialization lock), so concurrent edits to different
 // fields never clobber each other and the guards see the committed state.
 // Demoting the caller or a bootstrap admin is refused (403) so no admin
-// path can lock the hub out; promoting a bootstrap-provenance member is
+// path can lock the hub out, and a demotion that would vacate every hub
+// admin — including the concurrent double-demotion the per-row guards
+// cannot see — is refused (409) by the store's last-admin guard
+// (issue #883). Promoting a bootstrap-provenance member is
 // also refused (403) because the lockout guards key off AddedBy provenance
 // (immutable), which would make the promoted row permanently irremovable.
 // Role edits between non-admin roles on bootstrap-seeded rows are refused
@@ -181,8 +190,8 @@ var (
 // re-seed re-applies the flag-derived role, so the edit would vanish on
 // the next hub restart. Profile deltas (display name, email, Slack) remain
 // allowed on bootstrap rows — display name/email edits persist because the
-// seed carries neither, and a flag-carried Slack id is deliberately
-// re-applied on restart.
+// seed carries neither, and a Slack delta stamps runtime provenance so the
+// re-seed never re-applies the flag id over it (issue #883).
 func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireUserAdmin(w, r)
 	if !ok {
@@ -255,6 +264,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.SlackUserID != nil {
 			u.SlackUserID = strings.TrimSpace(*req.SlackUserID)
+			// Runtime provenance (issue #883): the re-seed must not re-apply the flag id.
+			u.SlackLinkSource = state.SlackLinkSourceRuntime
 		}
 		return u, nil
 	})
@@ -266,6 +277,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot promote a bootstrap-seeded user to admin: the row would become permanently protected with no in-product path back"})
 		case errors.Is(err, errBootstrapRoleEdit):
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot change the role of a bootstrap-seeded user: the role is re-applied from the Helm/startup auth flags on every restart, so edit it there instead"})
+		case errors.Is(err, state.ErrLastAdmin):
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot demote the last hub admin: at least one admin must remain"})
 		default:
 			writeUserStoreError(w, err)
 		}
@@ -278,7 +291,11 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 // collaborator. The caller and any bootstrap-seeded user (AddedBy ==
 // "bootstrap", of any role) cannot be deleted: startup re-seeding would
 // resurrect the row on the next hub restart, so bootstrap users must be
-// removed from the Helm/startup auth flags instead.
+// removed from the Helm/startup auth flags instead. Deleting an admin
+// that would vacate every hub admin — including the concurrent
+// mutual-deletion the per-row self guard cannot see — is refused (409)
+// by the store's last-admin guard, the delete analogue of the demotion
+// guard on the PATCH path (issue #883).
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireUserAdmin(w, r)
 	if !ok {
@@ -304,6 +321,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.users.DeleteUser(r.Context(), id); err != nil {
+		if errors.Is(err, state.ErrLastAdmin) {
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "cannot remove the last hub admin: at least one admin must remain"})
+			return
+		}
 		writeUserStoreError(w, err)
 		return
 	}
