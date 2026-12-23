@@ -1551,3 +1551,84 @@ func TestUpsertPRCacheMergedEnvNoStaleFilesClobber(t *testing.T) {
 	}
 	w.mu.Unlock()
 }
+
+// repairedNoMarkRow is repairedVersionFilesRow without the notified section
+// (zero watermark), for exercising the plain rec-return write path.
+const repairedNoMarkRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}]}`
+
+// TestUpsertPRCacheStoredParsedFilesBeatPreservedRaw pins the #906 review
+// follow-up: the preserved unreadable files blob must not be re-emitted on
+// write-through without consulting the stored row. When a peer replica has
+// repaired the shared row's files section (parseable, fresher) after this
+// replica applied an unreadable one, and this replica then writes through
+// (merged-delivery webhook, release-invalidation flush) BEFORE its next
+// snapshot apply, the stored parseable section must win in every write path
+// — otherwise the stale raw erases the peer's repair cluster-wide, worst of
+// all for terminal merged PRs that are never re-polled.
+func TestUpsertPRCacheStoredParsedFilesBeatPreservedRaw(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		row  string
+		mine prNotifyMark // this replica's watermark; the row's drives the path
+	}{
+		// Stored watermark ahead of ours -> the mergedEnv re-marshal path.
+		{name: "mergedEnv path", row: repairedVersionFilesRow, mine: prNotifyMark{Opened: true}},
+		// Stored and local watermarks both zero -> the plain rec-return path.
+		{name: "plain path", row: repairedNoMarkRow},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryBoardCacheStore()
+			w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+			key := "o/r#52"
+
+			// Seed the shared row as repaired by a peer replica. This
+			// replica has NOT applied the repair (no snapshot apply): its
+			// retention still holds the stale raw from the earlier
+			// unreadable apply, and its in-memory files are empty.
+			if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+				return state.PRCacheRecord{
+					Repo: "o/r", Forge: boardCacheForge, Number: 52,
+					Data: []byte(tc.row),
+				}
+			}); err != nil {
+				t.Fatalf("seed store row: %v", err)
+			}
+			w.mu.Lock()
+			w.prNotified[key] = tc.mine
+			w.unparsedFiles[key] = json.RawMessage("[42]") // stale retention
+			w.mu.Unlock()
+
+			if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+				t.Fatalf("upsertPRCacheErr: %v", err)
+			}
+
+			snap, err := store.LoadBoardCache(ctx)
+			if err != nil {
+				t.Fatalf("load board cache: %v", err)
+			}
+			var data []byte
+			for _, r := range snap.PRs {
+				if r.Repo == "o/r" && r.Number == 52 {
+					data = r.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("no PR row for o/r#52 in store")
+			}
+			env, ok, failed := decodePREnvelopeDetailed(data)
+			if !ok || len(failed) != 0 {
+				t.Fatalf("stale preserved raw clobbered the peer's repaired files section: ok=%v failed=%v", ok, failed)
+			}
+			if len(env.Files) != 1 || env.Files[0].Filename != "a.go" {
+				t.Fatalf("peer's parseable files section not carried into the written row: %+v", env.Files)
+			}
+		})
+	}
+}
