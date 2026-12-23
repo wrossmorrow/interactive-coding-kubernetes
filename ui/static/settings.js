@@ -103,7 +103,14 @@ function renderAdminUsersCard(root) {
       opts.headers = { "Content-Type": "application/json" };
       opts.body = JSON.stringify(body);
     }
-    const r = await fetch(path, opts);
+    let r;
+    try {
+      r = await fetch(path, opts);
+    } catch {
+      // Network-level failure (hub blip): fail soft like settingsFetchMe —
+      // surface an inline error instead of an unhandled rejection.
+      return { ok: false, status: 0, body: { error: "hub unreachable — network error" } };
+    }
     const j = await r.json().catch(() => ({}));
     return { ok: r.ok, status: r.status, body: j };
   }

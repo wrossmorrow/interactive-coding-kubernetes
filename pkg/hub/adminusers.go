@@ -20,6 +20,10 @@ import (
 // Guards (design note docs/notes/users-and-settings.md): an admin cannot
 // delete or demote themselves, and cannot delete or demote a bootstrap
 // admin (AddedBy == "bootstrap"), so no operator path can lock the hub out.
+// Promoting a bootstrap-provenance *member* to admin is likewise refused:
+// the demote/delete guards key off AddedBy alone, so such a promotion would
+// silently move the row into the permanently protected class with no
+// in-product path back.
 
 // requireUserAdmin answers 403 unless a UserStore is configured and the
 // request's context UserRole (issue #870) is admin. Unlike requireAdmin
@@ -142,9 +146,23 @@ type adminUserPatchRequest struct {
 	Role        *string `json:"role"`
 }
 
+// Sentinel errors returned by the UpdateUser closure below so guard
+// verdicts are evaluated against the fresh row under the store's
+// serialization lock (never a pre-read snapshot).
+var (
+	errAdminUserGuard     = errors.New("admin users: self/bootstrap demotion refused")
+	errBootstrapPromotion = errors.New("admin users: bootstrap-seeded promotion refused")
+)
+
 // handleAdminUpdateUser serves PATCH /api/admin/users/{id}: role edits,
-// profile updates, and Slack linking. Demoting the caller or a bootstrap
-// admin is refused (403) so no admin path can lock the hub out.
+// profile updates, and Slack linking. Every requested field delta is
+// applied onto the fresh row inside the UpdateUser closure (which runs
+// under the store's serialization lock), so concurrent edits to different
+// fields never clobber each other and the guards see the committed state.
+// Demoting the caller or a bootstrap admin is refused (403) so no admin
+// path can lock the hub out; promoting a bootstrap-provenance member is
+// also refused (403) because the lockout guards key off AddedBy provenance
+// (immutable), which would make the promoted row permanently irremovable.
 func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireUserAdmin(w, r)
 	if !ok {
@@ -155,51 +173,65 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid JSON body"})
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	target, err := s.users.GetUser(r.Context(), id)
-	if err != nil {
-		writeUserStoreError(w, err)
-		return
-	}
+	newRole := state.UserRoleMember
+	roleChanged := false
 	if req.Role != nil {
-		newRole, valid := parseUserRole(*req.Role)
+		parsed, valid := parseUserRole(*req.Role)
 		if !valid {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "role must be admin, member, or readonly"})
 			return
 		}
-		if newRole != target.Role && target.Role == state.UserRoleAdmin {
-			self, err := s.users.LookupByGitHub(r.Context(), caller.User)
-			if err != nil && !errors.Is(err, state.ErrUserNotFound) {
-				writeUserStoreError(w, err)
-				return
-			}
-			isSelf := err == nil && self != nil && self.ID == target.ID
-			isBootstrapAdmin := target.AddedBy == "bootstrap"
-			if isSelf || isBootstrapAdmin {
-				writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot demote yourself or a bootstrap admin"})
-				return
-			}
-		}
-		target.Role = newRole
+		newRole = parsed
+		roleChanged = true
 	}
-	if req.DisplayName != nil {
-		target.DisplayName = strings.TrimSpace(*req.DisplayName)
+	// Resolve the caller's own row before taking the store lock (the
+	// closure must not issue nested store calls): the self-demote guard
+	// then compares ids against the locked target row.
+	var selfID string
+	if self, err := s.users.LookupByGitHub(r.Context(), caller.User); err == nil && self != nil {
+		selfID = self.ID
+	} else if err != nil && !errors.Is(err, state.ErrUserNotFound) {
+		writeUserStoreError(w, err)
+		return
 	}
-	if req.Email != nil {
-		target.Email = strings.TrimSpace(*req.Email)
-	}
-	if req.SlackUserID != nil {
-		target.SlackUserID = strings.TrimSpace(*req.SlackUserID)
-	}
+	id := strings.TrimSpace(r.PathValue("id"))
 	updated, err := s.users.UpdateUser(r.Context(), id, func(u *state.User) (*state.User, error) {
-		u.Role = target.Role
-		u.DisplayName = target.DisplayName
-		u.Email = target.Email
-		u.SlackUserID = target.SlackUserID
+		if roleChanged {
+			if newRole != u.Role && u.Role == state.UserRoleAdmin {
+				if selfID == u.ID || u.AddedBy == "bootstrap" {
+					return nil, errAdminUserGuard
+				}
+			}
+			// AddedBy is immutable provenance: a bootstrap-seeded member
+			// promoted to admin would become permanently irremovable, since
+			// every demote/delete guard keys off provenance.
+			if u.AddedBy == "bootstrap" && newRole == state.UserRoleAdmin {
+				return nil, errBootstrapPromotion
+			}
+			u.Role = newRole
+		}
+		// Apply only the requested deltas onto the fresh row so fields the
+		// caller did not touch (possibly edited concurrently) survive.
+		if req.DisplayName != nil {
+			u.DisplayName = strings.TrimSpace(*req.DisplayName)
+		}
+		if req.Email != nil {
+			u.Email = strings.TrimSpace(*req.Email)
+		}
+		if req.SlackUserID != nil {
+			u.SlackUserID = strings.TrimSpace(*req.SlackUserID)
+		}
 		return u, nil
 	})
 	if err != nil {
-		writeUserStoreError(w, err)
+		switch {
+		case errors.Is(err, errAdminUserGuard):
+			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot demote yourself or a bootstrap admin"})
+		case errors.Is(err, errBootstrapPromotion):
+			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot promote a bootstrap-seeded user to admin: the row would become permanently protected with no in-product path back"})
+		default:
+			writeUserStoreError(w, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "user": updated})

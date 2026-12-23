@@ -146,7 +146,7 @@ Add `#settings` as a canonical hash view matching `#factory`, `#flow`, `#metrics
 
 - **Profile & Display** (all signed-in users): whoami card (`DisplayName`, `GitHubLogin`, linked `SlackUserID`, `Role`), theme, and transcript defaults.
 - **Cost Estimation Rates** (read-only for non-admins, editable for `admin`): per-model token rates and compute rates, with sensible defaults and a reset action.
-- **Users** (`admin`-only): table showing `DisplayName`, `GitHubLogin`, `SlackUserID`, `Role`, `AddedAt`, and `LastLoginAt`, plus inline Add / Edit Role / Link Slack / Remove controls. Guards prevent an admin from deleting or demoting themselves or a bootstrap admin.
+- **Users** (`admin`-only): table showing `DisplayName`, `GitHubLogin`, `SlackUserID`, `Role`, `AddedAt`, and `LastLoginAt`, plus inline Add / Edit Role / Link Slack / Remove controls. Guards prevent an admin from deleting or demoting themselves or a bootstrap admin, and from promoting a bootstrap-provenance member to admin (the guards key off immutable `AddedBy`, which would make the promoted row permanently irremovable). PATCH field deltas apply inside the store's serialization lock so concurrent edits never clobber each other.
 
 ---
 

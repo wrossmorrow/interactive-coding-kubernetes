@@ -14902,6 +14902,45 @@ test("#settings users card: inline Add, Edit Role, and Remove drive /api/admin/u
   assert.equal(mutations.find((m) => m.method === "DELETE").url, "/api/admin/users/u1");
 });
 
+test("#settings users card: network-level failures fail soft with a status line", async () => {
+  const usersSeed = [{ id: "u1", github_login: "bob", display_name: "Bob", role: "member" }];
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: usersSeed },
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsByClass(view, "settings-users-table").length > 0, { what: "users table" });
+
+  // List fetch rejects at the network layer (hub blip): the status line
+  // says "failed to load users" instead of staying silent.
+  env.context.fetch = async (url) => {
+    if (url === "/api/me") return { ok: true, json: async () => ({ user: "alice", role: "admin" }) };
+    throw new Error("network down");
+  };
+  env.element("#view-sessions").click();
+  await drainMicrotasks();
+  env.element("#view-settings").click();
+  await waitFor(() => settingsTexts(view).includes("failed to load users"), { what: "load-failure status line" });
+
+  // GET works again but the mutation rejects: per-action error surfaces
+  // inline, still no unhandled rejection.
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/me") return { ok: true, json: async () => ({ user: "alice", role: "admin" }) };
+    if ((opts.method || "GET") === "GET") return { ok: true, json: async () => ({ success: true, users: usersSeed }) };
+    throw new Error("network down");
+  };
+  env.element("#view-sessions").click();
+  await drainMicrotasks();
+  env.element("#view-settings").click();
+  await waitFor(() => settingsByClass(view, "settings-users-table").length > 0, { what: "users table re-render" });
+  let removeBtn = null;
+  settingsWalk(view, (n) => { if (!removeBtn && n.tagName === "BUTTON" && n._text === "Remove") removeBtn = n; });
+  assert.ok(removeBtn, "Remove button renders");
+  removeBtn.click();
+  await waitFor(() => settingsTexts(view).some((x) => x.includes("hub unreachable")), { what: "action failure status line" });
+});
+
 test("#settings display prefs persist to localStorage (theme + transcript defaults)", async () => {
   const env = await bootApp({ hash: "#settings", meResponse: { user: "alice", role: "member" } });
   const view = env.element("#settings-view");

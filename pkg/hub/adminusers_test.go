@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -278,13 +279,70 @@ func TestAdminUsersSelfAndBootstrapGuards(t *testing.T) {
 	if rec := doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+erin.ID, "alice", ""); rec.Code != http.StatusOK {
 		t.Fatalf("non-bootstrap member delete status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
-	// A bootstrap *member* (not an admin floor) is removable.
+	// A bootstrap *member* (not an admin floor) is removable — but first:
+	// promoting it to admin is refused, because the demote/delete guards
+	// key off AddedBy provenance and the promoted row would become
+	// permanently irremovable with no in-product path back.
 	bob, err := users.LookupByGitHub(context.Background(), "bob")
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+bob.ID, "alice", `{"role":"admin"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bootstrap member promotion status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "bootstrap") {
+		t.Fatalf("bootstrap member promotion error = %s, want a bootstrap-specific message", rec.Body.String())
+	}
 	if rec := doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+bob.ID, "alice", ""); rec.Code != http.StatusOK {
 		t.Fatalf("bootstrap member delete status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	srv.WaitProvisions()
+}
+
+// TestAdminUsersPatchConcurrentFields pins the PATCH discipline: field
+// deltas apply onto the fresh row inside UpdateUser's serialization, so
+// concurrent edits to different fields all survive — no read-modify-write
+// clobbering from a stale pre-read snapshot.
+func TestAdminUsersPatchConcurrentFields(t *testing.T) {
+	t.Parallel()
+	srv, users := newRoleTestServer(t)
+	h := srv.Routes()
+
+	erin, err := users.CreateUser(context.Background(), &state.User{
+		GitHubLogin: "erin", Role: state.UserRoleMember, AddedBy: "alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Three concurrent PATCHes, each touching a disjoint field.
+	patches := []string{
+		`{"display_name":"Erin R"}`,
+		`{"email":"erin@example.com"}`,
+		`{"slack_user_id":"U0ER1N001"}`,
+	}
+	for range 25 {
+		var wg sync.WaitGroup
+		for _, body := range patches {
+			wg.Add(1)
+			go func(body string) {
+				defer wg.Done()
+				rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+erin.ID, "alice", body)
+				if rec.Code != http.StatusOK {
+					t.Errorf("concurrent PATCH status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+				}
+			}(body)
+		}
+		wg.Wait()
+	}
+
+	final, err := users.GetUser(context.Background(), erin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.DisplayName != "Erin R" || final.Email != "erin@example.com" || final.SlackUserID != "U0ER1N001" {
+		t.Fatalf("concurrent PATCHes lost updates: %+v", final)
 	}
 	srv.WaitProvisions()
 }
