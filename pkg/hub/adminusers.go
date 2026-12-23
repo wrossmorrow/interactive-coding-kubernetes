@@ -204,8 +204,11 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			}
 			// AddedBy is immutable provenance: a bootstrap-seeded member
 			// promoted to admin would become permanently irremovable, since
-			// every demote/delete guard keys off provenance.
-			if u.AddedBy == "bootstrap" && newRole == state.UserRoleAdmin {
+			// every demote/delete guard keys off provenance. A no-op write
+			// (row is already a bootstrap admin and admin is the target role)
+			// is not a promotion, so it passes — a full-form client resubmitting
+			// the current role must not have its other deltas dropped.
+			if u.AddedBy == "bootstrap" && newRole == state.UserRoleAdmin && u.Role != state.UserRoleAdmin {
 				return nil, errBootstrapPromotion
 			}
 			u.Role = newRole

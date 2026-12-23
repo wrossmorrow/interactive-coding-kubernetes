@@ -272,6 +272,17 @@ func TestAdminUsersSelfAndBootstrapGuards(t *testing.T) {
 	if rec := doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+zoe.ID, "alice", ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("bootstrap admin delete status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
+	// Rewriting the unchanged role on a bootstrap admin is a no-op, not a
+	// promotion: a full-form client submitting {"role":"admin",...} on a row
+	// that is already a bootstrap admin must still have its other deltas
+	// applied.
+	zrec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+zoe.ID, "alice", `{"role":"admin","display_name":"Zoe Z"}`)
+	if zrec.Code != http.StatusOK {
+		t.Fatalf("bootstrap admin no-op role write status = %d, want 200 (body=%s)", zrec.Code, zrec.Body.String())
+	}
+	if !strings.Contains(zrec.Body.String(), "Zoe Z") {
+		t.Fatalf("bootstrap admin no-op role write dropped the display_name delta (body=%s)", zrec.Body.String())
+	}
 	// Non-admin role edits on non-bootstrap users still work.
 	if rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+erin.ID, "alice", `{"role":"readonly"}`); rec.Code != http.StatusOK {
 		t.Fatalf("non-bootstrap member role edit status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
