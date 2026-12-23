@@ -749,6 +749,12 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 		}
 		if c.policy != nil && c.pr != nil {
 			card.Policy = withinPolicy(c.policy, c.pr, c.prFiles)
+			// Stamp the maintainer-approval fast-path outcome (issue #898)
+			// so the Factory chip agrees with the Slack automergeVerdict,
+			// which runs the same predicate over the same cached state.
+			if card.Policy != nil && maintainerApprovalFastPathActive(c.policy, c.pr, c.prReviews) {
+				card.Policy.MaintainerApproved = true
+			}
 		}
 		if c.release != nil {
 			card.Release = c.release

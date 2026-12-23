@@ -246,6 +246,8 @@ func (w *TaskWatcher) webhookPullRequest(ctx context.Context, pr *GitHubWebhookP
 		HeadSHA:        pr.HeadSHA,
 		Labels:         pr.Labels,
 		Draft:          pr.Draft,
+		Author:         pr.User.Login,
+		Mergeable:      pr.Mergeable,
 	}
 	action := strings.ToLower(strings.TrimSpace(pr.Action))
 	w.mu.Lock()
@@ -569,20 +571,33 @@ func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 // automergeVerdict derives the merge-gate verdict (issue #785) for a PR
 // lifecycle event from the already-cached board state: the repo's
 // automerge-policy.json (policyData), the PR's cached record (prData), the
-// changed-file list (filesData), and the fixed "automerge" opt-in label
-// (boardAutomergeLabel) on the cached record. It never fetches: a
-// pr_opened straight off a webhook before the first poll sweep has no
-// policy or file cache yet and fails open to "unknown" (the notifier
-// renders no chip) rather than claiming "no automerge" from missing data.
+// changed-file list (filesData), the cached reviews (reviewsData), and the
+// fixed "automerge" opt-in label (boardAutomergeLabel) on the cached record.
+// It never fetches: a pr_opened straight off a webhook before the first poll
+// sweep has no policy or file cache yet and fails open to "unknown" (the
+// notifier renders no chip) rather than claiming "no automerge" from missing
+// data.
 //
 // Verdicts:
-//   - "eligible": the opt-in label is present AND the PR is within the
-//     policy's file/line caps with no blocked-path hits.
+//   - "eligible": the maintainer-approval fast path is active (see below),
+//     OR the opt-in label is present AND the PR is within the policy's
+//     file/line caps with no blocked-path hits.
 //   - "blocked": definitively not automergeable — missing opt-in label,
 //     a blocked-path glob hit, or over a policy cap — with a
 //     human-readable reason.
 //   - "unknown": a verdict input (PR record, policy, or file list) is not
 //     cached yet.
+//
+// Maintainer-approval fast path (issue #898, gar v0.15.0
+// automergeOnMaintainerApproval): when the policy enables the key and a
+// cached review qualifies — state APPROVED on the PR's current head SHA,
+// author_association OWNER/MEMBER/COLLABORATOR, a non-bot reviewer that is
+// not the PR author (see maintainerApprovalFastPathActive) — the verdict is
+// "eligible" regardless of the opt-in label and the caps/blocked-path gates.
+// The core invariants still apply inside the fast path: the PR must be open,
+// non-draft, carry no policy block label, and be mergeable; any unknown
+// (legacy record without author/mergeability, missing review association)
+// fails closed to the normal verdict.
 //
 // Callers must NOT hold w.mu (this takes it through the cache getters);
 // every publishPREvent caller already publishes outside the lock.
@@ -591,10 +606,16 @@ func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string)
 	if p == nil {
 		return "unknown", ""
 	}
+	policy := w.getPolicy(repo)
+	if policy != nil && maintainerApprovalFastPathActive(policy, p, w.getReviews(repo, number)) {
+		// The fast-path predicate already checked the core invariants
+		// (open, non-draft, no block label, mergeable); the opt-in label
+		// and the caps/blocked-path gates are bypassed.
+		return "eligible", ""
+	}
 	if !hasPullLabel(p.Labels, boardAutomergeLabel) {
 		return "blocked", "missing automerge label"
 	}
-	policy := w.getPolicy(repo)
 	if policy == nil {
 		return "unknown", ""
 	}
@@ -631,6 +652,75 @@ func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string)
 		return "blocked", "blocked-path check incomplete: file list truncated by the /files 100-record cap"
 	}
 	return "eligible", ""
+}
+
+// maintainerApprovalQualifies reports whether rv is a qualifying verified-
+// human maintainer approval for pr under gar v0.15.0's
+// automergeOnMaintainerApproval rule (issue #898): state APPROVED, on the
+// PR's exact current head SHA, from an OWNER/MEMBER/COLLABORATOR whose login
+// is not a bot ([bot] suffix, "Approved by merge-bot:" body prefix) and not
+// the PR author. Legacy cached inputs fail closed: an empty author_association
+// (pre-#898 review blobs) or a missing PR author never qualify.
+func maintainerApprovalQualifies(pr *PullInfo, rv PullReview) bool {
+	if !strings.EqualFold(strings.TrimSpace(rv.State), "APPROVED") {
+		return false
+	}
+	if pr.HeadSHA == "" || rv.CommitID != pr.HeadSHA {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(rv.AuthorAssociation)) {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+	default:
+		return false
+	}
+	login := strings.TrimSpace(rv.User.Login)
+	if login == "" || strings.HasSuffix(login, "[bot]") {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(rv.Body), "Approved by merge-bot:") {
+		return false
+	}
+	// The reviewer must not be the PR author; a missing author (legacy
+	// cached PR record) fails closed rather than comparing "" against the
+	// review login.
+	if pr.Author == "" || strings.EqualFold(login, pr.Author) {
+		return false
+	}
+	return true
+}
+
+// maintainerApprovalFastPathActive reports whether the
+// automergeOnMaintainerApproval fast path (issue #898) is active for pr:
+// the policy enables the key, the PR keeps the core invariants (open,
+// non-draft, no policy block label, mergeable — all case-insensitive /
+// nil-fail-closed), and at least one cached review qualifies
+// (maintainerApprovalQualifies). Shared by the automergeVerdict funnel
+// (Slack verdicts) and the board-card build path so the Factory chip and the
+// lifecycle-event verdict always agree.
+func maintainerApprovalFastPathActive(policy *AutomergePolicy, pr *PullInfo, reviews []PullReview) bool {
+	if policy == nil || pr == nil {
+		return false
+	}
+	if policy.AutomergeOnMaintainerApproval == nil || !*policy.AutomergeOnMaintainerApproval {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(pr.State), "open") || pr.Draft {
+		return false
+	}
+	for _, bl := range policy.BlockLabels {
+		if hasPullLabel(pr.Labels, bl) {
+			return false
+		}
+	}
+	if pr.Mergeable == nil || !*pr.Mergeable {
+		return false
+	}
+	for i := range reviews {
+		if maintainerApprovalQualifies(pr, reviews[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasPullLabel reports whether a PR's labels carry name (case-insensitive,
@@ -671,12 +761,13 @@ func (w *TaskWatcher) webhookReview(ctx context.Context, rv *GitHubWebhookReview
 		return
 	}
 	review := PullReview{
-		ID:          rv.ID,
-		State:       rv.State,
-		Body:        rv.Body,
-		CommitID:    rv.CommitID,
-		HTMLURL:     rv.HTMLURL,
-		SubmittedAt: rv.SubmittedAt,
+		ID:                rv.ID,
+		State:             rv.State,
+		Body:              rv.Body,
+		CommitID:          rv.CommitID,
+		HTMLURL:           rv.HTMLURL,
+		SubmittedAt:       rv.SubmittedAt,
+		AuthorAssociation: rv.AuthorAssociation,
 	}
 	review.User.Login = rv.User.Login
 	// A "dismissed" delivery is terminal for this review ID: record the

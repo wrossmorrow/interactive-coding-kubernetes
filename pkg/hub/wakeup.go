@@ -31,6 +31,13 @@ type PullReview struct {
 		Login string `json:"login"`
 	} `json:"user"`
 	SubmittedAt string `json:"submitted_at"`
+	// AuthorAssociation is the reviewer's association with the repository
+	// (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR/NONE), carried by both the
+	// /pulls/{n}/reviews response and the pull_request_review webhook.
+	// Legacy cached review blobs predate the field and decode to "": an
+	// empty association never qualifies for the maintainer-approval fast
+	// path (fails closed).
+	AuthorAssociation string `json:"author_association,omitempty"`
 }
 
 // ReviewFetcher abstracts conditional GitHub PR review polling (If-None-Match).

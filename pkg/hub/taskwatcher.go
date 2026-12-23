@@ -1133,6 +1133,14 @@ func (w *TaskWatcher) getFiles(repo string, pr int) []PullFileDetail {
 	return w.filesData[fmt.Sprintf("%s#%d", repo, pr)]
 }
 
+// getReviews returns the watcher-cached review list for repo#pr (nil when
+// never fetched). Callers must NOT hold w.mu.
+func (w *TaskWatcher) getReviews(repo string, pr int) []PullReview {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reviewsData[fmt.Sprintf("%s#%d", repo, pr)]
+}
+
 func (w *TaskWatcher) fetchPRReviews(ctx context.Context, repo string, pr int) bool {
 	key := "pr-reviews:" + repo + "#" + strconv.Itoa(pr)
 	w.mu.Lock()

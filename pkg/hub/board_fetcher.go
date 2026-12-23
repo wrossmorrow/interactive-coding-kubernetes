@@ -226,6 +226,11 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 		Labels []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Draft     bool  `json:"draft"`
+		Mergeable *bool `json:"mergeable"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -257,6 +262,9 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 		Head:           raw.Head.Ref,
 		HeadSHA:        raw.Head.SHA,
 		Labels:         labels,
+		Author:         raw.User.Login,
+		Draft:          raw.Draft,
+		Mergeable:      raw.Mergeable,
 	}, newETag, false, nil
 }
 
@@ -549,6 +557,10 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		ExcludeTestsInChangedLines   *bool     `json:"excludeTestsInChangedLines"`
 		TestPathPatterns             *[]string `json:"testPathPatterns"`
 		IgnoreCommentsInChangedLines *bool     `json:"ignoreCommentsInChangedLines"`
+		// gar v0.15.0 block labels + maintainer-approval fast path, tolerated
+		// in a raw policy-shaped body.
+		BlockLabels                   []string `json:"blockLabels"`
+		AutomergeOnMaintainerApproval *bool    `json:"automergeOnMaintainerApproval"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -578,16 +590,19 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		}
 	} else {
 		policy = &AutomergePolicy{
-			MaxChangedFiles:              raw.MaxChangedFiles,
-			MaxChangedLines:              raw.MaxChangedLines,
-			BlockedPaths:                 raw.BlockedPaths,
-			ExcludeTestsInChangedLines:   raw.ExcludeTestsInChangedLines,
-			TestPathPatterns:             raw.TestPathPatterns,
-			IgnoreCommentsInChangedLines: raw.IgnoreCommentsInChangedLines,
+			MaxChangedFiles:               raw.MaxChangedFiles,
+			MaxChangedLines:               raw.MaxChangedLines,
+			BlockedPaths:                  raw.BlockedPaths,
+			ExcludeTestsInChangedLines:    raw.ExcludeTestsInChangedLines,
+			TestPathPatterns:              raw.TestPathPatterns,
+			IgnoreCommentsInChangedLines:  raw.IgnoreCommentsInChangedLines,
+			BlockLabels:                   raw.BlockLabels,
+			AutomergeOnMaintainerApproval: raw.AutomergeOnMaintainerApproval,
 		}
 	}
 	if policy.MaxChangedFiles == nil && policy.MaxChangedLines == nil && len(policy.BlockedPaths) == 0 &&
-		policy.ExcludeTestsInChangedLines == nil && policy.TestPathPatterns == nil && policy.IgnoreCommentsInChangedLines == nil {
+		policy.ExcludeTestsInChangedLines == nil && policy.TestPathPatterns == nil && policy.IgnoreCommentsInChangedLines == nil &&
+		len(policy.BlockLabels) == 0 && policy.AutomergeOnMaintainerApproval == nil {
 		return nil, etag, false, nil // present but empty -> treated as absent
 	}
 	return policy, newETag, false, nil
