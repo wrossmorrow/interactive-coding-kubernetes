@@ -1212,7 +1212,14 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 					// invalidation-pending: an invalidation flush still persists
 					// the deliberate resolved=false chip clear, and an
 					// unrelated zero-state write leaves the projections intact.
-					if !w.releaseInvalidatedKeys[key] {
+					// Re-read under w.mu: this callback runs under only the
+					// store-row lock, and every other access to the skip set
+					// is w.mu-guarded (same reasoning as the prNotified
+					// re-read after this callback).
+					w.mu.Lock()
+					invalidationPending := w.releaseInvalidatedKeys[key]
+					w.mu.Unlock()
+					if !invalidationPending {
 						rec.ReleaseTag = existing.ReleaseTag
 						rec.ReleaseResolved = existing.ReleaseResolved
 					}

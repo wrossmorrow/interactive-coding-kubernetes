@@ -2176,3 +2176,74 @@ func TestUpsertPRCacheInvalidatedPrDatalessClearsReleaseProjections(t *testing.T
 		t.Fatalf("prData-less write-through blanked flat projections: %+v", written)
 	}
 }
+
+// TestUpsertPRCacheInvalidationSkipSetIsMutexGuarded pins the #912 review
+// fix: the releaseInvalidatedKeys skip-set read inside the store UpdatePR
+// mutate callback (which runs under only the store-row lock, on the
+// caller's goroutine) must be w.mu-guarded like every other access to the
+// map — writes in applyBoardSnapshotLocked/fetchTags/ReleaseResync and the
+// flush-time prune run on other goroutines. Without the lock, -race flags
+// the concurrent read/write here (and the Go runtime can fatal-error on a
+// concurrent map read+write).
+func TestUpsertPRCacheInvalidationSkipSetIsMutexGuarded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+	storedPull := &PullInfo{
+		Number: 52, Title: "T", State: "closed", Merged: true,
+		HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+		MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+	}
+	storedData, err := json.Marshal(prCacheEnvelope{Pull: storedPull})
+	if err != nil {
+		t.Fatalf("marshal stored envelope: %v", err)
+	}
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			State: "closed", Merged: true,
+			HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+			ReleaseTag: "v1.2.3", ReleaseResolved: true,
+			Data: storedData,
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	// Concurrent write-throughs against a goroutine churning the skip set
+	// the way an in-flight release-invalidation flush would. Run under
+	// -race: an unguarded read of w.releaseInvalidatedKeys inside the
+	// mutate callback trips the race detector.
+	done := make(chan struct{})
+	var mutator sync.WaitGroup
+	mutator.Add(1)
+	go func() {
+		defer mutator.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			w.mu.Lock()
+			w.releaseInvalidatedKeys["o/r#52"] = true
+			w.mu.Unlock()
+			w.mu.Lock()
+			delete(w.releaseInvalidatedKeys, "o/r#52")
+			w.mu.Unlock()
+		}
+	}()
+
+	const iters = 200
+	for i := 0; i < iters; i++ {
+		if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+			close(done)
+			mutator.Wait()
+			t.Fatalf("upsertPRCacheErr: %v", err)
+		}
+	}
+	close(done)
+	mutator.Wait()
+}
