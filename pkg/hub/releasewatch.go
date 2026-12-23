@@ -296,7 +296,11 @@ func (s *Server) armReleaseWatch(repo, tag, sessionID string, armedAt time.Time)
 // partial read (one source failing) only the unambiguous FAILED fast-fail is
 // honored: SETTLED stays gated on a clean read, so a DeploymentStore outage
 // (empty scope) cannot zero out RepoRecords and bypass the tag-scoped
-// corroboration.
+// corroboration. A failed delivery (e.g. a transient metadata store read
+// failure at the verdict tick) must not consume the verdict: the loop keeps
+// polling and re-attempts while the timeout budget remains, and only gives up
+// once the budget has expired, so a permanently missing/unreadable session
+// cannot spin the goroutine forever.
 func (s *Server) watchRelease(w *releaseWatch) {
 	ctx := context.Background()
 	for {
@@ -315,12 +319,24 @@ func (s *Server) watchRelease(w *releaseWatch) {
 			// failing.
 			log.Printf("release watch: observe %s@%s: %v", w.repo, w.tag, err)
 		}
+		expired := !time.Now().Before(w.cutAt.Add(w.timing.timeout))
 		decision := releaseWatchDecide(w, obs, scope, time.Now())
 		if decision.Done && (err == nil || decision.Outcome == releaseWatchOutcomeFailed) {
-			s.deliverReleaseWatch(ctx, w, decision.Outcome)
-			return
+			if s.deliverReleaseWatch(ctx, w, decision.Outcome) {
+				return
+			}
+			// The delivery failed (the verdict was not consumed): keep
+			// retrying on the next tick while budget remains; past the
+			// timeout budget, give up so a permanently missing or
+			// unreadable session cannot keep the goroutine looping.
+			if expired {
+				log.Printf("release watch: %s verdict for %s@%s undelivered past the timeout budget; giving up", decision.Outcome, w.repo, w.tag)
+				return
+			}
+			time.Sleep(w.timing.poll)
+			continue
 		}
-		if err != nil && !time.Now().Before(w.cutAt.Add(w.timing.timeout)) {
+		if err != nil && expired {
 			// Past the timeout budget with reads still failing, the
 			// watch delivers TIMEOUT — never a verdict that would
 			// depend on the failed read's completeness.
@@ -409,10 +425,31 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 // resume-then-prompt, closed → fork the closed session and prompt the fork),
 // and reports whether it delivered. The in-memory flag makes it at-most-once
 // per arming: a duplicate settle signal (or a second watcher path) finds the
-// flag set and delivers nothing. The closed path goes through the shared
-// closed-fork core with a no-op guard, so the wave wrap-up's WaveWrapUpAt
-// stamp is never consumed by a release watch.
+// flag set and delivers nothing. A failed metadata read must not consume the
+// flag (issue #858 review): the metadata load runs BEFORE the claim, so a
+// transient store failure leaves the watch un-delivered for the caller to
+// retry on the next poll, and the flag is claimed only immediately before
+// the dispatch. The closed path goes through the shared closed-fork core with
+// a no-op guard, so the wave wrap-up's WaveWrapUpAt stamp is never consumed
+// by a release watch.
 func (s *Server) deliverReleaseWatch(ctx context.Context, w *releaseWatch, outcome string) bool {
+	s.releaseWatchMu.Lock()
+	if w.deliverd {
+		s.releaseWatchMu.Unlock()
+		return false
+	}
+	s.releaseWatchMu.Unlock()
+	meta, err := s.loadMetadata(ctx, w.sessionID)
+	if err != nil {
+		log.Printf("release watch: load audit session %s for %s@%s: %v (verification undelivered; will retry)", w.sessionID, w.repo, w.tag, err)
+		return false
+	}
+	if meta == nil {
+		log.Printf("release watch: audit session %s for %s@%s not found (verification undelivered)", w.sessionID, w.repo, w.tag)
+		return false
+	}
+	// Claim the at-most-once flag only now that delivery is certain to be
+	// attempted: a failed load above leaves it clear for a retry.
 	s.releaseWatchMu.Lock()
 	if w.deliverd {
 		s.releaseWatchMu.Unlock()
@@ -420,11 +457,6 @@ func (s *Server) deliverReleaseWatch(ctx context.Context, w *releaseWatch, outco
 	}
 	w.deliverd = true
 	s.releaseWatchMu.Unlock()
-	meta, err := s.loadMetadata(ctx, w.sessionID)
-	if err != nil {
-		log.Printf("release watch: load audit session %s for %s@%s: %v (verification undelivered)", w.sessionID, w.repo, w.tag, err)
-		return false
-	}
 	prompt := BuildReleaseVerifyPrompt(w.repo, w.tag, outcome, w.cutAt.UTC().Format(time.RFC3339))
 	log.Printf("release watch: %s verdict %s for %s@%s; waking audit session %s", w.repo, outcome, w.repo, w.tag, w.sessionID)
 	if meta.Status == sessions.StatusClosed {

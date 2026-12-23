@@ -542,6 +542,112 @@ func TestReleaseWatchCloseDuringDeliveryForksUsesWatchSuffix(t *testing.T) {
 	}
 }
 
+// flakyMetadataState is a SessionStateStore wrapper that fails Get for one
+// session id up to failCount times (failCount < 0 = every call) before
+// delegating to the wrapped store: it simulates a transient (or permanent)
+// metadata-store read failure at the release watch's delivery tick.
+type flakyMetadataState struct {
+	state.SessionStateStore
+	mu        sync.Mutex
+	id        string
+	failCount int
+	attempts  int
+}
+
+func (f *flakyMetadataState) Get(ctx context.Context, id string) (*sessions.Metadata, error) {
+	if id == f.id {
+		f.mu.Lock()
+		f.attempts++
+		fail := f.failCount < 0 || f.attempts <= f.failCount
+		f.mu.Unlock()
+		if fail {
+			return nil, errors.New("transient metadata store failure")
+		}
+	}
+	return f.SessionStateStore.Get(ctx, id)
+}
+
+func (f *flakyMetadataState) getAttempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
+}
+
+// TestReleaseWatchTransientMetadataFailureRetries: a transient metadata-store
+// read failure at the verdict tick must not consume the verdict (issue #858
+// review): deliverReleaseWatch used to claim w.deliverd before loading the
+// session metadata and watchRelease ignored the failed return, so a single
+// read error dropped the verification permanently. The watch must retry on
+// the next poll within the timeout budget and deliver once the read
+// recovers.
+func TestReleaseWatchTransientMetadataFailureRetries(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   10 * time.Millisecond,
+		quiet:   10 * time.Millisecond,
+		timeout: 300 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+	// A fresh cut so the timeout budget is still live when the first
+	// delivery attempt fails; the settle observation lands just after it
+	// (its quiet window elapses within the budget).
+	cut := time.Now().UTC()
+	fail := &flakyMetadataState{SessionStateStore: srv.state, id: releaseWatchSession, failCount: 1}
+	srv.state = fail
+	seedReleaseJobAt(t, jobs, state.JobKindRelease, state.JobStatusSucceeded, cut.Add(5*time.Millisecond))
+	srv.armReleaseWatch(releaseWatchRepo, releaseWatchTag, releaseWatchSession, cut)
+
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (a transient metadata read failure must retry, not drop the verdict)", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
+	}
+	if n := fail.getAttempts(); n < 2 {
+		t.Fatalf("metadata reads = %d, want >= 2 (the watch must retry after the transient failure)", n)
+	}
+}
+
+// TestReleaseWatchPermanentMetadataFailureTerminatesAtTimeout: a session
+// whose metadata can never be read must not spin the watcher forever, and
+// must not consume the at-most-once flag on the failed reads: the watch
+// retries while the timeout budget remains and terminates once the budget
+// has expired, without any delivery.
+func TestReleaseWatchPermanentMetadataFailureTerminatesAtTimeout(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   10 * time.Millisecond,
+		quiet:   10 * time.Millisecond,
+		timeout: 30 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+	cut := time.Now().UTC()
+	fail := &flakyMetadataState{SessionStateStore: srv.state, id: releaseWatchSession, failCount: -1}
+	srv.state = fail
+	seedReleaseJobAt(t, jobs, state.JobKindRelease, state.JobStatusSucceeded, cut.Add(5*time.Millisecond))
+	srv.armReleaseWatch(releaseWatchRepo, releaseWatchTag, releaseWatchSession, cut)
+
+	// The wait proves the goroutine terminates at the budget bound instead
+	// of looping on the permanently failing read.
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 (an unreadable session cannot be delivered to)", n)
+	}
+	if n := fail.getAttempts(); n < 2 {
+		t.Fatalf("metadata reads = %d, want >= 2 (the watch must retry while budget remains)", n)
+	}
+	srv.releaseWatchMu.Lock()
+	defer srv.releaseWatchMu.Unlock()
+	if w := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]; w != nil && w.deliverd {
+		t.Fatal("a failed delivery must not consume the at-most-once delivered flag")
+	}
+}
+
 // TestBuildReleaseVerifyPromptCarriesCutAndVerdict pins the prompt's
 // load-bearing pieces: the hub-side verdict hint, the RFC3339 cut time as the
 // get_release_status `since` value, and the three verdict lines.
