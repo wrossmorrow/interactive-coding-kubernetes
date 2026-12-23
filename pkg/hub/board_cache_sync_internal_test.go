@@ -1875,3 +1875,148 @@ func TestUpsertPRCacheUnreadableNotifiedPreserved(t *testing.T) {
 		t.Fatalf("local notified mark not persisted: %+v", env.Notified)
 	}
 }
+
+// shasScopedStoredRow is a stored PRCacheRecord.Data envelope with a
+// parseable pull (oldhead/oldmerge) plus the SHA-scoped sections that must
+// only survive a write-through when the local pull provably agrees on
+// those SHAs.
+const shasScopedStoredRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"oldhead","merge_commit_sha":"oldmerge","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true}`
+
+// noPullStoredRow is shasScopedStoredRow without the pull section: a stored
+// row whose SHA scope cannot be verified against a local pull.
+const noPullStoredRow = `{"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true}`
+
+// TestUpsertPRCacheShasScopedSectionsGate pins the SHA gating on the
+// write-through carry: checks/runs/runs_known are keyed repo#headSHA /
+// repo#mergeSHA everywhere else, so a local envelope carrying a different
+// head/merge SHA (the sweep's fetchPR write-through firing after a push,
+// before fetchCheckRuns repopulates the SHA-keyed maps) must NOT carry the
+// stored row's old-head sections into the written envelope — hydrating
+// replicas would key them under the new head and show stale CI. PR-scoped
+// sections (pull/files/reviews) keep the unconditional carry, and provable
+// SHA equality (or no local pull at all) keeps the carry.
+func TestUpsertPRCacheShasScopedSectionsGate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		row        string
+		localPull  *PullInfo
+		wantCarry  bool
+		wantFiles  bool
+		wantPullSH string
+	}{
+		{
+			name: "pushed head: sha-scoped sections dropped",
+			row:  shasScopedStoredRow,
+			localPull: &PullInfo{
+				Number: 52, Title: "T", State: "open", Merged: true,
+				HeadSHA: "newhead", MergeCommitSHA: "newmerge",
+				MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+			},
+			wantFiles:  true,
+			wantPullSH: "newhead",
+		},
+		{
+			name: "equal shas: sha-scoped sections carried",
+			row:  shasScopedStoredRow,
+			localPull: &PullInfo{
+				Number: 52, Title: "T", State: "open", Merged: true,
+				HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+				MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+			},
+			wantCarry: true, wantFiles: true, wantPullSH: "oldhead",
+		},
+		{
+			name: "no stored pull: shas unverifiable, sections dropped",
+			row:  noPullStoredRow,
+			localPull: &PullInfo{
+				Number: 52, Title: "T", State: "open", Merged: true,
+				HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+				MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+			},
+			wantFiles:  true,
+			wantPullSH: "oldhead",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryBoardCacheStore()
+			w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+			key := "o/r#52"
+			if tc.localPull != nil {
+				w.mu.Lock()
+				w.prData[key] = tc.localPull
+				w.mu.Unlock()
+			}
+			if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+				return state.PRCacheRecord{
+					Repo: "o/r", Forge: boardCacheForge, Number: 52,
+					Data: []byte(tc.row),
+				}
+			}); err != nil {
+				t.Fatalf("seed store row: %v", err)
+			}
+			if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+				t.Fatalf("upsertPRCacheErr: %v", err)
+			}
+			snap, err := store.LoadBoardCache(ctx)
+			if err != nil {
+				t.Fatalf("load board cache: %v", err)
+			}
+			var data []byte
+			for _, r := range snap.PRs {
+				if r.Repo == "o/r" && r.Number == 52 {
+					data = r.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("no PR row for o/r#52 in store")
+			}
+			env, ok, _ := decodePREnvelopeDetailed(data)
+			if !ok {
+				t.Fatal("written row does not decode as an envelope")
+			}
+			if tc.wantPullSH == "" {
+				if env.Pull != nil {
+					t.Fatalf("stored pull should be dropped, got %+v", env.Pull)
+				}
+			} else if env.Pull == nil || env.Pull.HeadSHA != tc.wantPullSH {
+				t.Fatalf("pull section wrong: want head %s, got %+v", tc.wantPullSH, env.Pull)
+			}
+			if tc.wantFiles && (len(env.Files) != 1 || env.Files[0].Filename != "a.go") {
+				t.Fatalf("PR-scoped files section not carried: %+v", env.Files)
+			}
+			if !tc.wantFiles && len(env.Files) != 0 {
+				t.Fatalf("files section unexpectedly present: %+v", env.Files)
+			}
+			if tc.wantCarry {
+				if len(env.Checks) != 1 || env.Checks[0].Name != "ci" {
+					t.Fatalf("sha-equal carry should preserve checks: %+v", env.Checks)
+				}
+				if len(env.Runs) != 1 || !env.RunsKnown {
+					t.Fatalf("sha-equal carry should preserve runs/runs_known: runs=%+v known=%v", env.Runs, env.RunsKnown)
+				}
+			} else {
+				if len(env.Checks) != 0 {
+					t.Fatalf("sha-mismatched carry must drop checks: %+v", env.Checks)
+				}
+				if len(env.Runs) != 0 || env.RunsKnown {
+					t.Fatalf("sha-mismatched carry must drop runs/runs_known: runs=%+v known=%v", env.Runs, env.RunsKnown)
+				}
+			}
+		})
+	}
+}

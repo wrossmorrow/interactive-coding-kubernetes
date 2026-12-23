@@ -1243,6 +1243,14 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 // the sections above. The rec's flat projections (State/HeadSHA/...) follow
 // the next hydration from the preserved Data; only the envelope sections
 // are carried here.
+//
+// SHA-scoped sections are gated: checks/runs/runs_known are keyed under
+// the pull's head/merge SHA everywhere else, so they are carried only when
+// the stored and local pulls provably agree on those SHAs (or no local pull
+// exists, in which case attribution follows the carried stored pull). A
+// push between the sweep's fetchPR write-through and fetchCheckRuns would
+// otherwise re-attribute a stored row's old-head CI to the new head on
+// every hydrating replica.
 func missingSections(env prCacheEnvelope, merged prNotifyMark, seen prCacheEnvelope, failed map[string]json.RawMessage) map[string]json.RawMessage {
 	var carry map[string]json.RawMessage
 	stash := func(key string, localEmpty, storedPresent bool, storedValue any) {
@@ -1270,9 +1278,25 @@ func missingSections(env prCacheEnvelope, merged prNotifyMark, seen prCacheEnvel
 	stash("pull", env.Pull == nil, seen.Pull != nil, seen.Pull)
 	stash("files", len(env.Files) == 0, len(seen.Files) > 0, seen.Files)
 	stash("reviews", len(env.Reviews) == 0, len(seen.Reviews) > 0, seen.Reviews)
-	stash("checks", len(env.Checks) == 0, len(seen.Checks) > 0, seen.Checks)
-	stash("runs", len(env.Runs) == 0, len(seen.Runs) > 0, seen.Runs)
-	stash("runs_known", !env.RunsKnown, seen.RunsKnown, seen.RunsKnown)
+	// checks/runs/runs_known are SHA-scoped everywhere else (checksData is
+	// keyed repo#headSHA, runsData repo#mergeSHA), so carrying them blind
+	// would misattribute a stored row's old-head sections to a freshly
+	// fetched head after a push: the sweep writes through the new head's
+	// pull before fetchCheckRuns repopulates the SHA-keyed maps, and every
+	// hydrating replica would then key the carried old-head sections under
+	// the NEW head. Carry them only when the SHAs are provably equal, or
+	// when no local pull exists (attribution follows the carried pull);
+	// drop them otherwise — including when seen.Pull is absent and env.Pull
+	// is present, since the stored sections' SHA scope is unverifiable.
+	// Pull/files/reviews/notified are PR-scoped and carry unconditionally.
+	carrySHAs := env.Pull == nil || (seen.Pull != nil &&
+		env.Pull.HeadSHA == seen.Pull.HeadSHA &&
+		env.Pull.MergeCommitSHA == seen.Pull.MergeCommitSHA)
+	if carrySHAs {
+		stash("checks", len(env.Checks) == 0, len(seen.Checks) > 0, seen.Checks)
+		stash("runs", len(env.Runs) == 0, len(seen.Runs) > 0, seen.Runs)
+		stash("runs_known", !env.RunsKnown, seen.RunsKnown, seen.RunsKnown)
+	}
 	// notified: the write-through's effective watermark is the max-wise
 	// merge above, so a parseable stored mark already lands in the written
 	// envelope with no carry; the stash only closes the unreadable-mark
