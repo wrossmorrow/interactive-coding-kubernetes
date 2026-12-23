@@ -148,6 +148,10 @@ type taskResolveSummary struct {
 	Title            string                 `json:"title"`
 	ExternalRef      *state.TaskExternalRef `json:"external_ref,omitempty"`
 	PlannerSessionID string                 `json:"planner_session_id"`
+	// CreatedBy attributes the task to its resolved creator (issue #873);
+	// "" (the sentinel) for legacy rows and unresolved creators — omitted
+	// from the JSON so the UI can distinguish "unattributed" cleanly.
+	CreatedBy string `json:"created_by,omitempty"`
 }
 
 // parseResolveTaskList splits a comma-separated task_ids query value,
@@ -230,6 +234,7 @@ func (s *Server) handleResolveTasks(w http.ResponseWriter, r *http.Request) {
 			Title:            t.Title,
 			ExternalRef:      t.ExternalRef,
 			PlannerSessionID: t.PlannerSessionID,
+			CreatedBy:        t.CreatedBy,
 		})
 	}
 	for _, id := range parseResolveTaskList(r.URL.Query().Get("task_ids")) {

@@ -68,6 +68,12 @@ type autoTaskSpec struct {
 	PlannerSessionID string // the authoring planner session, "" for no planner origin
 	Status           state.TaskStatus
 	PRNumber         int // recorded on ExternalRef when the pair is PR-keyed or the PR is known
+	// CreatedBy is the GitHub login of the human whose creation path mints
+	// the row (issue #873): the browser principal for board issue creates,
+	// the session Author (which the Slack path resolves via
+	// LookupBySlack/static map) for transcript submissions. "" when no
+	// creator resolves — the Task.CreatedBy sentinel.
+	CreatedBy string
 }
 
 // autoTaskStatusForMode maps a submission mode ("" create-only, solve,
@@ -136,6 +142,7 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 		Body:             spec.Body,
 		Status:           spec.Status,
 		PlannerSessionID: spec.PlannerSessionID,
+		CreatedBy:        spec.CreatedBy,
 		ExternalRef:      ref,
 		CreatedAt:        now,
 		UpdatedAt:        now,
@@ -195,7 +202,11 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 // fail-open (minting from a stale/misleading cache read is worse than a
 // recoverable-by-human wedge), but stated explicitly: do not read the
 // retry as covering this case.
-func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int, cache archivedTaskCache) (string, bool) {
+// createdBy carries the archived session's Author (issue #873) — the
+// resolved GitHub login the session's creation path recorded (proxy-headers
+// principal for browser sessions, LookupBySlack/static-map login for Slack)
+// — so the minted row attributes its creator; "" keeps the sentinel.
+func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, issueNumber, prNumber int, cache archivedTaskCache, createdBy string) (string, bool) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return "", false
@@ -213,7 +224,7 @@ func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, 
 			status = state.TaskStatusDone
 		}
 		return s.ensureTaskForPair(ctx, repo, issueNumber, autoTaskSpec{
-			Title: title, URL: url, Status: status,
+			Title: title, URL: url, Status: status, CreatedBy: createdBy,
 		})
 	}
 	if prNumber > 0 {
@@ -229,7 +240,7 @@ func (s *Server) ensureTaskForArchivedSession(ctx context.Context, repo string, 
 			status = state.TaskStatusDone
 		}
 		return s.ensureTaskForPair(ctx, repo, prNumber, autoTaskSpec{
-			Title: title, URL: url, Status: status, PRNumber: prNumber,
+			Title: title, URL: url, Status: status, PRNumber: prNumber, CreatedBy: createdBy,
 		})
 	}
 	return "", false

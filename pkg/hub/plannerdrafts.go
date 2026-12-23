@@ -692,6 +692,11 @@ func (s *Server) submitPlannerDrafts(ctx context.Context, sessionID, mode string
 				Body:   body,
 				URL:    created.HTMLURL,
 				Status: autoTaskStatusForMode(mode),
+				// Attribution (issue #873): the session Author is the resolved
+				// creator on both paths — proxy-headers principal for browser
+				// sessions, LookupBySlack/static-map login for Slack /plan
+				// sessions — so the minted row carries it.
+				CreatedBy: meta.Author,
 			})
 		}
 		// Record the created issue in the submission ledger BEFORE the mode

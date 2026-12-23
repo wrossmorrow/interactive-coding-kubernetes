@@ -487,7 +487,12 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			// pick an arbitrary child). ensureTaskForPair is fail-closed: a
 			// task-store hiccup never fakes a miss and double-creates.
 			if mayLazyStampTask(meta, kind) {
-				if id, ok := s.ensureTaskForArchivedSession(r.Context(), archiveRepo, meta.IssueNumber, meta.PRNumber, lazyTaskCache); ok {
+				// Attribution (issue #873): the archived session's Author is the
+				// resolved creator on every creation path — proxy-headers
+				// principal for browser sessions, LookupBySlack/static-map
+				// login for Slack — so the minted row carries it even when the
+				// session bypasses the planner pipeline. "" keeps the sentinel.
+				if id, ok := s.ensureTaskForArchivedSession(r.Context(), archiveRepo, meta.IssueNumber, meta.PRNumber, lazyTaskCache, meta.Author); ok {
 					meta.TaskID = id
 				}
 			}

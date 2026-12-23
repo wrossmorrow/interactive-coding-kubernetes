@@ -28,6 +28,7 @@ func TestTaskJSONRoundTrip(t *testing.T) {
 		Body:              "body",
 		Status:            TaskStatusSubmitted,
 		PlannerSessionID:  "ps1",
+		CreatedBy:         "octocat",
 		ExternalDependsOn: []string{"other"},
 		ExternalRef:       &TaskExternalRef{Provider: "github", Number: 7, URL: "u", PRNumber: 8},
 		CreatedAt:         time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
@@ -39,6 +40,7 @@ func TestTaskJSONRoundTrip(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"planner_session_id"`,
+		`"created_by"`,
 		`"external_depends_on"`,
 		`"external_ref"`,
 		`"pr_number":8`,
@@ -53,6 +55,9 @@ func TestTaskJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(blob, &got); err != nil {
 		t.Fatal(err)
 	}
+	if got.CreatedBy != "octocat" {
+		t.Errorf("round-trip CreatedBy = %q, want %q", got.CreatedBy, "octocat")
+	}
 	if got.ExternalRef == nil || *got.ExternalRef != *task.ExternalRef {
 		t.Fatalf("round-trip ExternalRef = %+v, want %+v", got.ExternalRef, task.ExternalRef)
 	}
@@ -66,6 +71,57 @@ func TestTaskJSONRoundTrip(t *testing.T) {
 	}
 }
 
+// TestMemoryTaskStoreCreatedByRoundTrip: CreatedBy survives CreateTask /
+// GetTask / UpdateTask / ListTasks (issue #873, Memory/Postgres parity:
+// the Postgres side is covered by the same column list in taskSelectCols —
+// TestTaskSQLColumnArgParity — and the TEST_DATABASE_URL-gated integration
+// suite).
+func TestMemoryTaskStoreCreatedByRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryTaskStore()
+	defer s.Close()
+	t1 := &Task{Repo: "org/repo", Title: "attributed", Body: "b", Status: TaskStatusDraft, CreatedBy: "octocat"}
+	if err := s.CreateTask(ctx, t1); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetTask(ctx, t1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CreatedBy != "octocat" {
+		t.Fatalf("GetTask CreatedBy = %q, want %q", got.CreatedBy, "octocat")
+	}
+	// UpdateTask persists a revised creator (and preserves it on no-op
+	// fn results): attribution is a plain field, not create-immutable.
+	up, err := s.UpdateTask(ctx, t1.ID, func(t *Task) (*Task, error) {
+		t.CreatedBy = "hubot"
+		return t, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.CreatedBy != "hubot" {
+		t.Fatalf("UpdateTask CreatedBy = %q, want %q", up.CreatedBy, "hubot")
+	}
+	// The "" sentinel (legacy rows, unresolved creators) round-trips too.
+	t2 := &Task{Repo: "org/repo", Title: "legacy", Body: "b", Status: TaskStatusDraft}
+	if err := s.CreateTask(ctx, t2); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetTask(ctx, t2.ID); err != nil || got.CreatedBy != "" {
+		t.Fatalf("sentinel CreatedBy = %q (err %v), want %q", got.CreatedBy, err, "")
+	}
+	// CreateTaskIfAbsent carries CreatedBy like CreateTask.
+	t3 := &Task{ID: "t-absent", Repo: "org/repo", Title: "x", Body: "b", Status: TaskStatusDraft, CreatedBy: "alice"}
+	created, err := s.CreateTaskIfAbsent(ctx, t3)
+	if err != nil || !created {
+		t.Fatalf("CreateTaskIfAbsent = %v, %v", created, err)
+	}
+	if got, err := s.GetTask(ctx, "t-absent"); err != nil || got.CreatedBy != "alice" {
+		t.Fatalf("CreateTaskIfAbsent CreatedBy = %q (err %v), want %q", got.CreatedBy, err, "alice")
+	}
+}
+
 // --- Migration 009 integrity (zero-infra: embedded FS) ---
 
 func TestTaskMigrationIntegrity(t *testing.T) {
@@ -73,8 +129,8 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 15 {
-		t.Fatalf("embedded migration count = %d, want 15", len(migrations))
+	if len(migrations) != 16 {
+		t.Fatalf("embedded migration count = %d, want 16", len(migrations))
 	}
 	m := migrations[8]
 	if m.version != 9 || m.name != "009_tasks.sql" {
@@ -108,6 +164,81 @@ func TestTaskMigrationIntegrity(t *testing.T) {
 		if !strings.Contains(m.sql, want) {
 			t.Errorf("011_task_issue_lookup.sql missing %q", want)
 		}
+	}
+}
+
+// --- Migration 017 integrity (zero-infra: embedded FS) ---
+
+func TestTaskCreatedByMigrationIntegrity(t *testing.T) {
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m *migration
+	for i := range migrations {
+		if migrations[i].version == 17 {
+			m = &migrations[i]
+			break
+		}
+	}
+	if m == nil {
+		t.Fatal("migration version 17 missing from the embedded set")
+	}
+	if m.name != "017_tasks_created_by.sql" {
+		t.Fatalf("migration 17 = %q, want 017_tasks_created_by.sql", m.name)
+	}
+	for _, want := range []string{
+		"ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT ''",
+	} {
+		if !strings.Contains(m.sql, want) {
+			t.Errorf("017_tasks_created_by.sql missing %q", want)
+		}
+	}
+}
+
+// TestTaskSQLColumnArgParity guards the taskSelectCols insert/update
+// parameter lists against column drift: the insert must carry one placeholder
+// per column (one per taskRowArgs entry), and the update statement one
+// placeholder per column minus created_at/updated_at (store-stamped) — the
+// exact count taskUpdateSQL's args[:9] slice in UpdateTask relies on.
+func TestTaskSQLColumnArgParity(t *testing.T) {
+	cols := strings.Split(taskSelectCols, ",")
+	if len(cols) != 11 {
+		t.Fatalf("taskSelectCols has %d columns (%v), want 11", len(cols), cols)
+	}
+	for name, sql := range map[string]string{
+		"taskInsertSQL":         taskInsertSQL,
+		"taskInsertIfAbsentSQL": taskInsertIfAbsentSQL,
+	} {
+		for i := 1; i <= len(cols); i++ {
+			if !strings.Contains(sql, fmt.Sprintf("$%d", i)) {
+				t.Errorf("%s missing placeholder $%d", name, i)
+			}
+		}
+		if strings.Contains(taskInsertIfAbsentSQL, "DO UPDATE") {
+			t.Errorf("taskInsertIfAbsentSQL must be a DO NOTHING insert")
+		}
+	}
+	// Update: every column except created_at/updated_at is a parameter.
+	for i := 1; i <= 9; i++ {
+		if !strings.Contains(taskUpdateSQL, fmt.Sprintf("$%d", i)) {
+			t.Errorf("taskUpdateSQL missing placeholder $%d", i)
+		}
+	}
+	if !strings.Contains(taskUpdateSQL, "created_by = $7") {
+		t.Errorf("taskUpdateSQL must persist created_by: %s", taskUpdateSQL)
+	}
+	// taskRowArgs must hand out exactly one arg per insert column, with
+	// created_by at the column position (index 6) the update SQL references.
+	args, err := taskRowArgs(&Task{ID: "t1", Repo: "o/r", CreatedBy: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != len(cols) {
+		t.Fatalf("taskRowArgs = %d args, want %d (one per column)", len(args), len(cols))
+	}
+	if args[6] != "alice" {
+		t.Errorf("taskRowArgs created_by slot = %v, want %q", args[6], "alice")
 	}
 }
 

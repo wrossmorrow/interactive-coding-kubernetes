@@ -551,3 +551,75 @@ func TestMCPSessionPlannerDraftConcurrentCycleRejected(t *testing.T) {
 		t.Fatalf("committed edge set ambiguous: dependentsOfY=%d dependentsOfX=%d", len(dependentsOfY), len(dependentsOfX))
 	}
 }
+
+// Issue #873 (Users & Settings Phase 4): create_draft stamps the planner
+// session's Author onto the Task's CreatedBy — the resolved creator the
+// session's creation path recorded (browser creates carry the proxy-headers
+// principal; Slack /plan creates carry the static-map/LookupBySlack-resolved
+// login). A session with no Author keeps the "" sentinel.
+func TestMCPCreateDraftStampsCreatedByFromSessionAuthor(t *testing.T) {
+	t.Parallel()
+	tasks := state.NewMemoryTaskStore()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signKey := []byte(mcpDraftKey)
+	tm, err := hub.NewTokenManagerWithSigningKey(signKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:           store,
+		Spawner:         &fakeSpawner{endpoint: "http://127.0.0.1:9999", running: map[string]bool{}},
+		TokenSigningKey: signKey,
+		Tasks:           tasks,
+	})
+	ctx := context.Background()
+	seedMeta := func(id, author string) {
+		t.Helper()
+		b, _ := json.Marshal(sessions.Metadata{SessionID: id, SessionKind: sessions.KindPlanner, Status: sessions.StatusActive, Repo: mcpDraftRepoA, Author: author})
+		if err := store.Put(ctx, sessions.MetadataKey(id), b, sessions.JSONContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Author-bearing session (browser or Slack-resolved creator) and an
+	// author-less one (legacy/no-identity creation path).
+	seedMeta("sess-pl-authored", "octocat")
+	seedMeta("sess-pl-plain", "")
+
+	tokAuthored, ok := tm.IssueMCPToken("sess-pl-authored", mcpDraftRepoA)
+	if !ok {
+		t.Fatal("IssueMCPToken(sess-pl-authored) declined")
+	}
+	tokPlain, ok := tm.IssueMCPToken("sess-pl-plain", mcpDraftRepoA)
+	if !ok {
+		t.Fatal("IssueMCPToken(sess-pl-plain) declined")
+	}
+
+	txt, isErr := mcpDraftCall(t, srv.Routes(), tokAuthored, "create_draft", map[string]any{"title": "Attributed", "body": mcpDraftBody})
+	if isErr {
+		t.Fatalf("create_draft (authored) failed: %s", txt)
+	}
+	created := mcpDraftFromResult(t, txt)
+	stored, err := tasks.GetTask(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.CreatedBy != "octocat" {
+		t.Errorf("authored session task CreatedBy = %q, want %q", stored.CreatedBy, "octocat")
+	}
+
+	txt, isErr = mcpDraftCall(t, srv.Routes(), tokPlain, "create_draft", map[string]any{"title": "Unattributed", "body": mcpDraftBody})
+	if isErr {
+		t.Fatalf("create_draft (plain) failed: %s", txt)
+	}
+	created = mcpDraftFromResult(t, txt)
+	stored, err = tasks.GetTask(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.CreatedBy != "" {
+		t.Errorf("author-less session task CreatedBy = %q, want the %q sentinel", stored.CreatedBy, "")
+	}
+}
