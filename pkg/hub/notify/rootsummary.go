@@ -122,13 +122,21 @@ type rootSummary struct {
 	sessions map[string]*plannerRoot // planner session id -> root
 	byIssue  map[string]*rootBullet  // "repo#N" -> bullet (later events find it)
 	bySolve  map[string]*rootBullet  // solve session id -> bullet (session_updated match)
+
+	// canonical maps a session id to the last canonical (thread:) bucket key
+	// it resolved to (issue #893 review): a stale-thread re-root re-Puts the
+	// session mapping with a fresh ts, and the accumulated bucket under the
+	// old (ch, ts) must migrate to the new key instead of being orphaned.
+	canonical  map[string]string
+	canonOrder []string // session ids, insertion order (eviction, canonical cap)
 }
 
 func newRootSummary() *rootSummary {
 	return &rootSummary{
-		sessions: map[string]*plannerRoot{},
-		byIssue:  map[string]*rootBullet{},
-		bySolve:  map[string]*rootBullet{},
+		sessions:  map[string]*plannerRoot{},
+		byIssue:   map[string]*rootBullet{},
+		bySolve:   map[string]*rootBullet{},
+		canonical: map[string]string{},
 	}
 }
 
@@ -473,6 +481,31 @@ func (s *rootSummary) markRendered(key, text string) {
 	}
 }
 
+// recordCanonical notes that sessionID's current canonical bucket key is
+// key, returning the previously recorded key and whether the session
+// drifted to a different one (issue #893 review): a stale-thread re-root
+// re-Puts the session mapping with a fresh ts, and the caller must fold the
+// bucket accumulated under the old (ch, ts) key into the new one rather
+// than orphaning it. Bounded like the sessions map (oldest entry dropped on
+// overflow; a dropped entry only forfeits one migration, which the restart
+// rehydrate rebuilds).
+func (s *rootSummary) recordCanonical(sessionID, key string) (prev string, drifted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev = s.canonical[sessionID]
+	drifted = prev != "" && prev != key
+	if _, seen := s.canonical[sessionID]; !seen {
+		s.canonOrder = append(s.canonOrder, sessionID)
+		for len(s.canonOrder) > maxRootSummaries {
+			drop := s.canonOrder[0]
+			s.canonOrder = s.canonOrder[1:]
+			delete(s.canonical, drop)
+		}
+	}
+	s.canonical[sessionID] = key
+	return prev, drifted
+}
+
 // evictOldest drops the oldest tracked planner session and its bullet
 // index entries. Caller holds s.mu.
 func (s *rootSummary) evictOldest() {
@@ -593,10 +626,15 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 // (issue #893): when the session has a live thread mapping, every session
 // key mapped to that Slack root (a planner session and its forks, issue
 // #780) shares one bucket keyed by the root itself — a partial bucket
-// already seeded under the raw session id is folded in first. The raw id
-// is the fallback when the session is unmapped or the lookup errors
-// (transient store failure degrades to per-session buckets, which the
-// updateRoot guard still reconciles before pushing).
+// already seeded under the raw session id is folded in first. A stale-
+// thread re-root (issue #893 review) re-Puts the session mapping with a
+// fresh ts, so the previous canonical key is remembered per session and
+// its bucket migrated into the new one (mergeKey) — otherwise the
+// accumulated state would be stranded under the dead ts and the re-rooted
+// root would restart empty. The raw id is the fallback when the session is
+// unmapped or the lookup errors (transient store failure degrades to per-
+// session buckets, which the updateRoot guard still reconciles before
+// pushing).
 func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) string {
 	if sessionID == "" {
 		return ""
@@ -604,6 +642,12 @@ func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) strin
 	if ch, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err == nil && ok && ts != "" {
 		if key := threadRootKey(ch, ts); key != sessionID {
 			n.summaries.mergeKey(sessionID, key)
+			if prev, drifted := n.summaries.recordCanonical(sessionID, key); drifted {
+				// The mapping's (ch, ts) flipped since this session's last
+				// canonical key (stale-thread re-root): migrate the bucket
+				// accumulated under the old key instead of orphaning it.
+				n.summaries.mergeKey(prev, key)
+			}
 			return key
 		}
 	}

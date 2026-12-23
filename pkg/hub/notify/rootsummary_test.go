@@ -1591,3 +1591,73 @@ func TestRootSummarySessionUpdatedFillsNameAfterThreadMigration(t *testing.T) {
 		}
 	}
 }
+
+// TestRootSummaryStaleRerootMigratesCanonicalBucket: the alert path's
+// stale-thread recovery re-posts a fresh top-level root and recordThread()
+// re-Puts the session mapping with a new ts. The accumulated canonical
+// bucket must migrate from the dead (ch, OLDTS) key to the new
+// (ch, NEWTS) key — one bucket under the re-rooted root carrying the prior
+// bullets and their state — instead of orphaning it and restarting the
+// summary empty (issue #893 review).
+func TestRootSummaryStaleRerootMigratesCanonicalBucket(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The planner session's root lives under the old ts; a bullet
+	// accumulates there.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#5>")
+
+	// The alert path's stale-thread re-root: a fresh root post refreshes
+	// the mapping to a new ts (recordThread in notify.go).
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+	// The migrated body keeps the pre-re-root bullet and renders onto the
+	// re-rooted root's ts, not the dead one.
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("re-rooted summary %q missing %q", text, want)
+		}
+	}
+	stub.mu.Lock()
+	var pushedTS string
+	for i, p := range stub.paths {
+		if p != rootChatUpdatePath {
+			continue
+		}
+		if body, _ := stub.bodies[i]["text"].(string); strings.Contains(body, "#6>") {
+			if ts, _ := stub.bodies[i]["ts"].(string); ts != "" {
+				pushedTS = ts
+			}
+		}
+	}
+	stub.mu.Unlock()
+	if pushedTS != tsAt(9) {
+		t.Errorf("post-re-root chat.update targeted ts %q, want %q", pushedTS, tsAt(9))
+	}
+	// The dead-ts bucket is gone and exactly one canonical bucket remains.
+	if got, _ := n.summaries.render(threadRootKey("C1", tsAt(1))); got != "" {
+		t.Errorf("dead-ts bucket must migrate, still holds %q", got)
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single re-rooted canonical key", keys)
+	}
+}
