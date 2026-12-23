@@ -1525,6 +1525,52 @@ func TestPREventIssueAliasThreadsIntoPlannerThread(t *testing.T) {
 	}
 }
 
+// TestAliasThreadStaleRerootMigratesSiblings: an aliased pr_opened (issue
+// #553 alias hit) whose FIRST post into the planner thread is rejected as a
+// stale thread must still carry the aliased CHANNEL into the re-root's
+// sibling migration (review on #894): deliver used to discard the alias's
+// channel, leaving threadChannel empty, and migrateThreadSiblings
+// early-returns on an empty dead channel — stranding every sibling row of
+// the aliased thread (fork siblings, the issue: alias row) on the dead root.
+func TestAliasThreadStaleRerootMigratesSiblings(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	// Response sequence: the threaded attempt hits the stale mapping, then
+	// the re-root lands on the default ok response (ts 100.0002).
+	stub, srv := newSlackStub(t, `{"ok":false,"error":"msg_ts_not_found"}`)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	ctx0 := context.Background()
+	// The issue's planner-thread alias row, plus a fork sibling still
+	// mapped onto the same (now dead) thread.
+	for _, k := range []string{"issue:o/r#7", "s-sib"} {
+		if err := store.Put(ctx0, k, "C1", "222.0001", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "pr_opened", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_opened", Repo: "o/r",
+		Payload: prLifecyclePayloadHead(42, "Fix", "bot/issue-7")})
+	stub.waitForPosts(t, 2) // stale threaded attempt + single re-root
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != "222.0001" {
+		t.Fatalf("threaded attempt thread_ts = (%q, %v), want (\"222.0001\", true) — the seeded issue thread", ts, ok)
+	}
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("re-root post must not carry the stale thread_ts")
+	}
+	// The re-root migrated every sibling row off the dead thread onto the
+	// fresh root: the PR key (via recordThread) and the fork sibling +
+	// issue: alias row (via migrateThreadSiblings, which needs the aliased
+	// channel deliver recorded as the dead thread's channel).
+	for _, k := range []string{"pr:o/r#42", "issue:o/r#7", "s-sib"} {
+		waitForMapping(t, store, k, "C1", tsAt(2))
+	}
+}
+
 // TestPREventWithoutIssueAliasRootsNormally: a pr_opened with no derivable
 // issue (non-issue head branch, or empty head) behaves exactly like before
 // issue #553: it roots under its own pr:<repo>#<N> key.
@@ -4478,6 +4524,128 @@ func TestMentionStaleThreadReRootPreservesCreator(t *testing.T) {
 		case <-arrived:
 		case <-deadline:
 			t.Fatalf("timed out waiting for the post-re-root reply, got %d posts", got)
+		}
+	}
+}
+
+// TestStaleRerootMigratesSiblingThreadRows: a stale-thread re-root migrates
+// every OTHER live ThreadStore row mapped to the dead (channel, thread_ts)
+// onto the fresh root — fork siblings and alias keys converge on the single
+// re-rooted thread in the persisted store itself, so post-restart rehydrate
+// sees the same one root and no in-memory redirect state is required
+// (review on #893). Each sibling keeps its own creator.
+func TestStaleRerootMigratesSiblingThreadRows(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	// Request-aware Web API stub: every post answers {ok, channel, ts} with
+	// a synthetic increasing ts, except the first request carrying thread_ts,
+	// which is rejected with the stale-thread msg_ts error.
+	var mu sync.Mutex
+	var reqs int
+	staleSent := false
+	arrived := make(chan struct{}, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		reqs++
+		_, hasTS := parsed["thread_ts"]
+		threaded := hasTS && !staleSent
+		if threaded {
+			staleSent = true
+		}
+		mu.Unlock()
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if threaded {
+			_, _ = w.Write([]byte(`{"ok":false,"error":"msg_ts"}`))
+			return
+		}
+		mu.Lock()
+		cur := reqs
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"ok":true,"channel":"C123","ts":"100.%04d"}`, cur)
+	}))
+	t.Cleanup(srv.Close)
+
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	// pl-1 roots the shared thread; fork-1 inherited the mapping (issue
+	// #780) with its own creator; issue:o/r#7 is a mirrored alias row.
+	for _, row := range []struct{ key, creator string }{
+		{"pl-1", "U1"}, {"fork-1", "U2"}, {"issue:o/r#7", ""},
+	} {
+		if err := store.Put(context.Background(), row.key, "C123", "100.0001", row.creator); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention,egress_denied", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "pl-1",
+		Payload: sessionUpdatedPayload(t, "pl-1", "needs-attention")})
+	// Threaded reply rejected as stale, then the single re-root (2 posts);
+	// the sibling migration runs right after the re-root's recordThread.
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		got := reqs
+		mu.Unlock()
+		if got >= 2 {
+			break
+		}
+		select {
+		case <-arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for the re-root post, got %d", got)
+		}
+	}
+	// Poll until every live row converged on the fresh root (ts 100.0002),
+	// keeping its own creator.
+	wantRows := map[string]string{"pl-1": "U1", "fork-1": "U2", "issue:o/r#7": ""}
+	deadline = time.After(5 * time.Second)
+	for {
+		done := true
+		for key, wantCreator := range wantRows {
+			_, ts, creator, ok, err := store.Lookup(ctx, key)
+			if err != nil || !ok || ts != "100.0002" || creator != wantCreator {
+				done = false
+			}
+		}
+		if done {
+			break
+		}
+		select {
+		case <-deadline:
+			for key, wantCreator := range wantRows {
+				_, ts, creator, ok, _ := store.Lookup(ctx, key)
+				t.Errorf("row %q after re-root: ok=%v ts=%q creator=%q, want ts=100.0002 creator=%q", key, ok, ts, creator, wantCreator)
+			}
+			t.Fatalf("sibling rows never converged on the re-rooted thread")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	// A later event for the fork sibling threads into the migrated row
+	// (no fresh re-root: the row already points at the live root).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "egress_denied", SessionID: "fork-1", Payload: egressDeniedPayload("fresh.example", "fqDENY")})
+	deadline = time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		got := reqs
+		mu.Unlock()
+		if got >= 3 {
+			break
+		}
+		select {
+		case <-arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for the fork sibling's reply, got %d", got)
 		}
 	}
 }

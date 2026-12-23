@@ -1484,6 +1484,14 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 	// chrome exactly when it does.
 	threaded := false
 	var threadChannel, threadTS, creator string
+	// deadThreadCh/deadThreadTS record the (channel, thread_ts) this
+	// delivery's stale-thread recovery re-rooted away from (review on #893):
+	// once the fresh root lands, every OTHER live ThreadStore row still
+	// mapped to the dead thread is migrated onto it (migrateThreadSiblings).
+	// ThreadStore is the persisted source of truth, so the migration must
+	// happen here rather than in an in-memory root-summary redirect map
+	// (which cannot survive a hub restart).
+	var deadThreadCh, deadThreadTS string
 	if key != "" {
 		// The stored channel is informational (an incoming webhook always
 		// posts to its bound channel); thread_ts drives the reply. createdBy
@@ -1506,8 +1514,14 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// pr_merged for the same PR find it directly (and a restart with
 			// a Postgres-backed store keeps it); a miss falls through to
 			// today's behavior — the PR roots under its own key.
-			if _, ts, ac, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
+			// The aliased channel rides along too (review on #894): a
+			// stale rejection of this first threaded post records it as
+			// deadThreadCh, and migrateThreadSiblings early-returns on an
+			// empty channel — dropping it would strand every sibling row
+			// of the aliased thread on the dead root.
+			if ch, ts, ac, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
 				threaded = true
+				threadChannel = ch
 				threadTS = ts
 				creator = ac
 			}
@@ -1555,6 +1569,27 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 				// the fresh root must not clobber the row's mention target — a
 				// plain fresh root simply passes "" (creator is already empty).
 				n.recordThread(ctx, key, res, creator)
+				if deadThreadTS != "" {
+					// Stale-thread re-root landed (review on #893): the fork
+					// siblings' and issue:/pr: alias rows still point at the
+					// dead thread — migrate them onto the fresh root now.
+					n.migrateThreadSiblings(ctx, deadThreadCh, deadThreadTS, res.Channel, res.TS)
+					// Migrate the in-memory root-summary bucket alongside the
+					// ThreadStore rows (review on #894): solve_started,
+					// pr_merged, and solve-side session_updated return the
+					// bullet's recorded owner directly (no canonicalRootKey),
+					// so a bucket left under the dead (ch, ts) would keep
+					// chat.update'ing the dead root and stranding the
+					// re-rooted root without a summary.
+					n.migrateRootSummary(deadThreadCh, deadThreadTS, res.Channel, res.TS)
+					if n.botToken != "" && res.Channel != "" && res.TS != "" {
+						// Push the summary onto the freshly re-rooted root
+						// immediately: no planner-side event may ever follow
+						// (only solve-side events), and mergeKey's rendered
+						// reset only re-renders on the NEXT event.
+						n.updateRoot(ctx, threadRootKey(res.Channel, res.TS))
+					}
+				}
 				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS, creator)
 			} else {
 				// A threaded post replies into the root the existing mapping
@@ -1582,6 +1617,7 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// own attempt: don't consume the retry budget for it, and a
 			// stale rejection on the last attempt must not drop the event.
 			log.Printf("notify: slack rejected stored thread_ts for %s; re-rooting", key)
+			deadThreadCh, deadThreadTS = threadChannel, threadTS
 			delete(payload, "thread_ts")
 			threaded = false
 			attempt-- // loop post-statement restores the counter (safe: threaded is false now, so this branch cannot fire twice)
@@ -1721,6 +1757,46 @@ func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostRe
 	}
 }
 
+// migrateThreadSiblings migrates every live ThreadStore row still mapped to
+// the (channel, thread_ts) a stale-thread re-root just abandoned onto the
+// fresh root (review on #893): the re-root's recordThread re-Puts only the
+// re-rooting key's own row, so fork siblings (forkSession copies the
+// mapping, issue #780) and the issue:/pr: alias keys keep resolving to the
+// dead thread — their next events would re-root individually (each
+// splitting the lineage onto a third ts) or re-seed under the dead root.
+// ThreadStore is the persisted source of truth, so migrating its rows here
+// makes both the Postgres and memory stores — and any post-restart
+// rehydrate — converge on the single re-rooted thread, with no in-memory
+// redirect state. Each row keeps its own creator (pass-through Lookup;
+// even an empty one cannot clobber a stored non-empty creator, per the
+// ThreadStore contract). Best-effort like every thread write: a failed
+// migration only means the sibling re-roots on its next event (the
+// pre-#893 behavior). The re-rooting key's own row is skipped by the
+// dead-ts check — recordThread already re-Put it onto the fresh root.
+func (n *Notifier) migrateThreadSiblings(ctx context.Context, deadChannel, deadTS, channel, ts string) {
+	if deadChannel == "" || deadTS == "" || channel == "" || ts == "" || deadTS == ts {
+		return
+	}
+	keys, err := n.threads.LookupAllByThread(ctx, deadChannel, deadTS)
+	if err != nil {
+		n.logThreadErr("thread sibling lookup", err)
+		return
+	}
+	for _, k := range keys {
+		// Re-check the row before migrating: it may already point
+		// elsewhere (concurrent writer) or have expired since the reverse
+		// lookup.
+		if _, curTS, createdBy, ok, err := n.threads.Lookup(ctx, k); err != nil {
+			n.logThreadErr("thread sibling lookup", err)
+			continue
+		} else if !ok || curTS != deadTS {
+			continue
+		} else if err := n.threads.Put(ctx, k, channel, ts, createdBy); err != nil {
+			n.logThreadErr("thread sibling migrate", err)
+		}
+	}
+}
+
 // logThreadErr logs the first thread-store failure only: a broken store
 // degrades threading (every event re-roots) but must never spam the log or
 // fail delivery.
@@ -1728,6 +1804,32 @@ func (n *Notifier) logThreadErr(what string, err error) {
 	if !n.threadErrLogged {
 		n.threadErrLogged = true
 		log.Printf("notify: %s failed (continuing unthreaded): %v", what, err)
+	}
+}
+
+// migrateRootSummary folds the in-memory root-summary bucket accumulated
+// under the (channel, thread_ts) a stale-thread re-root just abandoned onto
+// the fresh root's canonical bucket key, and re-homes the canonical
+// registrations still pointing at the dead key (review on #894): the
+// ThreadStore migration (migrateThreadSiblings/recordThread) only covers
+// the persisted rows — solve_started, pr_merged, and solve-side
+// session_updated return the bullet's recorded owner directly (no
+// canonicalRootKey), so without this fold updateRoot would keep pushing to
+// the dead (ch, ts), hit errStaleThread, and markRendered the dead bucket,
+// leaving the re-rooted root without a summary whenever only solve-side
+// events follow a re-root. mergeKey resets the bucket's rendered body, so
+// the caller's follow-up updateRoot (or the next event) re-pushes. No-op on
+// empty or unchanged coordinates (mirrors migrateThreadSiblings' guard).
+func (n *Notifier) migrateRootSummary(deadChannel, deadTS, channel, ts string) {
+	if deadChannel == "" || deadTS == "" || channel == "" || ts == "" || (deadChannel == channel && deadTS == ts) {
+		return
+	}
+	oldKey, newKey := threadRootKey(deadChannel, deadTS), threadRootKey(channel, ts)
+	n.summaries.mergeKey(oldKey, newKey)
+	// Re-home the session registrations so a later fold (canonicalRootKey /
+	// rehomeDeadCanonical) sees prev == newKey instead of the dead key.
+	for _, sid := range n.summaries.canonicalSessions(oldKey) {
+		n.summaries.recordCanonical(sid, newKey)
 	}
 }
 

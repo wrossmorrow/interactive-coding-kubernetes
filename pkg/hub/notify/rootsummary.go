@@ -122,18 +122,63 @@ type rootSummary struct {
 	sessions map[string]*plannerRoot // planner session id -> root
 	byIssue  map[string]*rootBullet  // "repo#N" -> bullet (later events find it)
 	bySolve  map[string]*rootBullet  // solve session id -> bullet (session_updated match)
+
+	// canonical maps a session id to the last canonical (thread:) bucket key
+	// it resolved to (issue #893 review): a stale-thread re-root re-Puts the
+	// session mapping with a fresh ts, and the accumulated bucket under the
+	// old (ch, ts) must migrate to the new key instead of being orphaned.
+	// This is a best-effort drift aid only: the authoritative migration of
+	// the thread rows happens at the source in notify.go's stale-thread
+	// recovery (deliver), because ThreadStore is the persisted source of
+	// truth and survives hub restarts — an in-memory redirect chain could
+	// not. A dropped canonical entry (eviction cap) only forfeits one bucket
+	// fold; the next event re-resolves from the store's live row.
+	canonical  map[string]string
+	canonOrder []string // session ids, insertion order (eviction, canonical cap)
 }
 
 func newRootSummary() *rootSummary {
 	return &rootSummary{
-		sessions: map[string]*plannerRoot{},
-		byIssue:  map[string]*rootBullet{},
-		bySolve:  map[string]*rootBullet{},
+		sessions:  map[string]*plannerRoot{},
+		byIssue:   map[string]*rootBullet{},
+		bySolve:   map[string]*rootBullet{},
+		canonical: map[string]string{},
 	}
 }
 
 func issueIndexKey(repo string, number int) string {
 	return repo + "#" + strconv.Itoa(number)
+}
+
+// threadRootKeyPrefix marks a root-summary bucket keyed by its canonical
+// Slack root (ch, ts) instead of a session id (issue #893): every session
+// key mapped to one Slack root — a planner session and the forks that
+// inherit its ThreadStore mapping (issue #780) — shares a single bucket so
+// a fork's issue_created cannot chat.update over — and erase — the
+// parent's header and bullets. Hub-generated session ids never carry
+// this prefix (they are slugs/uuids), but session ids reach the tracker
+// from client-supplied event payloads, so the boundary is enforced,
+// not assumed: canonicalRootKey rejects any id carrying this prefix
+// (issue #894 review) rather than letting it masquerade as a canonical
+// (ch, ts) bucket key.
+const threadRootKeyPrefix = "thread:"
+
+// threadRootKey builds the canonical root-summary key for a Slack root.
+// ts is required: threadRootKey with an empty ts would produce the same
+// shape splitThreadRootKey rejects, so the two must stay in lockstep.
+func threadRootKey(ch, ts string) string { return threadRootKeyPrefix + ch + "|" + ts }
+
+// splitThreadRootKey parses a canonical root-summary key back into its
+// (ch, ts); ok=false for a plain session-id key.
+func splitThreadRootKey(key string) (ch, ts string, ok bool) {
+	rest, found := strings.CutPrefix(key, threadRootKeyPrefix)
+	if !found {
+		return "", "", false
+	}
+	if ch, ts, found = strings.Cut(rest, "|"); !found || ch == "" || ts == "" {
+		return "", "", false
+	}
+	return ch, ts, true
 }
 
 // keysWithBullets returns the tracked planner session keys with at least
@@ -180,12 +225,7 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 		s.byIssue[key] = b
 		p.bullets = append(p.bullets, b)
 		for len(p.bullets) > maxRootBullets {
-			old := p.bullets[0]
-			p.bullets = p.bullets[1:]
-			delete(s.byIssue, issueIndexKey(old.repo, old.number))
-			if old.solveSessionID != "" {
-				delete(s.bySolve, old.solveSessionID)
-			}
+			s.trimOldestBullet(p)
 		}
 	}
 	b.title = title
@@ -193,6 +233,107 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 		b.url = htmlURL
 	}
 	return sessionID
+}
+
+// trimOldestBullet drops the oldest bullet of p and removes its index
+// entries. Caller holds s.mu.
+func (s *rootSummary) trimOldestBullet(p *plannerRoot) {
+	old := p.bullets[0]
+	p.bullets = p.bullets[1:]
+	delete(s.byIssue, issueIndexKey(old.repo, old.number))
+	if old.solveSessionID != "" {
+		delete(s.bySolve, old.solveSessionID)
+	}
+}
+
+// mergeKey folds the bucket seeded under fromKey into the bucket at toKey
+// (issue #893): when a session's state turns out to share a Slack root
+// with already-seeded state — a fork inheriting the parent's thread
+// mapping, or a seed recorded before the mapping existed migrated by a
+// later canonicalization — the two buckets become one: the target keeps
+// its seeded name/repo (an unseeded entry never overwrites a non-empty
+// one), bullets concatenate in insertion order deduplicated by repo#N,
+// and the byIssue/bySolve owner pointers follow the target. A
+// content-changing fold clears rendered so the merged body re-renders and
+// re-pushes; a rename (no target bucket yet) moves the bucket in place,
+// preserving its eviction position.
+func (s *rootSummary) mergeKey(fromKey, toKey string) {
+	if fromKey == "" || toKey == "" || fromKey == toKey {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from := s.sessions[fromKey]
+	if from == nil {
+		return
+	}
+	to := s.sessions[toKey]
+	if to == nil {
+		// Rename in place: keep the eviction position, re-point owners.
+		delete(s.sessions, fromKey)
+		for i, k := range s.order {
+			if k == fromKey {
+				s.order[i] = toKey
+				break
+			}
+		}
+		for _, b := range from.bullets {
+			b.owner = toKey
+		}
+		// The rename moved the bucket to a DIFFERENT key, and any body
+		// previously pushed via chat.update landed on the old key's root
+		// (the dead (ch, ts) for a stale-thread re-root migration). Reset
+		// rendered so the re-keyed root always re-renders: without the
+		// reset, a migrating event that changes no content (a no-op repeat)
+		// would compare equal and push nothing, leaving the freshly
+		// re-rooted root without a summary body until some later
+		// content-changing event (review on #893). One redundant identical
+		// chat.update for the same-root raw->canonical rename is harmless.
+		from.rendered = ""
+		s.sessions[toKey] = from
+		return
+	}
+	folded := false
+	if to.name == "" && from.name != "" {
+		to.name = from.name
+		folded = true
+	}
+	if to.repo == "" && from.repo != "" {
+		to.repo = from.repo
+		folded = true
+	}
+	for _, b := range from.bullets {
+		key := issueIndexKey(b.repo, b.number)
+		if cur, ok := s.byIssue[key]; ok && cur != b {
+			// A different bullet already owns repo#N: drop the duplicate's
+			// solve-index entry rather than appending a second bullet.
+			if b.solveSessionID != "" {
+				delete(s.bySolve, b.solveSessionID)
+			}
+			continue
+		}
+		s.byIssue[key] = b
+		if b.solveSessionID != "" {
+			s.bySolve[b.solveSessionID] = b
+		}
+		b.owner = toKey
+		to.bullets = append(to.bullets, b)
+		folded = true
+	}
+	delete(s.sessions, fromKey)
+	kept := s.order[:0]
+	for _, k := range s.order {
+		if k != fromKey {
+			kept = append(kept, k)
+		}
+	}
+	s.order = kept
+	for len(to.bullets) > maxRootBullets {
+		s.trimOldestBullet(to)
+	}
+	if folded {
+		to.rendered = "" // merged content must re-render before the next push
+	}
 }
 
 // noteSessionStarted seeds (or refreshes) the tracked planner root for a
@@ -273,9 +414,16 @@ func (s *rootSummary) noteSolveStarted(repo string, number int, solveSessionID s
 // current emoji (e.g. 🔄). The match is the recorded solveSessionID first
 // (solve_started), falling back to the session's linked issue number. The
 // planner session's name is recorded for the header when seen, even
-// without a bullet flip. Returns the planner session key to update, or ""
-// when nothing matched.
-func (s *rootSummary) noteSessionUpdated(sessionID, name, status, repo string, issueNumber int) string {
+// without a bullet flip. The name fill looks the bucket up under nameKey
+// — the canonical (thread:) key when the event's session has a live
+// thread mapping, since a canonicalized planner event migrates the bucket
+// off the raw session id (issue #893 review); nameKey == "" falls back to
+// sessionID, except for an id carrying threadRootKeyPrefix — which
+// canonicalRootKey now rejects and whose raw form must never key a bucket
+// (issue #894 review). The bySolve/byIssue matches below stay on the raw
+// solve session id, which never keys a bucket. Returns the planner session
+// key to update, or "" when nothing matched.
+func (s *rootSummary) noteSessionUpdated(sessionID, nameKey, name, status, repo string, issueNumber int) string {
 	var emoji string
 	switch status {
 	case "needs-attention":
@@ -286,10 +434,16 @@ func (s *rootSummary) noteSessionUpdated(sessionID, name, status, repo string, i
 	default:
 		return ""
 	}
+	// Do not fall back to a raw thread:<ch>|<ts> sessionID: canonicalRootKey
+	// rejects that shape (issue #894 review) precisely so it cannot reach
+	// s.sessions under a canonical-namespace key.
+	if nameKey == "" && !strings.HasPrefix(sessionID, threadRootKeyPrefix) {
+		nameKey = sessionID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if sessionID != "" && name != "" {
-		if p := s.sessions[sessionID]; p != nil && p.name == "" {
+	if nameKey != "" && name != "" {
+		if p := s.sessions[nameKey]; p != nil && p.name == "" {
 			p.name = name
 		}
 	}
@@ -352,6 +506,53 @@ func (s *rootSummary) markRendered(key, text string) {
 	if p := s.sessions[key]; p != nil {
 		p.rendered = text
 	}
+}
+
+// recordCanonical notes that sessionID's current canonical bucket key is
+// key, returning the previously recorded key and whether the session
+// drifted to a different one (issue #893 review): a stale-thread re-root
+// re-Puts the session mapping with a fresh ts, and the caller must fold the
+// bucket accumulated under the old (ch, ts) key into the new one rather
+// than orphaning it. Bounded like the sessions map (oldest entry dropped on
+// overflow; a dropped entry only forfeits one fold — the next event
+// re-resolves the live row from the store).
+func (s *rootSummary) recordCanonical(sessionID, key string) (prev string, drifted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev = s.canonical[sessionID]
+	drifted = prev != "" && prev != key
+	if _, seen := s.canonical[sessionID]; !seen {
+		s.canonOrder = append(s.canonOrder, sessionID)
+		for len(s.canonOrder) > maxRootSummaries {
+			drop := s.canonOrder[0]
+			s.canonOrder = s.canonOrder[1:]
+			delete(s.canonical, drop)
+		}
+	}
+	s.canonical[sessionID] = key
+	return prev, drifted
+}
+
+// canonicalSessions returns the session ids whose last recorded canonical
+// key is key (issue #894 review): the re-root source's root-summary
+// migration re-homes the registrations still pointing at the dead key, and
+// updateRoot's errStaleThread guard uses it to find sessions that can
+// resolve the dead canonical key to a live root. Returns nil for an empty
+// key; the scan is bounded like the rest of the tracker and only runs on
+// the (rare) re-root / stale-canonical paths.
+func (s *rootSummary) canonicalSessions(key string) []string {
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var sids []string
+	for sid, k := range s.canonical {
+		if k == key {
+			sids = append(sids, sid)
+		}
+	}
+	return sids
 }
 
 // evictOldest drops the oldest tracked planner session and its bullet
@@ -467,15 +668,77 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 	if n.botToken == "" {
 		return // feature inert without the Web API transport; log nothing
 	}
-	n.updateRoot(ctx, n.applyRootEvent(ev))
+	n.updateRoot(ctx, n.applyRootEvent(ctx, ev))
+}
+
+// canonicalRootKey resolves a session id to its canonical root-summary key
+// (issue #893): when the session has a live thread mapping, every session
+// key mapped to that Slack root (a planner session and its forks, issue
+// #780) shares one bucket keyed by the root itself — a partial bucket
+// already seeded under the raw session id is folded in first. A stale-
+// thread re-root (issue #893 review) re-Puts the session mapping with a
+// fresh ts, so the previous canonical key is remembered per session and
+// its bucket migrated into the new one (mergeKey) — otherwise the
+// accumulated state would be stranded under the dead ts and the re-rooted
+// root would restart empty. Un-migrated fork siblings are a non-case:
+// deliver's stale-thread recovery migrates every live row off the dead
+// (ch, ts) in the ThreadStore itself (the persisted source of truth, so
+// the migration survives hub restarts), so every sibling here resolves to
+// the live root. The raw id is the fallback when the session is unmapped or
+// the lookup errors (transient store failure degrades to per-session
+// buckets, which the updateRoot guard still reconciles before pushing).
+func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	// Fail closed on the canonical key shape (issue #894 review): a
+	// client-supplied session_id shaped like thread:<ch>|<ts> must not
+	// pass through as a bucket key. Without this guard, such an id would
+	// miss the ThreadStore, land in the canonical bucket namespace
+	// unchanged, and updateRoot's splitThreadRootKey branch would push
+	// chat.update to the (ch, ts) it carries without ever consulting the
+	// store. Dropping the event (returning "") is the safe degradation:
+	// real session ids never carry the prefix.
+	if strings.HasPrefix(sessionID, threadRootKeyPrefix) {
+		return ""
+	}
+	if ch, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err == nil && ok && ts != "" {
+		if key := threadRootKey(ch, ts); key != sessionID {
+			n.foldCanonicalBucket(sessionID, key)
+			return key
+		}
+	}
+	return sessionID
+}
+
+// foldCanonicalBucket is the shared fold path for canonicalization (issues
+// #893/#894): it migrates a session's bucket state onto its canonical
+// (ch, ts) key — the raw per-session bucket (if any) folds in first, and a
+// previously recorded canonical key whose mapping since re-rooted (the
+// stale-thread re-Put with a fresh ts) migrates instead of orphaning its
+// accumulated bullets. Both canonicalRootKey (the event path) and
+// updateRoot's raw-key guard must go through this single helper: a fold
+// that skipped recordCanonical would leave the session's canonical key
+// unrecorded, so the next re-root would see prev == "", miss the drift, and
+// strand the folded bucket under the dead ts.
+func (n *Notifier) foldCanonicalBucket(sessionID, canonical string) {
+	n.summaries.mergeKey(sessionID, canonical)
+	if prev, drifted := n.summaries.recordCanonical(sessionID, canonical); drifted {
+		// The mapping's (ch, ts) flipped since this session's last
+		// canonical key (external re-root): migrate the bucket accumulated
+		// under the old key instead of orphaning it.
+		n.summaries.mergeKey(prev, canonical)
+	}
 }
 
 // applyRootEvent parses one event and applies it to the rootSummary
 // tracker, returning the planner session key whose root should be pushed
 // ("" = nothing to push). It is the single mutation path shared by the live
 // handler (maintainRootSummary) and the startup rehydrate (issue #597), so
-// both flip bullets from identical payload parsing.
-func (n *Notifier) applyRootEvent(ev events.Event) string {
+// both flip bullets from identical payload parsing. Planner-session keys
+// are canonicalized through canonicalRootKey (issue #893) so a fork
+// lineage sharing one Slack root merges into a single bucket.
+func (n *Notifier) applyRootEvent(ctx context.Context, ev events.Event) string {
 	switch ev.Type {
 	case "planner_session_started":
 		// Issue #586: seed the tracker for a planner session so its later
@@ -491,7 +754,7 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 			return ""
 		}
 		return n.summaries.noteSessionStarted(
-			firstNonEmpty(p.SessionID, ev.SessionID), p.SessionName,
+			n.canonicalRootKey(ctx, firstNonEmpty(p.SessionID, ev.SessionID)), p.SessionName,
 			firstNonEmpty(p.Repo, ev.Repo),
 		)
 	case "issue_created":
@@ -506,7 +769,7 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 			return ""
 		}
 		return n.summaries.noteIssueCreated(
-			firstNonEmpty(p.SessionID, ev.SessionID),
+			n.canonicalRootKey(ctx, firstNonEmpty(p.SessionID, ev.SessionID)),
 			firstNonEmpty(p.Repo, ev.Repo),
 			p.IssueNumber, p.HTMLURL, p.Title,
 		)
@@ -536,8 +799,15 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return ""
 		}
+		sid := firstNonEmpty(p.Session.SessionID, ev.SessionID)
+		// The name-fill lookup must target the canonical (thread:) key:
+		// once a canonicalized planner event migrated the bucket there,
+		// the raw session id no longer keys it (issue #893 review), and
+		// the fill would silently miss. bySolve/byIssue matching inside
+		// noteSessionUpdated stays on the raw session id.
+		nameKey := n.canonicalRootKey(ctx, sid)
 		return n.summaries.noteSessionUpdated(
-			firstNonEmpty(p.Session.SessionID, ev.SessionID),
+			sid, nameKey,
 			p.Session.SessionName, p.Session.Status,
 			firstNonEmpty(p.Session.Repo, ev.Repo), p.Session.IssueNumber,
 		)
@@ -595,7 +865,7 @@ func (n *Notifier) rehydrateRootSummaries(ctx context.Context) (string, error) {
 	sort.Slice(evs, func(i, j int) bool { return evs[i].ID < evs[j].ID })
 	cursor := ""
 	for _, ev := range evs {
-		n.applyRootEvent(ev)
+		n.applyRootEvent(ctx, ev)
 		if ev.ID > cursor {
 			cursor = ev.ID
 		}
@@ -613,43 +883,127 @@ func (n *Notifier) listRecentRootEvents(ctx context.Context, typ string) ([]even
 	return n.eventLog.List(ctx, events.EventFilter{Type: typ, Newest: true, Limit: rootReplayEventLimit})
 }
 
+// rootUpdateBody assembles the chat.update request body for one root
+// summary push (link unfurling disabled, issue #540), shared by the initial
+// push and updateRoot's bounded stale-canonical retry (issue #894 review)
+// so both attempts send the identical shape.
+func rootUpdateBody(ch, ts, text string) map[string]any {
+	return map[string]any{
+		"channel":      ch,
+		"ts":           ts,
+		"text":         text,
+		"unfurl_links": false,
+	}
+}
+
+// rehomeDeadCanonical is updateRoot's bounded stale-canonical-key recovery
+// (issue #894 review, belt-and-suspenders): deliver's stale-thread recovery
+// migrates the root-summary bucket at the re-root source, so a canonical
+// (thread:) key can only die here when a writer OUTSIDE deliver re-Put the
+// session's thread row (tests, an external tool, another hub replica).
+// When a session recorded against the dead key now resolves in ThreadStore
+// to a different live root, the dead bucket is folded onto that session's
+// live canonical key (foldCanonicalBucket re-records the registration, so
+// later folds follow the live row) and the first such candidate key is
+// returned for a single retry. Returns "" when no recorded session resolves
+// elsewhere — the root is truly gone and the caller falls back to marking
+// the body rendered. At most one candidate per call: no fold loop.
+func (n *Notifier) rehomeDeadCanonical(ctx context.Context, key string) (newKey, ch, ts string) {
+	if _, _, ok := splitThreadRootKey(key); !ok {
+		return "", "", ""
+	}
+	for _, sid := range n.summaries.canonicalSessions(key) {
+		liveCh, liveTS, _, liveOK, err := n.threads.Lookup(ctx, sid)
+		if err != nil || !liveOK || liveTS == "" {
+			continue
+		}
+		if candidate := threadRootKey(liveCh, liveTS); candidate != key {
+			n.foldCanonicalBucket(sid, candidate)
+			if newKey == "" {
+				newKey, ch, ts = candidate, liveCh, liveTS
+			}
+		}
+	}
+	return newKey, ch, ts
+}
+
 // updateRoot pushes the current summary body of one planner session to its
 // /plan root via chat.update (issue #574): it skips silently when the body
 // did not change (chat.update is not a per-event broadcast), when the
 // session has no thread mapping (no /plan root exists), and when Slack
-// rejects the stored ts as stale (the root is gone; the body is still
-// recorded as rendered so a vanished root stops re-attempting a doomed
-// update on every later event).
+// rejects the stored ts as stale (the root is gone; after one bounded
+// rehome-and-retry for an externally re-homed canonical key, the body is
+// still recorded as rendered so a vanished root stops re-attempting a
+// doomed update on every later event).
 func (n *Notifier) updateRoot(ctx context.Context, key string) {
 	text, changed := n.summaries.render(key)
 	if !changed {
 		return
 	}
-	ch, ts, _, ok, err := n.threads.Lookup(ctx, key)
-	if err != nil {
+	var ch, ts string
+	if c, t, ok := splitThreadRootKey(key); ok {
+		// Canonical shared-root key (issue #893): the (ch, ts) rides in
+		// the key itself — no ThreadStore lookup.
+		ch, ts = c, t
+	} else if c, t, _, ok, err := n.threads.Lookup(ctx, key); err != nil {
 		n.logRootErr("root summary thread lookup", err)
 		return
-	}
-	if !ok || ts == "" {
+	} else if !ok || t == "" {
 		return // no /plan root for this session
+	} else {
+		ch, ts = c, t
+		if canonical := threadRootKey(c, t); canonical != key {
+			// Guard (issue #893): this session shares its Slack root with
+			// fork siblings — fold any partial per-session bucket into
+			// the canonical one so a fork can never chat.update over the
+			// shared root's header and prior bullets (e.g. after a
+			// transient lookup error skipped canonicalization upstream).
+			// A stale-thread re-root cannot strand a canonical key here:
+			// deliver's recovery migrates every live row off the dead
+			// (ch, ts) in the ThreadStore, so this Lookup-derived key is
+			// always the live root. The fold shares canonicalRootKey's
+			// helper so the guard also RECORDS the canonical key
+			// (issue #894 review): without the registration a later
+			// re-root would see prev == "" and orphan the folded bucket
+			// under the dead ts.
+			n.foldCanonicalBucket(key, canonical)
+			key = canonical
+			if text, changed = n.summaries.render(key); !changed {
+				return
+			}
+		}
 	}
 	// Disable link unfurling (issue #540), like post.
-	body, err := json.Marshal(map[string]any{
-		"channel":      ch,
-		"ts":           ts,
-		"text":         text,
-		"unfurl_links": false,
-	})
+	body, err := json.Marshal(rootUpdateBody(ch, ts, text))
 	if err != nil {
 		n.logRootErr("root summary marshal", err)
 		return
 	}
 	if err := n.chatUpdate(ctx, body); err != nil {
 		if errors.Is(err, errStaleThread) {
-			// The root is gone; record the body as rendered so a vanished
-			// root stops re-attempting a doomed chat.update on every later
-			// event (a new bullet still changes the body and retries once).
-			n.summaries.markRendered(key, text)
+			// Belt-and-suspenders (issue #894 review): the re-root source
+			// (deliver) migrates the bucket itself, so this canonical key
+			// can only die here when a writer OUTSIDE deliver re-Put the
+			// session's thread row. When a session recorded against the
+			// dead key now resolves to a different live root, fold the
+			// bucket onto it and retry the push exactly once (bounded —
+			// no loop); otherwise the body is recorded as rendered so a
+			// vanished root stops re-attempting a doomed chat.update on
+			// every later event (a new bullet still changes the body and
+			// retries once).
+			if retryKey, retryCh, retryTS := n.rehomeDeadCanonical(ctx, key); retryKey != "" {
+				if newText, changed := n.summaries.render(retryKey); changed {
+					key, ch, ts, text = retryKey, retryCh, retryTS, newText
+					if body, err = json.Marshal(rootUpdateBody(ch, ts, text)); err == nil {
+						err = n.chatUpdate(ctx, body)
+					}
+				}
+			}
+			if err == nil || errors.Is(err, errStaleThread) {
+				n.summaries.markRendered(key, text)
+				return
+			}
+			n.logRootErr("chat.update", err)
 			return
 		}
 		n.logRootErr("chat.update", err)

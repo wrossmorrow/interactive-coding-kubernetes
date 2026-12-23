@@ -338,7 +338,10 @@ func TestRootSummaryClosedSessionKeepsEmoji(t *testing.T) {
 	}
 	noBodyContainsDone(t, stub, rootChatUpdatePath)
 	// Sanity: the solve session's name/emoji state stays 🔄 in the tracker.
-	if text, _ := n.summaries.render("s1"); strings.Contains(text, emojiDone) || !strings.Contains(text, emojiSolving) {
+	// The bucket is keyed by the canonical thread root (issue #893): the
+	// harness seeds s1 → C1/100.0001, so the state lives under the shared
+	// root key, not the raw session id.
+	if text, _ := n.summaries.render(threadRootKey("C1", "100.0001")); strings.Contains(text, emojiDone) || !strings.Contains(text, emojiSolving) {
 		t.Errorf("bullet must keep %s after a closed session: %q", emojiSolving, text)
 	}
 }
@@ -444,8 +447,10 @@ func TestRootSummaryChatUpdateSkipsStaleRoot(t *testing.T) {
 			// landed (the stub never answers ok, so changed flips to false
 			// only via the stale-path markRendered).
 			deadline := time.After(5 * time.Second)
+			// The bucket is keyed by the canonical thread root (issue #893).
+			rootKey := threadRootKey("C1", "100.0001")
 			for {
-				if _, changed := n.summaries.render("s1"); !changed {
+				if _, changed := n.summaries.render(rootKey); !changed {
 					break
 				}
 				select {
@@ -956,7 +961,7 @@ func TestRootSummaryBulletEscapesAndCapsTitle(t *testing.T) {
 	// "Slack /plan" name renders the issue #664 shape: the stored name's
 	// token becomes the bold "*Issue Planning*" title, the prompt and repo
 	// follow unbolded, and the raw token never appears.
-	s.noteSessionUpdated("s1", "Slack /plan: do the thing", "closed", "o/r", 0)
+	s.noteSessionUpdated("s1", "", "Slack /plan: do the thing", "closed", "o/r", 0)
 	text, _ = s.render("s1")
 	if !strings.Contains(text, "*Issue Planning* \u2014 do the thing \u2014 o/r") {
 		t.Errorf("header must render the Slack /plan session name as the Issue Planning title: %q", text)
@@ -984,7 +989,7 @@ func TestRootSummaryBounds(t *testing.T) {
 		t.Error("evicted bullet must be removed from the solve-session index")
 	}
 	s.mu.Unlock()
-	if key := s.noteSessionUpdated("solveEvicted", "", "closed", "o/r", 1); key != "" {
+	if key := s.noteSessionUpdated("solveEvicted", "", "", "closed", "o/r", 1); key != "" {
 		t.Errorf("session_updated for an evicted bullet's solve session returned %q, want \"\"", key)
 	}
 	if n != maxRootBullets {
@@ -1046,7 +1051,7 @@ func TestRootSummaryNoMatchIsNoop(t *testing.T) {
 	if key := s.noteSolveStarted("o/r", 1, "sx"); key != "" {
 		t.Errorf("solve for an untracked issue returned %q, want \"\"", key)
 	}
-	if key := s.noteSessionUpdated("sx", "", "closed", "o/r", 1); key != "" {
+	if key := s.noteSessionUpdated("sx", "", "", "closed", "o/r", 1); key != "" {
 		t.Errorf("session update for an untracked issue returned %q, want \"\"", key)
 	}
 	if key := s.noteIssueCreated("", "o/r", 1, "", "t"); key != "" {
@@ -1282,5 +1287,950 @@ func TestNoteSessionStartedCapsSeedValues(t *testing.T) {
 	}
 	if !strings.Contains(text, "\u2026") {
 		t.Error("oversized seed must be truncated with an ellipsis")
+	}
+}
+
+// ---------- fork lineage shares one root summary (issue #893) ----------
+
+// waitForUpdateText blocks until some recorded request body to path
+// contains want and returns the newest matching body.
+func waitForUpdateText(t *testing.T, s *slackStub, path, want string) string {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		s.mu.Lock()
+		var got string
+		found := false
+		for i, p := range s.paths {
+			if p != path {
+				continue
+			}
+			if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, want) {
+				got, found = text, true
+			}
+		}
+		s.mu.Unlock()
+		if found {
+			return got
+		}
+		select {
+		case <-s.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for a request to %s containing %q", path, want)
+		}
+	}
+}
+
+// TestRootSummaryForkIssueCreatedPreservesParentRoot: a forked planner
+// session inheriting the parent's Slack root (forkSession copies the
+// ThreadStore mapping, issue #780) reports a follow-up issue — the shared
+// root's chat.update must keep the parent's seeded header and every prior
+// bullet (including merged ✅ state) and append the fork's new bullet,
+// instead of collapsing the root to the fork's single bullet (issue #893).
+func TestRootSummaryForkIssueCreatedPreservesParentRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := n.threads.Put(ctx, "fork1", "C1", "100.0001", ""); err != nil {
+		t.Fatal(err)
+	}
+	n.Start(ctx)
+
+	// Parent plan: seeded /plan header plus three planned issues, the
+	// first two merged (✅).
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "s1",
+		Payload: plannerSessionStartedPayload("s1", "Slack /plan: do the thing", "o/r")})
+	for _, iss := range []struct {
+		num   int
+		title string
+	}{{5, "Fifth"}, {6, "Sixth"}, {7, "Seventh"}} {
+		mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+			Payload: issueCreatedPayload(iss.num, iss.title, "s1", false, false)})
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve5",
+		Payload: solveStartedPayload(5, "solve5")})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(10, "merged", "bot/issue-6")})
+
+	// The fork reports a follow-up issue onto the shared root.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork1",
+		Payload: issueCreatedPayload(8, "Eighth", "fork1", false, false)})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, "#8>")
+	if !strings.HasPrefix(text, "*Issue Planning* \u2014 do the thing \u2014 o/r\n") {
+		t.Errorf("fork update lost the parent header: %q", text)
+	}
+	for _, want := range []string{
+		"\u2022 " + emojiDone + " <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 " + emojiDone + " <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+		"\u2022 <https://github.com/o/r/issues/7|#7> \u2014 Seventh",
+		"\u2022 <https://github.com/o/r/issues/8|#8> \u2014 Eighth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("fork update %q missing %q", text, want)
+		}
+	}
+	if got := strings.Count(text, "\u2022 "); got != 4 {
+		t.Errorf("fork update has %d bullets, want 4 (parent's three + the fork's): %q", got, text)
+	}
+	// Planning order survives the fold: #5 < #6 < #7 < #8.
+	prev := -1
+	for _, ref := range []string{"#5>", "#6>", "#7>", "#8>"} {
+		i := strings.Index(text, ref)
+		if i < 0 || i <= prev {
+			t.Fatalf("bullets out of order at %q: %q", ref, text)
+		}
+		prev = i
+	}
+}
+
+// TestRootSummaryForkLineageStateEventsShareRoot: solve_started on a
+// parent issue and pr_merged on a fork issue update the same shared root
+// without clobbering each other's emoji state (issue #893).
+func TestRootSummaryForkLineageStateEventsShareRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := n.threads.Put(ctx, "fork1", "C1", "100.0001", ""); err != nil {
+		t.Fatal(err)
+	}
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Parent issue", "s1", false, false)})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork1",
+		Payload: issueCreatedPayload(6, "Fork issue", "fork1", false, false)})
+	// Solve on the parent's issue, merge on the fork's issue: both flips
+	// land on the one shared bucket.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve5",
+		Payload: solveStartedPayload(5, "solve5")})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-6")})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, emojiDone)
+	for _, want := range []string{
+		"\u2022 " + emojiSolving + " <https://github.com/o/r/issues/5|#5> \u2014 Parent issue",
+		"\u2022 " + emojiDone + " <https://github.com/o/r/issues/6|#6> \u2014 Fork issue",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("shared root update %q missing %q", text, want)
+		}
+	}
+	if got := strings.Count(text, "\u2022 "); got != 2 {
+		t.Errorf("shared root has %d bullets, want 2: %q", got, text)
+	}
+}
+
+// TestRootSummaryRehydrateForkLineageMergesOnce: the startup rehydrate
+// (issue #597) replays interleaved parent + fork events sharing one
+// (ch, ts) in the ThreadStore and must rebuild a single merged root — the
+// original header plus all bullets with their state — pushing exactly once
+// (issue #893).
+func TestRootSummaryRehydrateForkLineageMergesOnce(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(1000)
+	ctx0 := context.Background()
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "s1",
+		Payload: plannerSessionStartedPayload("s1", "Slack /plan: do the thing", "o/r")})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fifth", "s1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork1",
+		Payload: issueCreatedPayload(6, "Sixth", "fork1", false, false)})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "solve_started", Repo: "o/r", SessionID: "solve5",
+		Payload: solveStartedPayload(5, "solve5")})
+	mustPublish(t, ctx0, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
+
+	// Both sessions map to the one /plan root (fork inherits it, issue #780).
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	for _, key := range []string{"s1", "fork1"} {
+		if err := threads.Put(ctx0, key, "C1", "100.0001", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub, srv := newSlackStub(t)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	if cnt := stub.countUpdates(rootChatUpdatePath); cnt != 1 {
+		// Poll once so a missing push does not fail before the rebuild runs.
+		waitForUpdates(t, stub, rootChatUpdatePath, 1)
+		if cnt = stub.countUpdates(rootChatUpdatePath); cnt != 1 {
+			t.Fatalf("chat.update count = %d, want exactly 1 (one merged root per fork lineage)", cnt)
+		}
+	}
+	stub.mu.Lock()
+	var text string
+	for i, p := range stub.paths {
+		if p == rootChatUpdatePath {
+			text, _ = stub.bodies[i]["text"].(string)
+		}
+	}
+	stub.mu.Unlock()
+	if !strings.HasPrefix(text, "*Issue Planning* \u2014 do the thing \u2014 o/r\n") {
+		t.Errorf("rehydrated root lost the seeded header: %q", text)
+	}
+	for _, want := range []string{
+		"\u2022 " + emojiDone + " <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("rehydrated root %q missing %q", text, want)
+		}
+	}
+	// One canonical bucket per Slack root, not one per session (issue #893).
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", "100.0001") {
+		t.Errorf("rehydrated keys = %v, want the single canonical thread root", keys)
+	}
+}
+
+// TestRootSummaryPreThreadSeedMigratesToThreadRoot: maintainRootSummary can
+// seed the tracker under the raw session id before the thread mapping
+// exists (rootPlannerSession records it after the root post). The mapping
+// then appears (parent + fork both mapped to it) and subsequent issue
+// events must migrate the header into the canonical thread bucket — one
+// shared root carrying the seeded header and every bullet (issue #893).
+func TestRootSummaryPreThreadSeedMigratesToThreadRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The planner session roots through the notifier: the tracker seeds
+	// under the raw session id first, the mapping is recorded after.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "planner_session_started", Repo: "o/r", SessionID: "pl-1",
+		Payload: plannerSessionStartedPayload("pl-1", "plan the work", "o/r")})
+	waitForMapping(t, threads, "pl-1", "C1", tsAt(1))
+	// The fork inherits the mapping (issue #780).
+	if err := threads.Put(ctx, "fork-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(6, "Sixth", "fork-1", false, false)})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+	for _, want := range []string{
+		"*plan the work* \u2014 o/r",
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("migrated root %q missing %q", text, want)
+		}
+	}
+	// The raw pre-thread bucket migrated into the canonical one: nothing
+	// is tracked under the raw session id anymore.
+	if text, _ := n.summaries.render("pl-1"); text != "" {
+		t.Errorf("pre-thread bucket must migrate into the canonical root, got %q", text)
+	}
+}
+
+// TestRootSummarySessionUpdatedFillsNameAfterThreadMigration: the
+// session_updated best-effort header name fill must probe the canonical
+// (thread:) bucket key — once an earlier event migrated the bucket off the
+// raw planner session id, the raw-id lookup always misses and the name can
+// never be picked up (review on #893).
+func TestRootSummarySessionUpdatedFillsNameAfterThreadMigration(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Seed a bullet under the raw session id with no planner_session_started
+	// seed, so the bucket has no header name yet.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitForMapping(t, threads, "pl-1", "C1", tsAt(1))
+	if err := threads.Put(ctx, "fork-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fork-side issue_created migrates the bucket into the canonical
+	// thread key: the raw planner session id no longer keys it.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(6, "Sixth", "fork-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+
+	// A session_updated now carries the session name (a late Slack /plan
+	// name). The fill must find the bucket under its canonical key and the
+	// next chat.update must render the named header.
+	nb, err := json.Marshal(map[string]any{
+		"type": "session_updated",
+		"session": map[string]any{"session_id": "pl-1", "session_name": "Slack /plan: do the thing",
+			"status": "closed", "repo": "o/r", "issue_number": 5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", Repo: "o/r", SessionID: "pl-1", Payload: nb})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, "*Issue Planning*")
+	if !strings.HasPrefix(text, "*Issue Planning* \u2014 do the thing \u2014 o/r\n") {
+		t.Errorf("session_updated name fill lost after thread migration: %q", text)
+	}
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("post-migration update %q missing %q", text, want)
+		}
+	}
+}
+
+// TestRootSummaryStaleRerootMigratesCanonicalBucket: the alert path's
+// stale-thread recovery re-posts a fresh top-level root and recordThread()
+// re-Puts the session mapping with a new ts. The accumulated canonical
+// bucket must migrate from the dead (ch, OLDTS) key to the new
+// (ch, NEWTS) key — one bucket under the re-rooted root carrying the prior
+// bullets and their state — instead of orphaning it and restarting the
+// summary empty (issue #893 review).
+func TestRootSummaryStaleRerootMigratesCanonicalBucket(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// The planner session's root lives under the old ts; a bullet
+	// accumulates there.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#5>")
+
+	// The alert path's stale-thread re-root: a fresh root post refreshes
+	// the mapping to a new ts (recordThread in notify.go).
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+	// The migrated body keeps the pre-re-root bullet and renders onto the
+	// re-rooted root's ts, not the dead one.
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("re-rooted summary %q missing %q", text, want)
+		}
+	}
+	stub.mu.Lock()
+	var pushedTS string
+	for i, p := range stub.paths {
+		if p != rootChatUpdatePath {
+			continue
+		}
+		if body, _ := stub.bodies[i]["text"].(string); strings.Contains(body, "#6>") {
+			if ts, _ := stub.bodies[i]["ts"].(string); ts != "" {
+				pushedTS = ts
+			}
+		}
+	}
+	stub.mu.Unlock()
+	if pushedTS != tsAt(9) {
+		t.Errorf("post-re-root chat.update targeted ts %q, want %q", pushedTS, tsAt(9))
+	}
+	// The dead-ts bucket is gone and exactly one canonical bucket remains.
+	if got, _ := n.summaries.render(threadRootKey("C1", tsAt(1))); got != "" {
+		t.Errorf("dead-ts bucket must migrate, still holds %q", got)
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single re-rooted canonical key", keys)
+	}
+}
+
+// waitForUpdateAtTS blocks until some recorded request body to path has ts
+// want and its text contains wantSub; returns the newest matching text.
+func waitForUpdateAtTS(t *testing.T, s *slackStub, path, want, wantSub string) string {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		s.mu.Lock()
+		var got string
+		found := false
+		for i, p := range s.paths {
+			if p != path {
+				continue
+			}
+			if ts, _ := s.bodies[i]["ts"].(string); ts != want {
+				continue
+			}
+			if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, wantSub) {
+				got, found = text, true
+			}
+		}
+		s.mu.Unlock()
+		if found {
+			return got
+		}
+		select {
+		case <-s.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for a request to %s at ts %q containing %q", path, want, wantSub)
+		}
+	}
+}
+
+// expectNoUpdateWithText fails if any recorded request body to path has ts
+// want and its text contains wantSub (a zombie push to a dead root).
+func expectNoUpdateWithText(t *testing.T, s *slackStub, path, want, wantSub string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.paths {
+		if p != path {
+			continue
+		}
+		if ts, _ := s.bodies[i]["ts"].(string); ts != want {
+			continue
+		}
+		if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, wantSub) {
+			t.Fatalf("unexpected request to %s at ts %q containing %q: %v", path, want, wantSub, s.bodies[i])
+		}
+	}
+}
+
+// TestRootSummaryStaleRerootNoopRepeatRepublishesBody: the bucket rename
+// on a stale-thread re-root moves state to a DIFFERENT Slack root message,
+// so the preserved "rendered" body (last pushed to the dead root) must be
+// reset — otherwise a migrating event that changes no content (an identical
+// issue_created repeat) compares equal, pushes nothing, and the freshly
+// re-rooted root never receives a summary body (review on #893).
+func TestRootSummaryStaleRerootNoopRepeatRepublishesBody(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#5>")
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+
+	// Stale-thread re-root: the mapping flips to a fresh ts.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// An identical repeat of issue #6 changes no content: only the bucket
+	// key moves (dead ts1 -> ts9). The re-rooted root must still receive
+	// the full body via a re-render, not a text==rendered no-op.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#6>")
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("no-op repeat re-push at the re-rooted ts %q missing %q", text, want)
+		}
+	}
+}
+
+// TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot: the alert path's
+// stale-thread recovery migrates EVERY live row off the dead (ch, ts) in
+// the ThreadStore itself (migrateThreadSiblings, review on #893), so a fork
+// sibling's next event resolves to the live re-rooted thread directly — no
+// in-memory redirect state is needed and the shared bucket folds into the
+// re-rooted root instead of re-seeding a zombie under the dead key whose
+// chat.update always fails stale.
+func TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Planner and fork share one /plan root (the fork inherits the
+	// mapping, issue #780); both bullets accumulate in the one bucket.
+	for _, key := range []string{"pl-1", "fork-1"} {
+		if err := threads.Put(ctx, key, "C1", tsAt(1), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(6, "Sixth", "fork-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+
+	// Stale-thread re-root: as deliver's recovery now does, migrate every
+	// live row off the dead ts onto the fresh root (pl-1's own row via
+	// recordThread, the fork sibling via migrateThreadSiblings).
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := threads.Put(ctx, "fork-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(7, "Seventh", "pl-1", false, false)})
+	waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#7>")
+
+	// fork-1 resolves the migrated row and joins the live re-rooted bucket.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(8, "Eighth", "fork-1", false, false)})
+	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#8>")
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+		"\u2022 <https://github.com/o/r/issues/7|#7> \u2014 Seventh",
+		"\u2022 <https://github.com/o/r/issues/8|#8> \u2014 Eighth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("fork sibling's post-reroot update at the live ts %q missing %q", text, want)
+		}
+	}
+	// No zombie push ever targeted the dead root with the sibling's bullet.
+	expectNoUpdateWithText(t, stub, rootChatUpdatePath, tsAt(1), "#8>")
+	// Exactly one bucket, under the live re-rooted key.
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single live re-rooted canonical key", keys)
+	}
+}
+
+// TestRootSummaryRawKeyGuardedBucketSurvivesStaleReroot pins the shared fold
+// path (review on #894): updateRoot's raw-key guard must record the canonical
+// key exactly like canonicalRootKey does. Without the registration, a bucket
+// the guard folded (the path a transient upstream lookup error leaves behind)
+// keeps no remembered canonical key, so a later stale-thread re-root sees
+// prev == "" and cannot detect the drift — the folded bucket stays orphaned
+// under the dead ts and the re-rooted root restarts empty.
+func TestRootSummaryRawKeyGuardedBucketSurvivesStaleReroot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx := context.Background()
+
+	// The first bullet lands while the session has no thread mapping:
+	// canonicalRootKey falls back to the raw session id, and the bucket
+	// seeds there.
+	if key := n.applyRootEvent(ctx, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)}); key != "pl-1" {
+		t.Fatalf("applyRootEvent key = %q, want the raw session id (unmapped fallback)", key)
+	}
+	if text, _ := n.summaries.render("pl-1"); text == "" {
+		t.Fatal("the unmapped fallback must seed the bucket under the raw session id")
+	}
+
+	// The mapping appears, but the bucket stayed under the raw key (the
+	// transient upstream lookup error the guard exists for): updateRoot's
+	// raw-key guard folds it into the canonical thread: key AND records the
+	// canonical key for future drift detection.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	n.updateRoot(ctx, "pl-1")
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(1)) {
+		t.Fatalf("after the guard fold, keys = %v, want the single canonical key", keys)
+	}
+
+	// Stale-thread re-root: the mapping flips to a fresh ts. Because the
+	// guard recorded the canonical key, canonicalRootKey detects the drift
+	// and migrates the folded bucket onto the re-rooted root instead of
+	// orphaning it under the dead ts.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+	key := n.applyRootEvent(ctx, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+	if key != threadRootKey("C1", tsAt(9)) {
+		t.Fatalf("applyRootEvent key = %q, want the re-rooted canonical key", key)
+	}
+	n.updateRoot(ctx, key)
+
+	// The migrated body keeps the guard-folded bullet and pushes onto the
+	// re-rooted root's ts, never the dead one.
+	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#6>")
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("re-rooted summary %q missing %q", text, want)
+		}
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single re-rooted canonical key (dead-ts bucket must not survive)", keys)
+	}
+}
+
+// TestRootSummarySolveSideEventsAfterStaleRerootReachLiveRoot: a
+// stale-thread re-root in deliver() is followed SOLELY by solve-side
+// events (solve_started, pr_merged — no planner-side event re-canonicalizes
+// the session). Those events return the bullet's recorded owner directly
+// (no canonicalRootKey), so the re-root source must migrate the in-memory
+// bucket alongside the ThreadStore rows: otherwise updateRoot keeps
+// pushing to the dead (ch, ts), hits errStaleThread, and marks the DEAD
+// bucket rendered, stranding the freshly re-rooted root without a summary
+// (review on #894). The stub also rejects chat.update at the dead ts
+// (message_not_found), so a zombie push can never masquerade as success.
+func TestRootSummarySolveSideEventsAfterStaleRerootReachLiveRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	var mu sync.Mutex
+	var paths []string
+	var bodies []map[string]any
+	arrived := make(chan struct{}, 128)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		mu.Lock()
+		paths = append(paths, req.URL.Path)
+		bodies = append(bodies, parsed)
+		mu.Unlock()
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, hasTS := parsed["thread_ts"]
+		switch {
+		case req.URL.Path == rootChatUpdatePath:
+			if ts, _ := parsed["ts"].(string); ts == tsAt(1) {
+				// The dead root is gone: a chat.update to it never succeeds.
+				_, _ = w.Write([]byte(`{"ok":false,"error":"message_not_found"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"` + tsAt(2) + `"}`))
+		case hasTS:
+			// The stored thread_ts is stale: reject the threaded post.
+			_, _ = w.Write([]byte(`{"ok":false,"error":"msg_ts"}`))
+		default:
+			// The re-root's fresh top-level post lands at tsAt(2).
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"` + tsAt(2) + `"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(context.Background(), "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	// needs-attention only: solve_started / pr_merged run root-summary
+	// maintenance only (no alert delivery); the session_updated is the
+	// re-root trigger.
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	textOf := func(m map[string]any) string { s, _ := m["text"].(string); return s }
+	waitUpdate := func(what string, match func(i int, path string, body map[string]any) bool) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			mu.Lock()
+			found := false
+			for i := range paths {
+				if match(i, paths[i], bodies[i]) {
+					found = true
+					break
+				}
+			}
+			mu.Unlock()
+			if found {
+				return
+			}
+			select {
+			case <-arrived:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	isUpdateAtTS := func(path string, body map[string]any, want string) bool {
+		return path == rootChatUpdatePath && body["ts"] == want
+	}
+
+	// Seed the canonical bucket under the original root: the doomed
+	// chat.update at tsAt(1) is the pre-re-root push.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitUpdate("the seeded bullet's chat.update", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(1)) && strings.Contains(textOf(body), "#5>")
+	})
+
+	// Stale-thread re-root: the threaded alert post is rejected, the fresh
+	// top-level root lands at tsAt(2), and the re-root source must migrate
+	// the bucket AND push the summary onto the live root immediately.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "pl-1",
+		Payload: sessionUpdatedPayload(t, "pl-1", "needs-attention")})
+	waitUpdate("the re-rooted root's immediate summary push", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(2)) && strings.Contains(textOf(body), "#5>")
+	})
+
+	// Solve-side events only: solve_started flips the bullet to the solving
+	// emoji and pr_merged to done — both on the LIVE re-rooted ts.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "solve_started", Repo: "o/r",
+		Payload: solveStartedPayload(5, "sv-1")})
+	waitUpdate("solve_started's summary push", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(2)) && strings.Contains(textOf(body), emojiSolving)
+	})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
+	waitUpdate("pr_merged's summary push", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(2)) && strings.Contains(textOf(body), emojiDone)
+	})
+
+	// No zombie push: after the first chat.update to the live root, no
+	// chat.update may ever target the dead ts again.
+	mu.Lock()
+	liveIdx := -1
+	for i := range paths {
+		if isUpdateAtTS(paths[i], bodies[i], tsAt(2)) {
+			liveIdx = i
+			break
+		}
+	}
+	for i := liveIdx + 1; i < len(paths); i++ {
+		if isUpdateAtTS(paths[i], bodies[i], tsAt(1)) {
+			mu.Unlock()
+			t.Fatalf("chat.update to the dead ts %q after the re-root: %v", tsAt(1), bodies[i])
+		}
+	}
+	mu.Unlock()
+	// The bucket lives under the live canonical key only.
+	if got, _ := n.summaries.render(threadRootKey("C1", tsAt(1))); got != "" {
+		t.Errorf("dead-ts bucket must be empty after the re-root, holds %q", got)
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(2)) {
+		t.Errorf("keys = %v, want the single re-rooted canonical key", keys)
+	}
+}
+
+// TestRootSummaryStaleCanonicalChatUpdateRehomesOnce: the
+// belt-and-suspenders guard in updateRoot's errStaleThread branch (review
+// on #894) for a thread row re-Put by a writer OUTSIDE deliver's
+// stale-thread recovery. A solve-side event returns the dead canonical key
+// as the bullet owner; the chat.update to it is rejected as stale, but the
+// session's ThreadStore row now resolves to a fresh live root — updateRoot
+// must fold the bucket onto that key and retry the push exactly once,
+// instead of stranding the summary on the dead root.
+func TestRootSummaryStaleCanonicalChatUpdateRehomesOnce(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		mu.Lock()
+		bodies = append(bodies, parsed)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == rootChatUpdatePath {
+			if ts, _ := parsed["ts"].(string); ts == tsAt(1) {
+				// The original root is gone; only the re-homed live root
+				// accepts a chat.update.
+				_, _ = w.Write([]byte(`{"ok":false,"error":"message_not_found"}`))
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"1700000000.000100"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(context.Background(), "s1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	// No Start(): drive applyRootEvent/updateRoot directly (the sibling
+	// guard test's style) so the external re-Put lands deterministically
+	// between the seed push and the solve-side event.
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx := context.Background()
+
+	// Seed the canonical bucket under the original root and push it: the
+	// chat.update at tsAt(1) is rejected stale, but the row still resolves
+	// there, so the guard correctly does NOT rehome — the body is marked
+	// rendered on the dead bucket.
+	key := n.applyRootEvent(ctx, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fifth", "s1", false, false)})
+	if key != threadRootKey("C1", tsAt(1)) {
+		t.Fatalf("applyRootEvent key = %q, want the canonical dead key", key)
+	}
+	n.updateRoot(ctx, key)
+	mu.Lock()
+	if len(bodies) != 1 || bodies[0]["ts"] != tsAt(1) {
+		mu.Unlock()
+		t.Fatalf("seed push bodies = %v, want a single chat.update at %q", bodies, tsAt(1))
+	}
+	mu.Unlock()
+
+	// An external writer (outside deliver's stale-thread recovery) re-Puts
+	// the thread row onto a fresh root.
+	if err := threads.Put(ctx, "s1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// A solve-side event returns the dead canonical key as the owner: the
+	// chat.update to tsAt(1) is rejected stale, and the guard must fold and
+	// retry exactly once onto tsAt(9) — bounded, no loop.
+	solveKey := n.applyRootEvent(ctx, events.Event{Type: "solve_started", Repo: "o/r",
+		Payload: solveStartedPayload(5, "sv-1")})
+	if solveKey != key {
+		t.Fatalf("solve_started owner = %q, want the dead canonical key %q", solveKey, key)
+	}
+	n.updateRoot(ctx, solveKey)
+
+	mu.Lock()
+	retries := 0
+	var retryText string
+	for _, b := range bodies {
+		if ts, _ := b["ts"].(string); ts == tsAt(9) {
+			retries++
+			retryText, _ = b["text"].(string)
+		}
+	}
+	mu.Unlock()
+	if retries != 1 {
+		t.Fatalf("rehome retry count = %d, want exactly 1 (bounded, no loop)", retries)
+	}
+	if !strings.Contains(retryText, emojiSolving) || !strings.Contains(retryText, "#5>") {
+		t.Fatalf("rehome retry body = %q, want the solving bullet", retryText)
+	}
+	if got, _ := n.summaries.render(threadRootKey("C1", tsAt(1))); got != "" {
+		t.Errorf("dead-ts bucket must fold away, holds %q", got)
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single re-homed canonical key", keys)
+	}
+}
+
+// TestRootSummaryRejectsThreadShapedSessionID: POST /api/board/issues
+// accepts an arbitrary client-supplied session_id (only TrimSpace-
+// validated; unknown sessions pass through under enforceAuthz), so an
+// issue_created / session_updated can carry a raw string shaped like
+// thread:<ch>|<ts> (issue #894 review). canonicalRootKey must fail closed
+// on that shape: it cannot seed or mutate a canonical bucket — including
+// the bucket of a real /plan root whose canonical key the id copies —
+// and updateRoot must never chat.update to an (ch, ts) riding inside a
+// client-supplied session id without a ThreadStore lookup.
+func TestRootSummaryRejectsThreadShapedSessionID(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// A legitimate planner bullet: the C1 @ 100.0001 bucket exists under
+	// its canonical key.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fifth", "s1", false, false),
+	})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#5>")
+	canonical := threadRootKey("C1", "100.0001")
+	before, _ := n.summaries.render(canonical)
+	if !strings.Contains(before, "#5>") {
+		t.Fatalf("canonical bucket missing seeded bullet: %q", before)
+	}
+
+	// Unit-level guard: canonicalRootKey rejects the canonical key shape
+	// outright, mapped or not.
+	if got := n.canonicalRootKey(ctx, canonical); got != "" {
+		t.Errorf("canonicalRootKey(%q) = %q, want \"\" (fail closed)", canonical, got)
+	}
+
+	// 1. A session_id copying an existing canonical key must not mutate
+	// that bucket with an extra bullet.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: canonical,
+		Payload: issueCreatedPayload(7, "Hijacked", canonical, false, false),
+	})
+	// 2. A canonical-shaped id unknown to ThreadStore must not seed a new
+	// bucket nor drive chat.update to the (ch, ts) it carries.
+	forged := threadRootKey("C2", "999.9999")
+	if got := n.canonicalRootKey(ctx, forged); got != "" {
+		t.Errorf("canonicalRootKey(%q) = %q, want \"\" (fail closed)", forged, got)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: forged,
+		Payload: issueCreatedPayload(8, "Forged", forged, false, false),
+	})
+	// 3. A session_updated with a canonical-shaped id must not fall back
+	// from the empty nameKey to the raw id (which would seed a bucket
+	// under the canonical namespace).
+	nb, err := json.Marshal(map[string]any{
+		"type": "session_updated",
+		"session": map[string]any{"session_id": forged, "session_name": "Impostor",
+			"status": "needs-attention", "repo": "o/r", "issue_number": 9},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", Repo: "o/r", SessionID: forged, Payload: nb,
+	})
+
+	// Barrier: the egress alert post lands after all three forged events'
+	// maintenance ran (the notifier goroutine processes events in order),
+	// so the checks below see their final state.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload("example.com", "bnd894barrier"),
+	})
+	waitForUpdateText(t, stub, "/api/chat.postMessage", "bnd894barrier")
+
+	// No chat.update may have reached the victim root or the forged
+	// (ch, ts) with forged content.
+	stub.mu.Lock()
+	for i, p := range stub.paths {
+		if p != rootChatUpdatePath {
+			continue
+		}
+		ch, _ := stub.bodies[i]["channel"].(string)
+		text, _ := stub.bodies[i]["text"].(string)
+		for _, bad := range []string{"Hijacked", "Forged", "Impostor"} {
+			if ch == "C2" || strings.Contains(text, bad) {
+				t.Errorf("thread-shaped session_id drove chat.update: %v", stub.bodies[i])
+			}
+		}
+	}
+	stub.mu.Unlock()
+
+	// The victim bucket is untouched, no bucket exists under the forged
+	// key, and no name fill landed there.
+	if text, _ := n.summaries.render(canonical); text != before {
+		t.Errorf("canonical bucket mutated by thread-shaped session_id: %q (was %q)", text, before)
+	}
+	if text, _ := n.summaries.render(forged); text != "" {
+		t.Errorf("thread-shaped session_id seeded a canonical bucket: %q", text)
 	}
 }
