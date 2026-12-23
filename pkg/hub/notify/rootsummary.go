@@ -136,6 +136,31 @@ func issueIndexKey(repo string, number int) string {
 	return repo + "#" + strconv.Itoa(number)
 }
 
+// threadRootKeyPrefix marks a root-summary bucket keyed by its canonical
+// Slack root (ch, ts) instead of a session id (issue #893): every session
+// key mapped to one Slack root — a planner session and the forks that
+// inherit its ThreadStore mapping (issue #780) — shares a single bucket so
+// a fork's issue_created cannot chat.update over — and erase — the
+// parent's header and bullets. Session ids never carry this prefix
+// (they are hub-generated slugs/uuids), so the shape is unambiguous.
+const threadRootKeyPrefix = "thread:"
+
+// threadRootKey builds the canonical root-summary key for a Slack root.
+func threadRootKey(ch, ts string) string { return threadRootKeyPrefix + ch + "|" + ts }
+
+// splitThreadRootKey parses a canonical root-summary key back into its
+// (ch, ts); ok=false for a plain session-id key.
+func splitThreadRootKey(key string) (ch, ts string, ok bool) {
+	rest, found := strings.CutPrefix(key, threadRootKeyPrefix)
+	if !found {
+		return "", "", false
+	}
+	if ch, ts, found = strings.Cut(rest, "|"); !found || ch == "" {
+		return "", "", false
+	}
+	return ch, ts, true
+}
+
 // keysWithBullets returns the tracked planner session keys with at least
 // one bullet, in insertion order: the startup rehydrate pushes each of
 // their roots once (issue #597). A no-op when the tracker is empty (a fresh
@@ -180,12 +205,7 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 		s.byIssue[key] = b
 		p.bullets = append(p.bullets, b)
 		for len(p.bullets) > maxRootBullets {
-			old := p.bullets[0]
-			p.bullets = p.bullets[1:]
-			delete(s.byIssue, issueIndexKey(old.repo, old.number))
-			if old.solveSessionID != "" {
-				delete(s.bySolve, old.solveSessionID)
-			}
+			s.trimOldestBullet(p)
 		}
 	}
 	b.title = title
@@ -193,6 +213,97 @@ func (s *rootSummary) noteIssueCreated(sessionID, repo string, number int, htmlU
 		b.url = htmlURL
 	}
 	return sessionID
+}
+
+// trimOldestBullet drops the oldest bullet of p and removes its index
+// entries. Caller holds s.mu.
+func (s *rootSummary) trimOldestBullet(p *plannerRoot) {
+	old := p.bullets[0]
+	p.bullets = p.bullets[1:]
+	delete(s.byIssue, issueIndexKey(old.repo, old.number))
+	if old.solveSessionID != "" {
+		delete(s.bySolve, old.solveSessionID)
+	}
+}
+
+// mergeKey folds the bucket seeded under fromKey into the bucket at toKey
+// (issue #893): when a session's state turns out to share a Slack root
+// with already-seeded state — a fork inheriting the parent's thread
+// mapping, or a seed recorded before the mapping existed migrated by a
+// later canonicalization — the two buckets become one: the target keeps
+// its seeded name/repo (an unseeded entry never overwrites a non-empty
+// one), bullets concatenate in insertion order deduplicated by repo#N,
+// and the byIssue/bySolve owner pointers follow the target. A
+// content-changing fold clears rendered so the merged body re-renders and
+// re-pushes; a rename (no target bucket yet) moves the bucket in place,
+// preserving its eviction position.
+func (s *rootSummary) mergeKey(fromKey, toKey string) {
+	if fromKey == "" || toKey == "" || fromKey == toKey {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from := s.sessions[fromKey]
+	if from == nil {
+		return
+	}
+	to := s.sessions[toKey]
+	if to == nil {
+		// Rename in place: keep the eviction position, re-point owners.
+		delete(s.sessions, fromKey)
+		for i, k := range s.order {
+			if k == fromKey {
+				s.order[i] = toKey
+				break
+			}
+		}
+		for _, b := range from.bullets {
+			b.owner = toKey
+		}
+		s.sessions[toKey] = from
+		return
+	}
+	folded := false
+	if to.name == "" && from.name != "" {
+		to.name = from.name
+		folded = true
+	}
+	if to.repo == "" && from.repo != "" {
+		to.repo = from.repo
+		folded = true
+	}
+	for _, b := range from.bullets {
+		key := issueIndexKey(b.repo, b.number)
+		if cur, ok := s.byIssue[key]; ok && cur != b {
+			// A different bullet already owns repo#N: drop the duplicate's
+			// solve-index entry rather than appending a second bullet.
+			if b.solveSessionID != "" {
+				delete(s.bySolve, b.solveSessionID)
+			}
+			continue
+		}
+		s.byIssue[key] = b
+		if b.solveSessionID != "" {
+			s.bySolve[b.solveSessionID] = b
+		}
+		b.owner = toKey
+		to.bullets = append(to.bullets, b)
+		folded = true
+	}
+	delete(s.sessions, fromKey)
+	kept := s.order[:0]
+	for _, k := range s.order {
+		if k != fromKey {
+			kept = append(kept, k)
+		}
+	}
+	s.order = kept
+	for len(to.bullets) > maxRootBullets {
+		s.trimOldestBullet(to)
+	}
+	if folded {
+		to.rendered = "" // merged content must re-render before the next push
+	}
 }
 
 // noteSessionStarted seeds (or refreshes) the tracked planner root for a
@@ -467,15 +578,38 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 	if n.botToken == "" {
 		return // feature inert without the Web API transport; log nothing
 	}
-	n.updateRoot(ctx, n.applyRootEvent(ev))
+	n.updateRoot(ctx, n.applyRootEvent(ctx, ev))
+}
+
+// canonicalRootKey resolves a session id to its canonical root-summary key
+// (issue #893): when the session has a live thread mapping, every session
+// key mapped to that Slack root (a planner session and its forks, issue
+// #780) shares one bucket keyed by the root itself — a partial bucket
+// already seeded under the raw session id is folded in first. The raw id
+// is the fallback when the session is unmapped or the lookup errors
+// (transient store failure degrades to per-session buckets, which the
+// updateRoot guard still reconciles before pushing).
+func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	if ch, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err == nil && ok && ts != "" {
+		if key := threadRootKey(ch, ts); key != sessionID {
+			n.summaries.mergeKey(sessionID, key)
+			return key
+		}
+	}
+	return sessionID
 }
 
 // applyRootEvent parses one event and applies it to the rootSummary
 // tracker, returning the planner session key whose root should be pushed
 // ("" = nothing to push). It is the single mutation path shared by the live
 // handler (maintainRootSummary) and the startup rehydrate (issue #597), so
-// both flip bullets from identical payload parsing.
-func (n *Notifier) applyRootEvent(ev events.Event) string {
+// both flip bullets from identical payload parsing. Planner-session keys
+// are canonicalized through canonicalRootKey (issue #893) so a fork
+// lineage sharing one Slack root merges into a single bucket.
+func (n *Notifier) applyRootEvent(ctx context.Context, ev events.Event) string {
 	switch ev.Type {
 	case "planner_session_started":
 		// Issue #586: seed the tracker for a planner session so its later
@@ -491,7 +625,7 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 			return ""
 		}
 		return n.summaries.noteSessionStarted(
-			firstNonEmpty(p.SessionID, ev.SessionID), p.SessionName,
+			n.canonicalRootKey(ctx, firstNonEmpty(p.SessionID, ev.SessionID)), p.SessionName,
 			firstNonEmpty(p.Repo, ev.Repo),
 		)
 	case "issue_created":
@@ -506,7 +640,7 @@ func (n *Notifier) applyRootEvent(ev events.Event) string {
 			return ""
 		}
 		return n.summaries.noteIssueCreated(
-			firstNonEmpty(p.SessionID, ev.SessionID),
+			n.canonicalRootKey(ctx, firstNonEmpty(p.SessionID, ev.SessionID)),
 			firstNonEmpty(p.Repo, ev.Repo),
 			p.IssueNumber, p.HTMLURL, p.Title,
 		)
@@ -595,7 +729,7 @@ func (n *Notifier) rehydrateRootSummaries(ctx context.Context) (string, error) {
 	sort.Slice(evs, func(i, j int) bool { return evs[i].ID < evs[j].ID })
 	cursor := ""
 	for _, ev := range evs {
-		n.applyRootEvent(ev)
+		n.applyRootEvent(ctx, ev)
 		if ev.ID > cursor {
 			cursor = ev.ID
 		}
@@ -625,13 +759,30 @@ func (n *Notifier) updateRoot(ctx context.Context, key string) {
 	if !changed {
 		return
 	}
-	ch, ts, _, ok, err := n.threads.Lookup(ctx, key)
-	if err != nil {
+	var ch, ts string
+	if c, t, ok := splitThreadRootKey(key); ok {
+		// Canonical shared-root key (issue #893): the (ch, ts) rides in
+		// the key itself — no ThreadStore lookup.
+		ch, ts = c, t
+	} else if c, t, _, ok, err := n.threads.Lookup(ctx, key); err != nil {
 		n.logRootErr("root summary thread lookup", err)
 		return
-	}
-	if !ok || ts == "" {
+	} else if !ok || t == "" {
 		return // no /plan root for this session
+	} else {
+		ch, ts = c, t
+		if canonical := threadRootKey(c, t); canonical != key {
+			// Guard (issue #893): this session shares its Slack root with
+			// fork siblings — fold any partial per-session bucket into
+			// the canonical one so a fork can never chat.update over the
+			// shared root's header and prior bullets (e.g. after a
+			// transient lookup error skipped canonicalization upstream).
+			n.summaries.mergeKey(key, canonical)
+			key = canonical
+			if text, changed = n.summaries.render(key); !changed {
+				return
+			}
+		}
 	}
 	// Disable link unfurling (issue #540), like post.
 	body, err := json.Marshal(map[string]any{
