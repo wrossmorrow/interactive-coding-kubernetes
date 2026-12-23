@@ -3159,6 +3159,76 @@ networkPolicy:
 	}
 }
 
+// TestOauth2ProxyResources pins the issue #860 right-sized defaults: the
+// enabled render carries explicit requests/limits on the oauth2-proxy
+// container (no BestEffort QoS, no GKE Autopilot 500m/2Gi platform-default
+// charge profile), an operator override renders through verbatim, and
+// oauth2Proxy.resources={} renders no resources block at all.
+func TestOauth2ProxyResources(t *testing.T) {
+	base := `
+oauth2Proxy:
+  enabled: true
+  existingSecret: oauth2-creds
+  githubOrg: myorg
+`
+	out := renderChartValues(t, base)
+	dep := ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	for _, want := range []string{
+		"resources:",
+		"requests:",
+		"cpu: 100m",
+		"memory: 128Mi",
+		"limits:",
+		"cpu: 250m",
+		"memory: 256Mi",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("oauth2-proxy Deployment missing default resources %q, got:\n%s", want, dep)
+		}
+	}
+
+	// Operator override renders through: the custom map fully replaces the
+	// template defaults (defaults are hasKey-guarded, not coalesced).
+	over := renderChartValues(t, base+`
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 125m
+      memory: 96Mi
+`)
+	odep := ingestorDoc(t, over, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if !strings.Contains(odep, "cpu: 50m") || !strings.Contains(odep, "memory: 64Mi") ||
+		!strings.Contains(odep, "cpu: 125m") || !strings.Contains(odep, "memory: 96Mi") {
+		t.Errorf("oauth2-proxy resources override must render through, got:\n%s", odep)
+	}
+	for _, stale := range []string{"cpu: 100m", "memory: 128Mi", "cpu: 250m", "memory: 256Mi"} {
+		if strings.Contains(odep, stale) {
+			t.Errorf("oauth2-proxy resources override must replace defaults, but %q still rendered, got:\n%s", stale, odep)
+		}
+	}
+
+	// {} renders no resources block: the template default is hasKey-guarded,
+	// so an explicitly empty map means "opt out" (a values.yaml default map
+	// would be deep-merged back in by Helm coalesce and could never be
+	// removed).
+	none := renderChartValues(t, base, "--set-json", "oauth2Proxy.resources={}")
+	ndep := ingestorDoc(t, none, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if strings.Contains(ndep, "resources:") {
+		t.Errorf("oauth2Proxy.resources={} must render no resources block, got:\n%s", ndep)
+	}
+
+	// Disabled default render stays byte-identical: the resources defaults
+	// are scoped to the enabled block, so the disabled render gains nothing.
+	disabled := renderChartValues(t, strings.Replace(base, "enabled: true", "enabled: false", 1))
+	for _, leak := range []string{"oauth2-proxy", "cpu: 100m", "memory: 128Mi"} {
+		if strings.Contains(disabled, leak) {
+			t.Errorf("disabled default render must not carry %q, got:\n%s", leak, disabled)
+		}
+	}
+}
+
 // TestOauth2ProxyUserGateDerivation pins the fail-closed user gate:
 // --github-org from oauth2Proxy.githubOrg, or a --github-user allowlist
 // (one flag per login — oauth2-proxy matches logins literally) derived from
