@@ -435,6 +435,111 @@ func TestReleaseWatchSplitTopologyDispatch(t *testing.T) {
 	})
 }
 
+// TestReleaseWatchCloseDuringDeliveryForksUsesWatchSuffix: an audit session
+// closed AFTER the live-path snapshot but before/during the dispatch answers
+// 409 session_inactive/closed; the close-during-delivery recovery forks it
+// and delivers to the fork — and that fork must get the release watch's own
+// fork suffix (pointing get_release_status at this repo/tag and the original
+// session), NOT the planner-specific waveWrapUpForkPromptSuffix (issue #858
+// review: the shared deliverWaveWrapUp used to hard-code the wrap-up suffix).
+func TestReleaseWatchCloseDuringDeliveryForksUsesWatchSuffix(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, _, _, _ := releaseWatchFixture(t, sessions.StatusActive)
+
+	// A fake web-tier internal listener with exactly the close-during-
+	// delivery behavior: the audit session (active in the hub store at the
+	// snapshot, so the live path is taken) answers 409 session_inactive/
+	// closed on prompt, its fork answers the release-verify prompt, and the
+	// fork route hands back an active fork of the audit session.
+	const forkID = "fork-audit-1"
+	var (
+		mu          sync.Mutex
+		auditHits   int
+		forkPrompts []string
+	)
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(segs) != 4 || segs[0] != "internal" || segs[1] != "sessions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		id, action := segs[2], segs[3]
+		switch action {
+		case "prompt":
+			var req struct {
+				Prompt string `json:"prompt"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			switch id {
+			case releaseWatchSession:
+				auditHits++
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"success": false,
+					"error":   "session is closed; resume it before prompting",
+					"status":  string(sessions.StatusClosed),
+					"code":    DispatchCodeSessionInactive,
+				})
+			case forkID:
+				forkPrompts = append(forkPrompts, req.Prompt)
+				writeJSON(w, http.StatusOK, map[string]any{"success": true})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case "fork":
+			if id != releaseWatchSession {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, sessions.Metadata{
+				SessionID:  forkID,
+				Status:     sessions.StatusActive,
+				Repo:       releaseWatchRepo,
+				ForkedFrom: releaseWatchSession,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(web.Close)
+	srv.webInternalURL = web.URL
+
+	w := &releaseWatch{
+		repo:      releaseWatchRepo,
+		tag:       releaseWatchTag,
+		sessionID: releaseWatchSession,
+		cutAt:     releaseWatchCut(),
+		timing:    srv.releaseWatchTiming.withDefaults(),
+	}
+	if !srv.deliverReleaseWatch(ctx, w, releaseWatchOutcomeSettled) {
+		t.Fatal("deliverReleaseWatch reported no delivery")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if auditHits != 1 {
+		t.Fatalf("audit-session prompt attempts = %d, want 1 (the close-during-delivery 409)", auditHits)
+	}
+	if len(forkPrompts) != 1 {
+		t.Fatalf("fork prompts = %d, want 1 delivered to the close-during-delivery fork", len(forkPrompts))
+	}
+	p := forkPrompts[0]
+	if !strings.Contains(p, releaseWatchForkPromptSuffix(releaseWatchSession)) {
+		t.Fatalf("fork prompt missing the release watch's own fork suffix:\n%s", p)
+	}
+	// The planner-specific wave wrap-up suffix must NOT ride along: it
+	// would tell the fork to call get_session_progress (empty linkage),
+	// contradicting the release-verify instructions.
+	if strings.Contains(p, waveWrapUpForkPromptSuffix(releaseWatchSession)) || strings.Contains(p, "get_session_progress") {
+		t.Fatalf("fork prompt carries the planner-specific wave wrap-up instructions:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchOutcomeSettled) || !strings.Contains(p, "get_release_status") {
+		t.Fatalf("fork prompt missing the release-verify verdict/get_release_status instructions:\n%s", p)
+	}
+}
+
 // TestBuildReleaseVerifyPromptCarriesCutAndVerdict pins the prompt's
 // load-bearing pieces: the hub-side verdict hint, the RFC3339 cut time as the
 // get_release_status `since` value, and the three verdict lines.

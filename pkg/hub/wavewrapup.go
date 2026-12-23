@@ -538,7 +538,7 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	go func() {
 		defer s.waveWrapUpWG.Done()
 		defer cancel()
-		s.deliverWaveWrapUp(wctx, plannerID, meta, prompt)
+		s.deliverWaveWrapUp(wctx, plannerID, meta, prompt, waveWrapUpForkPromptSuffix(plannerID))
 	}()
 }
 
@@ -647,7 +647,10 @@ func (s *Server) forkClosedAndDeliver(ctx context.Context, wg *sync.WaitGroup, l
 		log.Printf("%s: created fork %s of closed session %s; delivering prompt to the fork", label, fork.SessionID, id)
 		// The fork is active with a live sandbox: the active-state delivery
 		// path (internal dispatch + daemon-wait retry loop) applies as-is.
-		s.deliverWaveWrapUp(wctx, fork.SessionID, fork, prompt+forkPromptSuffix)
+		// The suffix is already baked into the prompt; the fork's meta
+		// carries ForkedFrom, so a close of the fork never re-forks (no
+		// suffix needed on this hop).
+		s.deliverWaveWrapUp(wctx, fork.SessionID, fork, prompt+forkPromptSuffix, "")
 	}()
 }
 
@@ -765,7 +768,14 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 // the closed-fork path (issue #780 review) so it isn't forfeited either —
 // except on a fork, which is never re-forked (the fork's close fails fast
 // with an operator-visible log).
-func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *sessions.Metadata, prompt string) {
+//
+// forkPromptSuffix is the caller's fork-prompt note ("" for none): the
+// close-during-delivery recovery forks the closing session and delivers
+// prompt+forkPromptSuffix to the fork, so each hook's fork gets ITS OWN
+// suffix (the wave wrap-up's waveWrapUpForkPromptSuffix vs the release
+// watch's releaseWatchForkPromptSuffix) instead of a hard-coded planner-
+// specific one — the suffixes are not interchangeable (issue #858 review).
+func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *sessions.Metadata, prompt, forkPromptSuffix string) {
 	// resumed records that this delivery has already gone through the
 	// resume path (the paused-snapshot resume above, or the
 	// pause-during-delivery resume below): the resume is at-most-once per
@@ -854,10 +864,12 @@ func (s *Server) deliverWaveWrapUp(ctx context.Context, id string, meta *session
 			// The fork is active with a live sandbox: the active-state
 			// delivery path applies. The fork's meta carries ForkedFrom, so a
 			// close of the fork itself lands in the no-refork branch above —
-			// the recursion here is bounded to one level. The prompt points
-			// get_session_progress at the ORIGINAL session (the fork's linkage
-			// and tasks are empty; see waveWrapUpForkPromptSuffix).
-			s.deliverWaveWrapUp(ctx, fork.SessionID, fork, prompt+waveWrapUpForkPromptSuffix(id))
+			// the recursion here is bounded to one level (no suffix on this
+			// hop). The caller-supplied forkPromptSuffix points the fork back
+			// at the ORIGINAL session (the fork's hub-owned linkage is empty;
+			// each hook passes its own suffix — waveWrapUpForkPromptSuffix for
+			// the wrap-up, releaseWatchForkPromptSuffix for the release watch).
+			s.deliverWaveWrapUp(ctx, fork.SessionID, fork, prompt+forkPromptSuffix, "")
 			return
 		}
 		if errors.As(err, &de) && de.StartupTransient() && time.Now().Before(deadline) {

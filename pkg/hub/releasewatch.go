@@ -425,6 +425,11 @@ func (s *Server) deliverReleaseWatch(ctx context.Context, w *releaseWatch, outco
 		})
 		return true
 	}
-	s.deliverWaveWrapUp(ctx, w.sessionID, meta, prompt)
+	// Thread the watch's own fork suffix: if the audit session closes
+	// between this snapshot and the dispatch, the close-during-delivery
+	// recovery forks it and the fork must get releaseWatchForkPromptSuffix
+	// (pointing get_release_status at this repo/tag), not the planner-
+	// specific wave wrap-up suffix (issue #858 review).
+	s.deliverWaveWrapUp(ctx, w.sessionID, meta, prompt, releaseWatchForkPromptSuffix(w.sessionID))
 	return true
 }
