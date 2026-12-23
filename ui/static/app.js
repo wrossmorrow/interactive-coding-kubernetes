@@ -864,7 +864,7 @@ function apply(ev, known) {
 }
 
 // ---------------------------------------------------------- view switch (pi factory <-> pi sessions)
-const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics", FLOW: "flow" };
+const VIEWS = { FACTORY: "factory", SESSIONS: "sessions", METRICS: "metrics", FLOW: "flow", SETTINGS: "settings" };
 
 // Canonical view-hash routing (issue #756) — pure helpers and the shared
 // source of truth for bootView(), setView(), and the app-level hashchange
@@ -979,6 +979,7 @@ function currentView() {
   if (v === VIEWS.FACTORY) return VIEWS.FACTORY;
   if (v === VIEWS.METRICS) return VIEWS.METRICS;
   if (v === VIEWS.FLOW) return VIEWS.FLOW;
+  if (v === VIEWS.SETTINGS) return VIEWS.SETTINGS;
   return VIEWS.SESSIONS;
 }
 
@@ -1029,10 +1030,12 @@ function applyView(view) {
   const factory = view === VIEWS.FACTORY;
   const metrics = view === VIEWS.METRICS;
   const flow = view === VIEWS.FLOW;
-  const readOnly = factory || metrics || flow;
+  const settings = view === VIEWS.SETTINGS;
+  const readOnly = factory || metrics || flow || settings;
   $("#view-factory").classList.toggle("active", factory);
   $("#view-metrics").classList.toggle("active", metrics);
   $("#view-flow").classList.toggle("active", flow);
+  $("#view-settings").classList.toggle("active", settings);
   $("#view-sessions").classList.toggle("active", !readOnly);
   // The narrow-viewport bubble + dropdown (issue #333) mirror the pill row:
   // same view state, repainted on every applyView (boot, setView, SSE
@@ -1048,6 +1051,8 @@ function applyView(view) {
   $("#board").hidden = !factory;
   $("#flow-view").hidden = !flow;
   $("#metrics").hidden = !metrics;
+  $("#settings-view").hidden = !settings;
+  if (settings && typeof renderSettings === "function") renderSettings();
   $("#scroll").hidden = readOnly;
   $("#bottom").hidden = readOnly;
   // The session sidebar only exists in the sessions view, and there it
@@ -1131,7 +1136,7 @@ function applyView(view) {
 }
 
 function setView(view, opts = {}) {
-  const next = [VIEWS.FACTORY, VIEWS.METRICS, VIEWS.FLOW].includes(view) ? view : VIEWS.SESSIONS;
+  const next = [VIEWS.FACTORY, VIEWS.METRICS, VIEWS.FLOW, VIEWS.SETTINGS].includes(view) ? view : VIEWS.SESSIONS;
   if (next === currentView()) return;
   // Any view transition supersedes in-flight board fetches (loadBoard
   // refetches and Load-more appends): a round trip back to the starting view
@@ -1142,7 +1147,7 @@ function setView(view, opts = {}) {
   store.set("view", next);
   applyView(next);
   // Every in-app switch writes the destination view's canonical hash
-  // (issue #756) so Back/Forward navigates between the four views and
+  // (issue #756) so Back/Forward navigates between the views and
   // leaving the sessions view never leaves a stale #s/<id> fragment behind.
   // hashchange-driven switches pass { pushHash: false }: the browser already
   // created the history entry, and rewriting here would duplicate it.
@@ -1164,6 +1169,15 @@ function setView(view, opts = {}) {
     hideMetricsChip();
     hideMetricsPopover();
     loadMetrics();
+  } else if (next === VIEWS.SETTINGS) {
+    // Settings is a viewless pane (no transcript, no session chrome): like
+    // metrics it must stop session polling — and, critically, it must NOT fall
+    // through to the !H.currentId restore or the H.currentId metrics-resume
+    // branches below, which would reselect a session and rewrite the hash out
+    // from under #settings (issue #877 review).
+    stopMetricsPolling();
+    hideMetricsChip();
+    hideMetricsPopover();
   } else if (!H.currentId && H.sessions.size > 0) {
     // Factory boot skips session restore; re-establish it on the way back to
     // the sessions view so the UI matches the URL. (With zero sessions the
@@ -1264,6 +1278,7 @@ $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 $("#view-metrics").onclick = () => setView(VIEWS.METRICS);
 $("#view-flow").onclick = () => setView(VIEWS.FLOW);
+$("#view-settings").onclick = () => setView(VIEWS.SETTINGS);
 
 // Narrow-viewport compact switcher (issue #333): the bubble opens/closes the
 // dropdown; menu items call the same setView() as the wide pill row and close
@@ -1278,7 +1293,7 @@ $("#view-bubble").onclick = () => {
   $("#view-menu").hidden = !open;
   $("#view-bubble").setAttribute("aria-expanded", open ? "true" : "false");
 };
-for (const [id, view] of [["#view-menu-factory", VIEWS.FACTORY], ["#view-menu-sessions", VIEWS.SESSIONS], ["#view-menu-metrics", VIEWS.METRICS], ["#view-menu-flow", VIEWS.FLOW]]) {
+for (const [id, view] of [["#view-menu-factory", VIEWS.FACTORY], ["#view-menu-sessions", VIEWS.SESSIONS], ["#view-menu-metrics", VIEWS.METRICS], ["#view-menu-flow", VIEWS.FLOW], ["#view-menu-settings", VIEWS.SETTINGS]]) {
   $(id).onclick = () => { setView(view); closeViewMenu(); };
 }
 // Outside click closes the dropdown. Class-based closest() guards (issue #280
@@ -2914,5 +2929,10 @@ async function boot() {
     await loadMetrics();
     return;
   }
+  // Settings boot never restores a session: with at least one session present
+  // restoreInitialSession() would selectSession() the first one and rewrite
+  // the hash to "s/<id>", whose hashchange would eject the user from #settings
+  // (issue #877 review).
+  if (currentView() === VIEWS.SETTINGS) return;
   await restoreInitialSession();
 }

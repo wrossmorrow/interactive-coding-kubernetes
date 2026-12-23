@@ -66,6 +66,10 @@ func TestRoutePolicyDeclarationTable(t *testing.T) {
 		"POST /api/egress-grants/{ns}/{name}/approve": policyRepoWrite,
 		"POST /api/egress-grants/{ns}/{name}/deny":    policyRepoWrite,
 		"GET /api/k8s-events":                         policyAdmin,
+		"GET /api/admin/users":                        policyUserAdmin,
+		"POST /api/admin/users":                       policyUserAdmin,
+		"PATCH /api/admin/users/{id}":                 policyUserAdmin,
+		"DELETE /api/admin/users/{id}":                policyUserAdmin,
 		"GET /api/deployments":                        policyRepoRead,
 	}
 

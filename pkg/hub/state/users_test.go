@@ -263,6 +263,23 @@ func TestUserStoreBootstrapParity(t *testing.T) {
 			t.Fatalf("bootstrap refresh mismatch: %+v", refreshed)
 		}
 
+		// A seed carrying NO display name must not blank the existing one:
+		// buildBootstrapUsers stamps no display name, so a runtime rename on
+		// a bootstrap-seeded row has to survive every hub restart instead of
+		// being silently wiped by the re-seed.
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			GitHubLogin: memberLogin, Role: UserRoleMember,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		preserved, err := st.LookupByGitHub(ctx, memberLogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preserved.DisplayName != "Bob B." {
+			t.Fatalf("display-name-less seed blanked the runtime display name: %+v", preserved)
+		}
+
 		// A seed carrying an explicit id matches the existing row by id even
 		// when its GitHub login differs (the contract's "login or id"
 		// matching): the row is refreshed, not re-inserted or failed.
