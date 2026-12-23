@@ -245,13 +245,20 @@ function renderMetricsCostPanel(sessions, board) {
     panel.append(el("div", "metrics-line dim", "Cost rates unavailable — cost rollups hidden."));
     return panel;
   }
-  let llm = 0, compute = 0;
+  let llm = 0, compute = 0, any = false;
   for (const s of sessions) {
     const e = estimateSessionCost(s && s.tokens, s && s.resource_summary, sessionModelId(s), rates);
-    if (e) { llm += e.llm; compute += e.compute; }
+    if (e) { any = true; llm += e.llm; compute += e.compute; }
   }
-  panel.append(el("div", "metrics-line",
-    `LLM ${fmtCost(llm)} · Compute ${fmtCost(compute)} · total ${fmtCost(llm + compute)} (estimated from #settings rates)`));
+  // Skip the aggregate line when no session carries costable telemetry
+  // (issue #891, consistency with #881): never render a misleading $0.00
+  // total row.
+  if (any) {
+    panel.append(el("div", "metrics-line",
+      `LLM ${fmtCost(llm)} · Compute ${fmtCost(compute)} · total ${fmtCost(llm + compute)} (estimated from #settings rates)`));
+  } else {
+    panel.append(el("div", "metrics-line dim", "No costable session telemetry."));
+  }
   // Per-card (task) rollups: one row per board card with costable sessions.
   const cards = board && Array.isArray(board.cards) ? board.cards : [];
   const rows = [];

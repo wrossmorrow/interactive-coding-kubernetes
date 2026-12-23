@@ -11668,6 +11668,52 @@ test("metrics Estimated cost panel sorts card rows by numeric total, not formatt
   assert.ok(iBig < iSmall, `highest-cost row first ($12.30 before $9.50), got: ${text}`);
 });
 
+test("metrics Estimated cost panel hides the $0.00 aggregate for telemetry-less sessions (issue #891)", async () => {
+  // Consistency with #881: a Metrics render whose sessions all lack
+  // tokens/resource_summary must not show an all-zero "total $0.00"
+  // aggregate line — only a dim placeholder.
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+      compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+    },
+  };
+  const plain = (id) => ({
+    session_id: id, session_name: `s-${id}`, session_kind: "review", repo: "owner/repo", status: "closed",
+    updated_at: new Date().toISOString(),
+    tokens: {},
+    end_reason: "completed",
+  });
+  const bootCostView = (sessionsList) => bootApp({
+    storedView: "metrics",
+    sessionsList,
+    boardResponse: metricsFunnelBoard,
+    costRatesResponse: rates,
+  });
+
+  const flat = await bootCostView([plain("m1"), plain("m2")]);
+  await waitFor(() => textTree(flat.element("#metrics")).includes("Estimated cost"), { what: "estimated cost panel" });
+  const flatText = textTree(flat.element("#metrics"));
+  assert.ok(!flatText.includes("total $0.00"), `no all-zero aggregate line, got: ${flatText}`);
+  assert.ok(!/LLM \$0\.00 · Compute \$0\.00/.test(flatText), `no zero LLM/Compute rollup, got: ${flatText}`);
+  assert.ok(flatText.includes("No costable session telemetry."), `dim placeholder line, got: ${flatText}`);
+
+  // With telemetry present, the aggregate line still renders.
+  const withTelemetry = await bootCostView([
+    plain("m1"),
+    {
+      ...plain("m2"),
+      tokens: { input: 1000000, output: 0 },
+      model_config: { provider: "anthropic", modelId: "claude-x" },
+    },
+  ]);
+  await waitFor(() => textTree(withTelemetry.element("#metrics")).includes("Estimated cost"), { what: "estimated cost panel (with telemetry)" });
+  const teleText = textTree(withTelemetry.element("#metrics"));
+  assert.ok(teleText.includes("total $"), `aggregate total line with telemetry, got: ${teleText}`);
+  assert.ok(teleText.includes("#settings rates"), "panel attributes the rates to #settings");
+});
+
 test("metrics view window + repo filters re-aggregate in place and persist", async () => {
   const env = await bootApp({
     storedView: "metrics",
