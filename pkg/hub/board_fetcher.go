@@ -22,8 +22,11 @@ import (
 // automerge-policy file is reported via ErrAutomergePolicyAbsent.
 type BoardFetcher interface {
 	FetchPull(ctx context.Context, repo string, pr int, etag string) (*PullInfo, string, bool, error)
-	// FetchPullFiles returns the changed file paths for the PR (per_page=100).
-	FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error)
+	// FetchPullFiles returns the compact per-file detail records for the PR
+	// (per_page=100): filename, rename origin, additions/deletions, and —
+	// when GitHub returned a patch — the pre-computed count of non-comment
+	// changed lines. The raw patch text is never propagated.
+	FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]PullFileDetail, string, bool, error)
 	// FetchReviews returns the PR's reviews (per_page=100), oldest-first as
 	// GitHub returns them.
 	FetchReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error)
@@ -257,10 +260,14 @@ func (g *GitHubBoardFetcher) FetchPull(ctx context.Context, repo string, pr int,
 	}, newETag, false, nil
 }
 
-func (g *GitHubBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+func (g *GitHubBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]PullFileDetail, string, bool, error) {
 	u := fmt.Sprintf("%s/repos/%s/pulls/%d/files?per_page=100", g.baseURL(), repo, pr)
 	var raw []struct {
-		Filename string `json:"filename"`
+		Filename         string `json:"filename"`
+		PreviousFilename string `json:"previous_filename"`
+		Additions        int    `json:"additions"`
+		Deletions        int    `json:"deletions"`
+		Patch            string `json:"patch"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -269,13 +276,25 @@ func (g *GitHubBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr
 	if !fetched {
 		return nil, etag, true, nil
 	}
-	paths := make([]string, 0, len(raw))
+	out := make([]PullFileDetail, 0, len(raw))
 	for _, f := range raw {
-		if f.Filename != "" {
-			paths = append(paths, f.Filename)
+		if f.Filename == "" {
+			continue
 		}
+		d := PullFileDetail{
+			Filename:         f.Filename,
+			PreviousFilename: f.PreviousFilename,
+			Additions:        f.Additions,
+			Deletions:        f.Deletions,
+		}
+		if f.Patch != "" {
+			// Consume the patch here; only the derived count is persisted.
+			d.HasPatch = true
+			d.NonCommentLines = countNonCommentPatchLines(f.Filename, f.Patch)
+		}
+		out = append(out, d)
 	}
-	return paths, newETag, false, nil
+	return out, newETag, false, nil
 }
 
 func (g *GitHubBoardFetcher) FetchReviews(ctx context.Context, repo string, pr int, etag string) ([]PullReview, string, bool, error) {
@@ -526,6 +545,10 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		MaxChangedFiles *int     `json:"maxChangedFiles"` // tolerate a raw policy-shaped body
 		MaxChangedLines *int     `json:"maxChangedLines"`
 		BlockedPaths    []string `json:"blockedPaths"`
+		// gar v0.15.0 line-counting keys, tolerated in a raw policy-shaped body.
+		ExcludeTestsInChangedLines   *bool     `json:"excludeTestsInChangedLines"`
+		TestPathPatterns             *[]string `json:"testPathPatterns"`
+		IgnoreCommentsInChangedLines *bool     `json:"ignoreCommentsInChangedLines"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -555,12 +578,16 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		}
 	} else {
 		policy = &AutomergePolicy{
-			MaxChangedFiles: raw.MaxChangedFiles,
-			MaxChangedLines: raw.MaxChangedLines,
-			BlockedPaths:    raw.BlockedPaths,
+			MaxChangedFiles:              raw.MaxChangedFiles,
+			MaxChangedLines:              raw.MaxChangedLines,
+			BlockedPaths:                 raw.BlockedPaths,
+			ExcludeTestsInChangedLines:   raw.ExcludeTestsInChangedLines,
+			TestPathPatterns:             raw.TestPathPatterns,
+			IgnoreCommentsInChangedLines: raw.IgnoreCommentsInChangedLines,
 		}
 	}
-	if policy.MaxChangedFiles == nil && policy.MaxChangedLines == nil && len(policy.BlockedPaths) == 0 {
+	if policy.MaxChangedFiles == nil && policy.MaxChangedLines == nil && len(policy.BlockedPaths) == 0 &&
+		policy.ExcludeTestsInChangedLines == nil && policy.TestPathPatterns == nil && policy.IgnoreCommentsInChangedLines == nil {
 		return nil, etag, false, nil // present but empty -> treated as absent
 	}
 	return policy, newETag, false, nil
@@ -797,4 +824,129 @@ func matchSegmentPattern(pat, str string) bool {
 		return matchSegmentPattern(pat[1:], str[1:])
 	}
 	return false
+}
+
+// ---------- gar v0.15.0 line-counting policy keys ----------
+
+// defaultTestPathPatterns mirrors gar v0.15.0's built-in test-file globs.
+// They apply only when the policy's testPathPatterns key is absent; an
+// explicit (even empty) testPathPatterns replaces them wholesale.
+var defaultTestPathPatterns = []string{
+	"**/test_*.py",
+	"**/*_test.py",
+	"**/*_test.go",
+	"**/*.test.*",
+	"**/*.spec.*",
+	"**/tests/**",
+	"**/test/**",
+	"**/__tests__/**",
+}
+
+func anyTestPatternMatch(patterns []string, path string) bool {
+	for _, p := range patterns {
+		if matchPathPattern(p, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// pullFileIsTestFile mirrors gar v0.15.0's is_test_file: renames fail
+// closed — a file with a previous_filename is test-exempt only when the
+// previous path itself matches a test pattern (a rename out of a test path
+// is counted, and so is a rename into a non-test path).
+func pullFileIsTestFile(f PullFileDetail, patterns []string) bool {
+	if f.Filename == "" {
+		return false
+	}
+	if f.PreviousFilename != "" && !anyTestPatternMatch(patterns, f.PreviousFilename) {
+		return false
+	}
+	return anyTestPatternMatch(patterns, f.Filename)
+}
+
+// commentPrefixRules mirrors gar v0.15.0's COMMENT_PREFIXES table: the
+// unambiguous single-line comment prefixes by file extension. The close
+// suffix is non-empty only for block-comment prefixes ("/*", "<!--"),
+// which count only when closed on the same line.
+var commentPrefixRules = []struct {
+	prefix string
+	exts   map[string]bool
+	close  string
+}{
+	{"//", extKeySet(".go", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".c", ".h",
+		".cc", ".cpp", ".hpp", ".java", ".kt", ".rs", ".swift", ".scala"), ""},
+	{"#", extKeySet(".py", ".sh", ".bash", ".zsh", ".rb", ".yaml", ".yml", ".toml",
+		".r", ".pl", ".pm", ".dockerfile", ".tf"), ""},
+	{"--", extKeySet(".sql", ".lua", ".hs", ".ada"), ""},
+	{"/*", extKeySet(".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".rs", ".swift",
+		".scala", ".css", ".scss", ".less", ".js", ".mjs", ".cjs", ".ts",
+		".jsx", ".tsx", ".go"), "*/"},
+	{"<!--", extKeySet(".html", ".htm", ".xml", ".svg", ".md", ".markdown"), "-->"},
+}
+
+func extKeySet(exts ...string) map[string]bool {
+	m := make(map[string]bool, len(exts))
+	for _, e := range exts {
+		m[e] = true
+	}
+	return m
+}
+
+// patchFileExt mirrors os.path.splitext semantics (a leading dot in the
+// basename is not an extension) and lowercases the result.
+func patchFileExt(path string) string {
+	base := path
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	if i := strings.LastIndex(base, "."); i > 0 {
+		return strings.ToLower(base[i:])
+	}
+	return ""
+}
+
+// lineIsComment reports whether trimmed (a diff content line, already
+// trimmed) is an unambiguous single-line comment for the file extension.
+// Ambiguous lines are counted (fail closed), mirroring gar v0.15.0.
+func lineIsComment(ext, trimmed string) bool {
+	for _, r := range commentPrefixRules {
+		if !r.exts[ext] || !strings.HasPrefix(trimmed, r.prefix) {
+			continue
+		}
+		if r.close == "" {
+			return true
+		}
+		// Single-line block comment: only "/* ... */" / "<!-- ... -->" forms
+		// closed on the same line count; multiline state is never tracked
+		// across diff hunks.
+		return strings.HasSuffix(trimmed, r.close) && len(trimmed) > len(r.prefix)+len(r.close)
+	}
+	return false
+}
+
+// countNonCommentPatchLines mirrors gar v0.15.0's changed_lines_from_patch:
+// count the +/- hunk lines of a unified diff, skipping blank lines and
+// unambiguous comment lines. The patch is consumed here and never stored.
+func countNonCommentPatchLines(filename, patch string) int {
+	ext := patchFileExt(filename)
+	count, inHunk := 0, false
+	for _, line := range strings.Split(patch, "\n") {
+		if !inHunk {
+			if strings.HasPrefix(line, "@@") {
+				inHunk = true
+			} else {
+				continue // pre-hunk diff metadata (file headers etc.)
+			}
+		}
+		if !strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "-") {
+			continue // context line or diff metadata (e.g. "\ No newline ...")
+		}
+		trimmed := strings.TrimSpace(line[1:])
+		if trimmed == "" || lineIsComment(ext, trimmed) {
+			continue
+		}
+		count++
+	}
+	return count
 }

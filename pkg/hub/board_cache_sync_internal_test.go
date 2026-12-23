@@ -300,7 +300,7 @@ func peerETagSnapshot(t *testing.T) *state.BoardCacheSnapshot {
 			},
 			Data: mustMarshalJSON(t, prCacheEnvelope{
 				Pull:      &PullInfo{Number: 42, State: "closed", Merged: true, HeadSHA: "headsha", MergeCommitSHA: "mergesha", UpdatedAt: "2026-01-01T00:00:00Z"},
-				Files:     []string{"a.go"},
+				Files:     cachedPullFiles{{Filename: "a.go"}},
 				Reviews:   []PullReview{{ID: 1, State: "APPROVED", SubmittedAt: "2026-01-01T00:00:00Z"}},
 				Checks:    []CheckRunInfo{{Id: 5, Name: "ci"}},
 				Runs:      []ActionsRunInfo{{Name: "build", CreatedAt: "2026-01-01T00:00:00Z"}},
@@ -343,7 +343,7 @@ func TestApplyBoardSnapshotNeverImportsPeerETags(t *testing.T) {
 		if w.prData["o/r#42"] == nil || !w.prData["o/r#42"].Merged {
 			t.Error("PR payload not applied")
 		}
-		if got := w.filesData["o/r#42"]; len(got) != 1 || got[0] != "a.go" {
+		if got := w.filesData["o/r#42"]; len(got) != 1 || got[0].Filename != "a.go" {
 			t.Errorf("files not applied: %+v", got)
 		}
 		if got := w.reviewsData["o/r#42"]; len(got) != 1 || got[0].ID != 1 {
@@ -522,7 +522,7 @@ func (f *replicaTestFetcher) FetchPull(context.Context, string, int, string) (*P
 	return nil, "", false, nil
 }
 
-func (f *replicaTestFetcher) FetchPullFiles(context.Context, string, int, string) ([]string, string, bool, error) {
+func (f *replicaTestFetcher) FetchPullFiles(context.Context, string, int, string) ([]PullFileDetail, string, bool, error) {
 	return nil, "", false, nil
 }
 

@@ -64,7 +64,7 @@ func (f *fastPathRaceFetcher) FetchCompareCommits(_ context.Context, _, base, he
 func (f *fastPathRaceFetcher) FetchPull(context.Context, string, int, string) (*PullInfo, string, bool, error) {
 	return nil, "", false, nil
 }
-func (f *fastPathRaceFetcher) FetchPullFiles(context.Context, string, int, string) ([]string, string, bool, error) {
+func (f *fastPathRaceFetcher) FetchPullFiles(context.Context, string, int, string) ([]PullFileDetail, string, bool, error) {
 	return nil, "", false, nil
 }
 func (f *fastPathRaceFetcher) FetchReviews(context.Context, string, int, string) ([]PullReview, string, bool, error) {

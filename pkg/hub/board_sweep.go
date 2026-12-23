@@ -176,7 +176,7 @@ func (f *statsBoardFetcher) FetchPull(ctx context.Context, repo string, pr int, 
 	return v, e, nm, err
 }
 
-func (f *statsBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+func (f *statsBoardFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]PullFileDetail, string, bool, error) {
 	v, e, nm, err := f.inner.FetchPullFiles(ctx, repo, pr, etag)
 	recordCallResult(ctx, err, nm)
 	return v, e, nm, err

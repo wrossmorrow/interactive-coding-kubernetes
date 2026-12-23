@@ -1343,7 +1343,7 @@ func TestBoardCacheWebhookWriteThroughKeepsPersistedETags(t *testing.T) {
 	fa := newFakeBoardFetcher()
 	seedBoardCacheFetcher(fa)
 	fa.policies["o/r"] = &hub.AutomergePolicy{}
-	fa.files["o/r#9"] = []string{"a.go"}
+	fa.files["o/r#9"] = []hub.PullFileDetail{{Filename: "a.go"}}
 	fa.checks["o/r#h1"] = []hub.CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}
 	fa.runs["o/r#m1"] = []hub.ActionsRunInfo{{Name: "ci", Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}}
 	wa := hub.NewTaskWatcher(srv, fa, 0, hub.WithBoardCache(shared))
@@ -1448,7 +1448,7 @@ func TestHydratedTerminalMergedPRSkippedOnRestart(t *testing.T) {
 	fa := newFakeBoardFetcher()
 	seedBoardCacheFetcher(fa)
 	fa.policies["o/r"] = &hub.AutomergePolicy{}
-	fa.files["o/r#9"] = []string{"a.go"}
+	fa.files["o/r#9"] = []hub.PullFileDetail{{Filename: "a.go"}}
 	fa.runs["o/r#m1"] = []hub.ActionsRunInfo{{Name: "ci", Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}}
 	wa := hub.NewTaskWatcher(srv, fa, 0, hub.WithBoardCache(shared))
 	wa.PollOnce(ctx)

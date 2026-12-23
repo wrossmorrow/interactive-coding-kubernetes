@@ -23,7 +23,7 @@ import (
 type fakeBoardFetcher struct {
 	mu         sync.Mutex
 	pulls      map[string]*hub.PullInfo
-	files      map[string][]string
+	files      map[string][]hub.PullFileDetail
 	reviews    map[string][]hub.PullReview
 	issues     map[string]*hub.IssueInfo
 	checks     map[string][]hub.CheckRunInfo
@@ -57,7 +57,7 @@ type fakeBoardFetcher struct {
 func newFakeBoardFetcher() *fakeBoardFetcher {
 	return &fakeBoardFetcher{
 		pulls:             map[string]*hub.PullInfo{},
-		files:             map[string][]string{},
+		files:             map[string][]hub.PullFileDetail{},
 		reviews:           map[string][]hub.PullReview{},
 		issues:            map[string]*hub.IssueInfo{},
 		checks:            map[string][]hub.CheckRunInfo{},
@@ -104,7 +104,7 @@ func (f *fakeBoardFetcher) FetchPull(_ context.Context, repo string, pr int, eta
 	return f.pulls[key], e, false, nil
 }
 
-func (f *fakeBoardFetcher) FetchPullFiles(_ context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
+func (f *fakeBoardFetcher) FetchPullFiles(_ context.Context, repo string, pr int, etag string) ([]hub.PullFileDetail, string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := fmt.Sprintf("%s#%d", repo, pr)
@@ -416,8 +416,8 @@ func (c *countingFetcher) FetchPull(ctx context.Context, repo string, pr int, et
 	return out, tag, notModified, err
 }
 
-func (c *countingFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]string, string, bool, error) {
-	var out []string
+func (c *countingFetcher) FetchPullFiles(ctx context.Context, repo string, pr int, etag string) ([]hub.PullFileDetail, string, bool, error) {
+	var out []hub.PullFileDetail
 	var tag string
 	var notModified bool
 	var err error

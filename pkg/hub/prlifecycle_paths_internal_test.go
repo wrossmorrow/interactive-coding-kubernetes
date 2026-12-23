@@ -59,7 +59,7 @@ func (f *lifecycleTestFetcher) FetchReviews(context.Context, string, int, string
 	return out, "reviews-etag", false, nil
 }
 
-func (f *lifecycleTestFetcher) FetchPullFiles(context.Context, string, int, string) ([]string, string, bool, error) {
+func (f *lifecycleTestFetcher) FetchPullFiles(context.Context, string, int, string) ([]PullFileDetail, string, bool, error) {
 	return nil, "", false, nil
 }
 func (f *lifecycleTestFetcher) FetchIssue(context.Context, string, int, string) (*IssueInfo, string, bool, error) {
@@ -845,7 +845,7 @@ func TestPruneKeepsNotificationWatermarks(t *testing.T) {
 	if !w.prNotified["o/r#52"].Opened {
 		t.Fatalf("watermark after opened webhook = %+v, want Opened", w.prNotified["o/r#52"])
 	}
-	w.filesData["o/r#52"] = []string{"a.go"}
+	w.filesData["o/r#52"] = []PullFileDetail{{Filename: "a.go"}}
 	w.mu.Unlock()
 
 	// The card vanishes: a sweep with no referencing card prunes the

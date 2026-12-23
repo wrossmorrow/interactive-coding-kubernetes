@@ -610,13 +610,25 @@ func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string)
 		return "blocked", fmt.Sprintf("over max_changed_files (%d > %d)", p.ChangedFiles, bp.MaxChangedFiles)
 	}
 	if !bp.WithinLines {
-		return "blocked", fmt.Sprintf("over max_changed_lines (%d > %d)", p.Additions+p.Deletions, bp.MaxChangedLines)
+		// Report the effective counted lines (test/comment exclusions
+		// applied when the policy enables them), not the raw sum.
+		counted := bp.CountedLines
+		if counted == 0 {
+			counted = p.Additions + p.Deletions
+		}
+		return "blocked", fmt.Sprintf("over max_changed_lines (%d > %d)", counted, bp.MaxChangedLines)
 	}
 	if len(bp.BlockedPathHits) > 0 {
 		if pat := firstBlockedPathPattern(policy, bp.BlockedPathHits); pat != "" {
 			return "blocked", "blocked path: " + pat
 		}
 		return "blocked", "blocked path: " + bp.BlockedPathHits[0]
+	}
+	if bp.BlockedPathsTruncated {
+		// /pulls/{n}/files truncated the list at its 100-record page cap,
+		// so files beyond page one were never checked against blockedPaths.
+		// Fail closed rather than reporting a clean verdict on partial data.
+		return "blocked", "blocked-path check incomplete: file list truncated by the /files 100-record cap"
 	}
 	return "eligible", ""
 }
