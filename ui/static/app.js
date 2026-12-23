@@ -1057,7 +1057,10 @@ function costRatesReady(force = false) {
   if (force || !costRatesPromise) {
     costRatesCache = null;
     const p = fetch("/api/settings/cost-rates")
-      .then((r) => (r.ok ? r.json() : null))
+      // Throw on non-OK so 5xx/502 responses take the same drop-and-retry
+      // path as network errors; settling to null would stick for the page
+      // lifetime and hide cost chips after a transient hub/proxy blip.
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then((j) => {
         if (costRatesPromise !== p) return costRatesCache;
         costRatesCache = j && j.success && j.cost_rates ? j.cost_rates : null;

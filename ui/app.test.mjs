@@ -3017,6 +3017,21 @@ test("costRatesReady retries after a failed fetch and ignores superseded respons
   await vm.runInContext("costRatesReady()", c);
   assert.equal(calls, 2, "a settled success stays cached (no refetch on every reload)");
 
+  // (1b) A non-OK HTTP status (e.g. hub 500, proxy 502/503) must retry the
+  // same way a thrown network error does — it must not settle the cached
+  // promise to null for the page lifetime.
+  vm.runInContext("costRatesPromise = null; costRatesCache = null;", c);
+  let statusCalls = 0;
+  c.fetch = async () => {
+    statusCalls += 1;
+    if (statusCalls === 1) return { ok: false, status: 503, json: async () => ({ success: false }) };
+    return { ok: true, json: async () => ({ success: true, cost_rates: rates }) };
+  };
+  assert.equal(await vm.runInContext("costRatesReady()", c), null, "non-OK status resolves null (fail closed)");
+  assert.equal(vm.runInContext("costRatesPromise", c), null, "non-OK status drops the cached promise");
+  assert.equal(await vm.runInContext("costRatesReady()", c), rates, "the next call retries after the non-OK status");
+  assert.equal(statusCalls, 2, "exactly one retry was issued");
+
   // (2) A forced re-fetch (settings save) resolves before a still-in-flight
   // boot fetch; the late boot response must not clobber the fresh cache.
   vm.runInContext("costRatesPromise = null; costRatesCache = null;", c);
