@@ -1342,6 +1342,24 @@ func TestDecodePREnvelopeShapes(t *testing.T) {
 	if _, ok := decodePREnvelope([]byte(`"not-an-envelope"`)); ok {
 		t.Fatal("non-object payload must report no decodable envelope")
 	}
+
+	// An unreadable NON-files section (reviews here, #908) must decode with
+	// siblings recovered and be reported in the failed map like files, so
+	// the write-through preservation is not files-specific.
+	env, ok, failed := decodePREnvelopeDetailed([]byte(`{"pull":{"number":4,"head_sha":"s4"},` +
+		`"reviews":42,"notified":{"ready":true}}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 4 {
+		t.Fatalf("unreadable reviews section must recover the pull: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if len(env.Reviews) != 0 {
+		t.Fatalf("unreadable reviews section must decode empty, got %+v", env.Reviews)
+	}
+	if !env.Notified.Ready {
+		t.Fatalf("unreadable reviews section must not cost the watermark: %+v", env.Notified)
+	}
+	if raw, bad := failed["reviews"]; !bad || string(raw) != "42" {
+		t.Fatalf("unreadable non-files section not reported for preservation: bad=%v raw=%s", bad, raw)
+	}
 }
 
 // TestDecodePREnvelopeSectionAllOrNothing pins the #906 review fix: a
@@ -1647,5 +1665,437 @@ func TestUpsertPRCacheLocalFilesOverrideStored(t *testing.T) {
 	}
 	if len(env.Files) != 1 || env.Files[0].Filename != "fresh.go" {
 		t.Fatalf("fresh files section lost from stored row: %+v", env.Files)
+	}
+}
+
+// unreadableNonFilesRow is a PRCacheRecord.Data envelope whose reviews
+// section was written by a peer in a shape this binary cannot decode (#908:
+// the drift class generalizes beyond files). The per-section decode
+// recovers every other section (including the parseable files section) and
+// reports reviews as failed; a files-less write-through must preserve the
+// unreadable section verbatim.
+const unreadableNonFilesRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"reviews":42,` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true,` +
+	`"notified":{"opened":true,"merged":true}}`
+
+// unreadableNonFilesNoMarkRow is unreadableNonFilesRow without the notified
+// section (zero watermark), for exercising the plain rec-return write path.
+const unreadableNonFilesNoMarkRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"reviews":42,` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true}`
+
+// TestUpsertPRCacheUnreadableNonFilesSectionPreserved pins issue #908: the
+// write-through section preservation is no longer files-specific. A stored
+// row carrying an unreadable NON-files section (reviews here) must survive
+// a write-through on which this replica holds nothing of its own — on BOTH
+// the mergedEnv re-marshal path (stored watermark ahead of ours) and the
+// plain rec path (both marks zero) — re-emitted verbatim, while the
+// recovered sibling sections (pull, files, checks, runs, runs_known) land
+// in the written row alongside it.
+func TestUpsertPRCacheUnreadableNonFilesSectionPreserved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name         string
+		row          string
+		wantNotified bool
+	}{
+		// Stored notified {opened,merged} ahead of this replica's zero mark
+		// -> the mergedEnv re-marshal path.
+		{name: "unreadable reviews, mergedEnv path", row: unreadableNonFilesRow, wantNotified: true},
+		// Stored and local watermarks both zero -> the plain rec path.
+		{name: "unreadable reviews, plain rec path", row: unreadableNonFilesNoMarkRow},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryBoardCacheStore()
+			w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+			// Seed the shared row directly, as a peer replica would have;
+			// this replica has NOT applied it and holds no local state.
+			if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+				return state.PRCacheRecord{
+					Repo: "o/r", Forge: boardCacheForge, Number: 52,
+					Data: []byte(tc.row),
+				}
+			}); err != nil {
+				t.Fatalf("seed store row: %v", err)
+			}
+
+			if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+				t.Fatalf("upsertPRCacheErr: %v", err)
+			}
+
+			snap, err := store.LoadBoardCache(ctx)
+			if err != nil {
+				t.Fatalf("load board cache: %v", err)
+			}
+			var data []byte
+			for _, r := range snap.PRs {
+				if r.Repo == "o/r" && r.Number == 52 {
+					data = r.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("no PR row for o/r#52 in store")
+			}
+			env, ok, failed := decodePREnvelopeDetailed(data)
+			if !ok {
+				t.Fatal("written row does not decode as an envelope")
+			}
+			raw, bad := failed["reviews"]
+			if !bad || string(raw) != "42" {
+				t.Fatalf("unreadable non-files section not re-emitted verbatim: bad=%v raw=%s", bad, raw)
+			}
+			if _, bad := failed["files"]; bad {
+				t.Fatalf("sibling files section unexpectedly unreadable: %v", failed)
+			}
+			if env.Pull == nil || env.Pull.HeadSHA != "abc123" {
+				t.Fatalf("pull payload lost from written row: %+v", env.Pull)
+			}
+			if len(env.Files) != 1 || env.Files[0].Filename != "a.go" {
+				t.Fatalf("stored parseable files section not carried: %+v", env.Files)
+			}
+			if len(env.Checks) != 1 || env.Checks[0].Name != "ci" {
+				t.Fatalf("stored checks section not carried: %+v", env.Checks)
+			}
+			if len(env.Runs) != 1 || !env.RunsKnown {
+				t.Fatalf("stored runs/runs_known sections not carried: runs=%+v known=%v", env.Runs, env.RunsKnown)
+			}
+			if tc.wantNotified && (!env.Notified.Opened || !env.Notified.Merged) {
+				t.Fatalf("stored notified watermark not carried: %+v", env.Notified)
+			}
+		})
+	}
+}
+
+// unreadableNotifiedRow is a PRCacheRecord.Data envelope whose notified
+// section carries a shape this binary cannot decode (a bad last_review_id
+// type): the mark is unreadable-but-present, and a zero-mark local write-
+// through must not erase it (the #908 watermark class: dropping it would
+// risk re-notifying lifecycle events for a terminal merged PR that is never
+// re-polled).
+const unreadableNotifiedRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"notified":{"opened":true,"last_review_id":"x"}}`
+
+// TestUpsertPRCacheUnreadableNotifiedPreserved pins the #908 watermark
+// class: a stored notified section this binary cannot parse is preserved
+// verbatim on a files-less write-through when the local mark is zero,
+// instead of being silently replaced by a zero envelope that would re-open
+// lifecycle re-notification. A local mark that is NOT zero wins per section
+// (the unreadable stored bytes cannot be merged into it).
+func TestUpsertPRCacheUnreadableNotifiedPreserved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Zero local mark: the stored raw mark must survive.
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			Data: []byte(unreadableNotifiedRow),
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var data []byte
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			data = r.Data
+		}
+	}
+	if data == nil {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	env, ok, failed := decodePREnvelopeDetailed(data)
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	raw, bad := failed["notified"]
+	if !bad || string(raw) != `{"opened":true,"last_review_id":"x"}` {
+		t.Fatalf("unreadable notified section not re-emitted verbatim: bad=%v raw=%s", bad, raw)
+	}
+	if env.Notified != (prNotifyMark{}) {
+		t.Fatalf("unreadable notified section must decode to the zero mark, got %+v", env.Notified)
+	}
+	if env.Pull == nil || env.Pull.HeadSHA != "abc123" {
+		t.Fatalf("pull payload lost from written row: %+v", env.Pull)
+	}
+
+	// Non-zero local mark: local parsed data wins per section; the
+	// unreadable stored mark is dropped in favor of the mergeable local one.
+	w.mu.Lock()
+	w.prNotified["o/r#52"] = prNotifyMark{Opened: true}
+	w.mu.Unlock()
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("second upsertPRCacheErr: %v", err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	data = nil
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			data = r.Data
+		}
+	}
+	env, ok, failed = decodePREnvelopeDetailed(data)
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	if _, bad := failed["notified"]; bad {
+		t.Fatalf("local mark must win over the unreadable stored mark: %v", failed)
+	}
+	if !env.Notified.Opened {
+		t.Fatalf("local notified mark not persisted: %+v", env.Notified)
+	}
+}
+
+// shasScopedStoredRow is a stored PRCacheRecord.Data envelope with a
+// parseable pull (oldhead/oldmerge) plus the SHA-scoped sections that must
+// only survive a write-through when the local pull provably agrees on
+// those SHAs.
+const shasScopedStoredRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"oldhead","merge_commit_sha":"oldmerge","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true}`
+
+// noPullStoredRow is shasScopedStoredRow without the pull section: a stored
+// row whose SHA scope cannot be verified against a local pull.
+const noPullStoredRow = `{"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true}`
+
+// TestUpsertPRCacheShasScopedSectionsGate pins the SHA gating on the
+// write-through carry: checks/runs/runs_known are keyed repo#headSHA /
+// repo#mergeSHA everywhere else, so a local envelope carrying a different
+// head/merge SHA (the sweep's fetchPR write-through firing after a push,
+// before fetchCheckRuns repopulates the SHA-keyed maps) must NOT carry the
+// stored row's old-head sections into the written envelope — hydrating
+// replicas would key them under the new head and show stale CI. PR-scoped
+// sections (pull/files/reviews) keep the unconditional carry, and provable
+// SHA equality (or no local pull at all) keeps the carry.
+func TestUpsertPRCacheShasScopedSectionsGate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		row        string
+		localPull  *PullInfo
+		wantCarry  bool
+		wantFiles  bool
+		wantPullSH string
+	}{
+		{
+			name: "pushed head: sha-scoped sections dropped",
+			row:  shasScopedStoredRow,
+			localPull: &PullInfo{
+				Number: 52, Title: "T", State: "open", Merged: true,
+				HeadSHA: "newhead", MergeCommitSHA: "newmerge",
+				MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+			},
+			wantFiles:  true,
+			wantPullSH: "newhead",
+		},
+		{
+			name: "equal shas: sha-scoped sections carried",
+			row:  shasScopedStoredRow,
+			localPull: &PullInfo{
+				Number: 52, Title: "T", State: "open", Merged: true,
+				HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+				MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+			},
+			wantCarry: true, wantFiles: true, wantPullSH: "oldhead",
+		},
+		{
+			name: "no stored pull: shas unverifiable, sections dropped",
+			row:  noPullStoredRow,
+			localPull: &PullInfo{
+				Number: 52, Title: "T", State: "open", Merged: true,
+				HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+				MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+			},
+			wantFiles:  true,
+			wantPullSH: "oldhead",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryBoardCacheStore()
+			w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+			key := "o/r#52"
+			if tc.localPull != nil {
+				w.mu.Lock()
+				w.prData[key] = tc.localPull
+				w.mu.Unlock()
+			}
+			if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+				return state.PRCacheRecord{
+					Repo: "o/r", Forge: boardCacheForge, Number: 52,
+					Data: []byte(tc.row),
+				}
+			}); err != nil {
+				t.Fatalf("seed store row: %v", err)
+			}
+			if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+				t.Fatalf("upsertPRCacheErr: %v", err)
+			}
+			snap, err := store.LoadBoardCache(ctx)
+			if err != nil {
+				t.Fatalf("load board cache: %v", err)
+			}
+			var data []byte
+			for _, r := range snap.PRs {
+				if r.Repo == "o/r" && r.Number == 52 {
+					data = r.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("no PR row for o/r#52 in store")
+			}
+			env, ok, _ := decodePREnvelopeDetailed(data)
+			if !ok {
+				t.Fatal("written row does not decode as an envelope")
+			}
+			if tc.wantPullSH == "" {
+				if env.Pull != nil {
+					t.Fatalf("stored pull should be dropped, got %+v", env.Pull)
+				}
+			} else if env.Pull == nil || env.Pull.HeadSHA != tc.wantPullSH {
+				t.Fatalf("pull section wrong: want head %s, got %+v", tc.wantPullSH, env.Pull)
+			}
+			if tc.wantFiles && (len(env.Files) != 1 || env.Files[0].Filename != "a.go") {
+				t.Fatalf("PR-scoped files section not carried: %+v", env.Files)
+			}
+			if !tc.wantFiles && len(env.Files) != 0 {
+				t.Fatalf("files section unexpectedly present: %+v", env.Files)
+			}
+			if tc.wantCarry {
+				if len(env.Checks) != 1 || env.Checks[0].Name != "ci" {
+					t.Fatalf("sha-equal carry should preserve checks: %+v", env.Checks)
+				}
+				if len(env.Runs) != 1 || !env.RunsKnown {
+					t.Fatalf("sha-equal carry should preserve runs/runs_known: runs=%+v known=%v", env.Runs, env.RunsKnown)
+				}
+			} else {
+				if len(env.Checks) != 0 {
+					t.Fatalf("sha-mismatched carry must drop checks: %+v", env.Checks)
+				}
+				if len(env.Runs) != 0 || env.RunsKnown {
+					t.Fatalf("sha-mismatched carry must drop runs/runs_known: runs=%+v known=%v", env.Runs, env.RunsKnown)
+				}
+			}
+		})
+	}
+}
+
+// TestUpsertPRCachePrDatalessCarriesFlatProjections pins the #909 review
+// follow-up: a write-through for a key this replica holds no local prData
+// for (webhook before first poll, or an aged-out terminal PR) must still
+// carry the stored pull's flat projections (State/Merged/HeadSHA/
+// MergeCommitSHA) onto the written row, under the same row lock as the
+// envelope-section carry. boardUpdatePRRowSQL sets those columns
+// unconditionally, so a prData-less write-through would otherwise blank
+// them until some replica next polls the PR — which may never happen for a
+// terminal PR — and the task backfill (decodeBackfillPR reads rec.Merged
+// for the merged->done status mapping) would import a merged PR as
+// unmerged/in_review. The release projections (ReleaseTag/
+// ReleaseResolved) must NOT be carried: the release-invalidation flush
+// relies on peers applying a resolved=false row as a chip clear (#445).
+func TestUpsertPRCachePrDatalessCarriesFlatProjections(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+	storedPull := &PullInfo{
+		Number: 52, Title: "T", State: "closed", Merged: true,
+		HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+		MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+	}
+	storedData, err := json.Marshal(prCacheEnvelope{Pull: storedPull})
+	if err != nil {
+		t.Fatalf("marshal stored envelope: %v", err)
+	}
+	// Seed the stored row as a peer replica wrote it after polling a
+	// terminal merged PR: populated flat projections, a resolved release
+	// projection, and the pull payload. This replica has NOT applied it
+	// (no prData) and holds no release state either.
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			State: "closed", Merged: true,
+			HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+			ReleaseTag: "v1.2.3", ReleaseResolved: true,
+			Data: storedData,
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var written state.PRCacheRecord
+	found := false
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			written = r
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	if written.State != "closed" || !written.Merged ||
+		written.HeadSHA != "oldhead" || written.MergeCommitSHA != "oldmerge" {
+		t.Fatalf("prData-less write-through blanked flat projections: %+v", written)
+	}
+	if written.ReleaseTag != "" || written.ReleaseResolved {
+		t.Fatalf("release projections must not be carried from the stored row: %+v", written)
+	}
+	env, ok, _ := decodePREnvelopeDetailed(written.Data)
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	if env.Pull == nil || env.Pull.HeadSHA != "oldhead" || !env.Pull.Merged {
+		t.Fatalf("stored pull section not carried: %+v", env.Pull)
 	}
 }

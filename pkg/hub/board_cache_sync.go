@@ -104,9 +104,9 @@ type cachedPullFiles []PullFileDetail
 // fail open during the rollout window and self-heal once the rollout
 // completes and the row is rewritten by a current-version replica. The
 // self-heal is only as safe as the WRITE side: a replica that cannot parse
-// a files section must not erase it from the shared row on write-through
-// (the row-locked mutate callback in upsertPRCacheErr preserves the
-// stored files section for exactly that).
+// a section must not erase it from the shared row on write-through (the
+// row-locked mutate callback in upsertPRCacheErr preserves every stored
+// section the local write is missing, for exactly that).
 func decodePREnvelope(b []byte) (prCacheEnvelope, bool) {
 	env, ok, _ := decodePREnvelopeDetailed(b)
 	return env, ok
@@ -116,7 +116,7 @@ func decodePREnvelope(b []byte) (prCacheEnvelope, bool) {
 // values of the sections whose per-section decode failed, keyed by section
 // name (populated only on the per-section fallback path; nil on the fast
 // path or for a fully undecodable payload). Callers that must not silently
-// drop unreadable-but-present data (the files-section preservation on the
+// drop unreadable-but-present data (the per-section preservation on the
 // write-through side) re-emit the raw value verbatim instead of persisting
 // an envelope without the section.
 func decodePREnvelopeDetailed(b []byte) (prCacheEnvelope, bool, map[string]json.RawMessage) {
@@ -1128,9 +1128,10 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	if b, err := json.Marshal(env); err == nil {
 		rec.Data = b
 	}
-	// Files-section preservation (#906 review): a write-through of this row
-	// must not erase the stored row's files section when this replica holds
-	// no files of its own. The decision lives entirely in the store-side
+	// Per-section preservation (#906 review, generalized for #908): a
+	// write-through of this row must not erase ANY stored envelope section
+	// the local write is missing when this replica holds no data of its own
+	// for it — not just files. The decision lives entirely in the store-side
 	// mutate callback below (the single source of truth under the row lock),
 	// not in watcher state: the stored row is consulted at write time, so a
 	// peer's repair — or unreadable-but-present raw the peer wrote — is
@@ -1165,39 +1166,49 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		current := w.prNotified[key]
 		w.mu.Unlock()
 		merged := current
-		// filesRaw: the stored row's files section carried over onto this
-		// write-through when it carries no files of its own
-		// (len(env.Files)==0) — single source of truth under the row lock
-		// (#906 review). Parseable stored files are re-marshaled; a stored
-		// files section this binary cannot parse is preserved verbatim via
-		// its raw bytes, so an unreadable-but-present payload (possibly
-		// parseable by a newer replica elsewhere) is never erased. Local
-		// parsed files always win when present.
-		var filesRaw json.RawMessage
+		// carry: the stored row's sections this write-through is missing,
+		// re-marshaled (parseable) or re-emitted verbatim (unreadable) —
+		// single source of truth under the row lock (#906 review,
+		// generalized in #908). Local parsed data always wins per section;
+		// missingSections pins the per-section emptiness semantics.
+		var carry map[string]json.RawMessage
 		if existing != nil && len(existing.Data) > 0 {
 			seen, ok, failed := decodePREnvelopeDetailed(existing.Data)
 			if ok {
 				if seen.Notified != (prNotifyMark{}) {
 					storedMark = seen.Notified
 				}
-				if len(env.Files) == 0 {
-					if len(seen.Files) > 0 {
-						if b, err := json.Marshal(seen.Files); err == nil {
-							filesRaw = b
-						}
-					} else if raw, bad := failed["files"]; bad && len(raw) > 0 {
-						filesRaw = raw
-					}
-				}
 				merged = mergeNotifyMark(seen.Notified, current)
+				carry = missingSections(env, merged, seen, failed)
+				// Flat-projection carry (#909 review): when this replica holds
+				// no local prData for the key, rec's flat columns
+				// (State/Merged/HeadSHA/MergeCommitSHA) are zero and
+				// boardUpdatePRRowSQL persists them unconditionally, so a
+				// prData-less write-through (webhook before first poll, aged-
+				// out terminal PR) would blank the columns the task backfill
+				// reads (decodeBackfillPR: rec.Merged -> merged->done status
+				// mapping) until some replica next polls the PR — which may
+				// never happen for a terminal PR. Project the stored pull's
+				// flat fields onto the written row under the same row lock.
+				// ReleaseTag/ReleaseResolved are deliberately NOT projected:
+				// the release-invalidation flush relies on peers applying a
+				// resolved=false row as a chip clear (#445/flushRelease
+				// Invalidation), and they are record columns, not envelope
+				// sections.
+				if env.Pull == nil && seen.Pull != nil {
+					rec.State = seen.Pull.State
+					rec.Merged = seen.Pull.Merged
+					rec.HeadSHA = seen.Pull.HeadSHA
+					rec.MergeCommitSHA = seen.Pull.MergeCommitSHA
+				}
 			}
 		}
-		// withRawFilesSection is a no-op when filesRaw is nil (local files
-		// present, or nothing stored to preserve) or the envelope bytes do
-		// not parse as an object.
+		// withRawSections is a no-op when carry is empty (nothing stored to
+		// preserve, or the local write holds every stored section) or the
+		// envelope bytes do not parse as an object.
 		if merged == env.Notified {
 			out := rec
-			out.Data = withRawFilesSection(rec.Data, filesRaw)
+			out.Data = withRawSections(rec.Data, carry)
 			return out
 		}
 		mergedEnv := env
@@ -1207,7 +1218,7 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 			return rec
 		}
 		out := rec
-		out.Data = withRawFilesSection(b, filesRaw)
+		out.Data = withRawSections(b, carry)
 		return out
 	}); err != nil {
 		return err
@@ -1223,20 +1234,119 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	return nil
 }
 
-// withRawFilesSection re-emits a preserved files section into a marshaled
-// envelope's JSON, so a write-through never drops the only copy of the
-// stored row's files payload (store-side files preservation, #906 review).
-// A no-op when raw is empty, the envelope bytes are empty, or the envelope
-// does not parse as a JSON object (then the envelope is persisted as-is).
-func withRawFilesSection(envData []byte, raw json.RawMessage) []byte {
-	if len(raw) == 0 || len(envData) == 0 {
+// missingSections returns the stored envelope's sections a local write-
+// through is missing, as raw JSON values ready to re-enter the written
+// envelope: a stored section this binary can parse is re-marshaled, one it
+// cannot is recorded verbatim from the decode's failed map (#906 review,
+// generalized in #908 so a peer-written shape in ANY section — reviews,
+// checks, runs, runs_known, notified, pull, not just files — survives a
+// files-less write-through instead of being silently dropped).
+//
+// Emptiness semantics (pinned for #908): a section is preserved exactly
+// when the local envelope's value for it is its zero value (nil slice or
+// pointer, false bool, zero notified mark). In this watcher the per-key
+// caches are additive — filesData/reviewsData/checksData/runsData are only
+// populated by applying fetch or peer-snapshot results, runsFetched is
+// monotonic true, and notified marks merge max-wise — so a zero local
+// section means "this write never had that section", never "this write
+// legitimately clears it". No clearing transition exists today; if one is
+// ever added it must be represented distinguishably (e.g. an explicit
+// tombstone in the envelope) rather than by a zero value. Local parsed
+// data always wins per section: when the local envelope holds a value, the
+// stored section is dropped even if it was unreadable-but-present (the
+// unreadable bytes cannot be merged, and a fresh parsed write may be the
+// only copy of the section in a terminal PR's row).
+//
+// pull preservation matters (#908 evaluation): webhook write-through paths
+// can fire for a key this replica holds no prData for (an event for a PR it
+// never polled or whose card vanished), and without carrying the stored
+// pull that write would drop the only copy of the Pull payload alongside
+// the sections above. On the same prData-less path the caller
+// (upsertPRCacheErr's store mutate callback) also projects the stored
+// pull's flat fields (State/Merged/HeadSHA/MergeCommitSHA) onto the written
+// record, so the row's flat columns are not blanked until the next
+// poll-driven write-through; ReleaseTag/ReleaseResolved are not projected
+// (see the comment there).
+//
+// SHA-scoped sections are gated: checks/runs/runs_known are keyed under
+// the pull's head/merge SHA everywhere else, so they are carried only when
+// the stored and local pulls provably agree on those SHAs (or no local pull
+// exists, in which case attribution follows the carried stored pull). A
+// push between the sweep's fetchPR write-through and fetchCheckRuns would
+// otherwise re-attribute a stored row's old-head CI to the new head on
+// every hydrating replica.
+func missingSections(env prCacheEnvelope, merged prNotifyMark, seen prCacheEnvelope, failed map[string]json.RawMessage) map[string]json.RawMessage {
+	var carry map[string]json.RawMessage
+	stash := func(key string, localEmpty, storedPresent bool, storedValue any) {
+		if !localEmpty {
+			return // local parsed data always wins per section
+		}
+		var raw json.RawMessage
+		if storedPresent {
+			if b, err := json.Marshal(storedValue); err == nil {
+				raw = b
+			}
+		}
+		if raw == nil {
+			if r, bad := failed[key]; bad && len(r) > 0 {
+				raw = r
+			}
+		}
+		if raw != nil {
+			if carry == nil {
+				carry = map[string]json.RawMessage{}
+			}
+			carry[key] = raw
+		}
+	}
+	stash("pull", env.Pull == nil, seen.Pull != nil, seen.Pull)
+	stash("files", len(env.Files) == 0, len(seen.Files) > 0, seen.Files)
+	stash("reviews", len(env.Reviews) == 0, len(seen.Reviews) > 0, seen.Reviews)
+	// checks/runs/runs_known are SHA-scoped everywhere else (checksData is
+	// keyed repo#headSHA, runsData repo#mergeSHA), so carrying them blind
+	// would misattribute a stored row's old-head sections to a freshly
+	// fetched head after a push: the sweep writes through the new head's
+	// pull before fetchCheckRuns repopulates the SHA-keyed maps, and every
+	// hydrating replica would then key the carried old-head sections under
+	// the NEW head. Carry them only when the SHAs are provably equal, or
+	// when no local pull exists (attribution follows the carried pull);
+	// drop them otherwise — including when seen.Pull is absent and env.Pull
+	// is present, since the stored sections' SHA scope is unverifiable.
+	// Pull/files/reviews/notified are PR-scoped and carry unconditionally.
+	carrySHAs := env.Pull == nil || (seen.Pull != nil &&
+		env.Pull.HeadSHA == seen.Pull.HeadSHA &&
+		env.Pull.MergeCommitSHA == seen.Pull.MergeCommitSHA)
+	if carrySHAs {
+		stash("checks", len(env.Checks) == 0, len(seen.Checks) > 0, seen.Checks)
+		stash("runs", len(env.Runs) == 0, len(seen.Runs) > 0, seen.Runs)
+		stash("runs_known", !env.RunsKnown, seen.RunsKnown, seen.RunsKnown)
+	}
+	// notified: the write-through's effective watermark is the max-wise
+	// merge above, so a parseable stored mark already lands in the written
+	// envelope with no carry; the stash only closes the unreadable-mark
+	// hole (raw bytes that cannot be merged), where dropping them would
+	// risk re-notifying lifecycle events for a terminal, never-re-polled PR.
+	stash("notified", merged == (prNotifyMark{}), seen.Notified != (prNotifyMark{}), seen.Notified)
+	return carry
+}
+
+// withRawSections re-emits carried sections into a marshaled envelope's
+// JSON, so a write-through never drops the only copy of a stored section's
+// payload (store-side per-section preservation, #906 review / #908).
+// A no-op when carry is empty, the envelope bytes are empty, or the
+// envelope does not parse as a JSON object (then the envelope is persisted
+// as-is).
+func withRawSections(envData []byte, carry map[string]json.RawMessage) []byte {
+	if len(carry) == 0 || len(envData) == 0 {
 		return envData
 	}
 	var sections map[string]json.RawMessage
 	if json.Unmarshal(envData, &sections) != nil {
 		return envData
 	}
-	sections["files"] = raw
+	for k, v := range carry {
+		sections[k] = v
+	}
 	if b, err := json.Marshal(sections); err == nil {
 		return b
 	}
