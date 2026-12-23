@@ -231,9 +231,11 @@ func TestAdminUsersCRUD(t *testing.T) {
 }
 
 // TestAdminUsersSelfAndBootstrapGuards pins the lockout guards: an admin
-// cannot delete or demote themselves, and cannot delete or demote a
-// bootstrap admin — while ordinary admins on non-bootstrap accounts and a
-// bootstrap *member* (not an admin floor) stay manageable.
+// cannot delete or demote themselves, and no bootstrap-seeded user (admin
+// or member) can be deleted or demoted — deletion is refused because
+// UpsertBootstrapUsers would re-insert the row from auth.allowedUsers on
+// the next hub restart. Ordinary admins on non-bootstrap accounts stay
+// fully manageable.
 func TestAdminUsersSelfAndBootstrapGuards(t *testing.T) {
 	t.Parallel()
 	srv, users := newRoleTestServer(t)
@@ -290,23 +292,29 @@ func TestAdminUsersSelfAndBootstrapGuards(t *testing.T) {
 	if rec := doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+erin.ID, "alice", ""); rec.Code != http.StatusOK {
 		t.Fatalf("non-bootstrap member delete status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
-	// A bootstrap *member* (not an admin floor) is removable — but first:
-	// promoting it to admin is refused, because the demote/delete guards
-	// key off AddedBy provenance and the promoted row would become
-	// permanently irremovable with no in-product path back.
+	// A bootstrap *member* is not deletable either: UpsertBootstrapUsers
+	// re-seeds it from auth.allowedUsers on every hub startup, so a
+	// database-side removal would silently resurrect on the next restart.
 	bob, err := users.LookupByGitHub(context.Background(), "bob")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+bob.ID, "alice", `{"role":"admin"}`)
+	rec := doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+bob.ID, "alice", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bootstrap member delete status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "bootstrap") {
+		t.Fatalf("bootstrap member delete error = %s, want a bootstrap-specific message", rec.Body.String())
+	}
+	// Promoting it to admin is likewise refused: the guards key off AddedBy
+	// provenance and the demote/delete guards would see an admin-class row.
+	rec = doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+bob.ID, "alice", `{"role":"admin"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("bootstrap member promotion status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "bootstrap") {
-		t.Fatalf("bootstrap member promotion error = %s, want a bootstrap-specific message", rec.Body.String())
-	}
-	if rec := doAdminUsers(t, h, http.MethodDelete, "/api/admin/users/"+bob.ID, "alice", ""); rec.Code != http.StatusOK {
-		t.Fatalf("bootstrap member delete status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	// Verify the row survived the refused DELETE.
+	if _, err := users.GetUser(context.Background(), bob.ID); err != nil {
+		t.Fatalf("bootstrap member vanished after refused delete: %v", err)
 	}
 	srv.WaitProvisions()
 }

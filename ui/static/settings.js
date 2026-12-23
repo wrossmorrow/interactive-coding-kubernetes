@@ -88,8 +88,9 @@ function renderProfileCard(root, me) {
 
 // Users card (admin-only): the runtime collaborator registry behind
 // /api/admin/users with inline Add / Edit Role / Link Slack / Remove
-// controls. The hub-side guards (self + bootstrap-admin lockout) answer
-// 403 and surface here as an inline error line.
+// controls. The hub-side guards (self + bootstrap-seeded lockout: startup
+// re-seeding would resurrect deleted rows) answer 403 and surface here as
+// an inline error line.
 function renderAdminUsersCard(root) {
   const card = settingsCard("Users");
   const status = el("div", "settings-users-status dim");

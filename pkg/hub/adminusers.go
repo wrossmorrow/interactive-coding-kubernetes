@@ -18,12 +18,15 @@ import (
 // returns tokens or secrets — User rows carry identity fields only.
 //
 // Guards (design note docs/notes/users-and-settings.md): an admin cannot
-// delete or demote themselves, and cannot delete or demote a bootstrap
-// admin (AddedBy == "bootstrap"), so no operator path can lock the hub out.
-// Promoting a bootstrap-provenance *member* to admin is likewise refused:
-// the demote/delete guards key off AddedBy alone, so such a promotion would
-// silently move the row into the permanently protected class with no
-// in-product path back.
+// delete or demote themselves, and no admin can delete a bootstrap-seeded
+// user of any role (AddedBy == "bootstrap"): UpsertBootstrapUsers
+// re-inserts rows absent from auth.allowedUsers / --slack-user-map on every
+// hub startup, so a database-side removal would silently resurrect on the
+// next restart — bootstrap users must be removed from the Helm/startup auth
+// flags instead. Demoting a bootstrap admin and promoting a bootstrap
+// member are likewise refused, since the guards key off AddedBy alone and
+// such edits would move rows between the protected and manageable classes
+// with no in-product path back.
 
 // requireUserAdmin answers 403 unless a UserStore is configured and the
 // request's context UserRole (issue #870) is admin. Unlike requireAdmin
@@ -241,7 +244,10 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAdminDeleteUser serves DELETE /api/admin/users/{id}: revokes a
-// collaborator. The caller and bootstrap admins cannot be deleted.
+// collaborator. The caller and any bootstrap-seeded user (AddedBy ==
+// "bootstrap", of any role) cannot be deleted: startup re-seeding would
+// resurrect the row on the next hub restart, so bootstrap users must be
+// removed from the Helm/startup auth flags instead.
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireUserAdmin(w, r)
 	if !ok {
@@ -262,8 +268,8 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot delete your own account"})
 		return
 	}
-	if target.AddedBy == "bootstrap" && target.Role == state.UserRoleAdmin {
-		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot remove a bootstrap admin"})
+	if target.AddedBy == "bootstrap" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot remove a bootstrap-seeded user: bootstrap entries are re-seeded from the Helm/startup auth flags on restart, so remove them there instead"})
 		return
 	}
 	if err := s.users.DeleteUser(r.Context(), id); err != nil {
