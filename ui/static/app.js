@@ -1469,7 +1469,18 @@ function updateTbMenuDot() {
 function hookUtilityChipPaints() {
   for (const name of ["paintEgressHeader", "k8sEventsPaintChip"]) {
     const fn = globalThis[name];
-    if (typeof fn === "function" && !fn.__tbMenuHooked) {
+    // Issue #885: the hook used to no-op silently if a paint function was
+    // renamed, scoped (e.g. a module/const declaration), or the zero-build
+    // scripts ever got wrapped in a scope — quietly killing the trigger dot
+    // signal. Warn loudly so the regression surfaces in the console, and
+    // ui/app.test.mjs asserts both functions are wrapped after boot so a
+    // future rename fails CI instead.
+    if (typeof fn !== "function") {
+      console.warn(`hookUtilityChipPaints: globalThis.${name} is not a function; #tb-menu trigger dot will not track it`);
+      continue;
+    }
+    if (fn.__tbMenuHooked) continue;
+    try {
       const wrapped = function (...args) {
         const r = fn.apply(this, args);
         updateTbMenuDot();
@@ -1477,6 +1488,10 @@ function hookUtilityChipPaints() {
       };
       wrapped.__tbMenuHooked = true;
       globalThis[name] = wrapped;
+    } catch (err) {
+      // A non-configurable binding (e.g. a future scope wrapper) throws on
+      // reassignment — surface that instead of silently shipping the dot dead.
+      console.warn(`hookUtilityChipPaints: failed to wrap globalThis.${name}: ${err}`);
     }
   }
   // Sync the dot with the chips' current state now, not only on the next
