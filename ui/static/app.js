@@ -1169,6 +1169,15 @@ function setView(view, opts = {}) {
     hideMetricsChip();
     hideMetricsPopover();
     loadMetrics();
+  } else if (next === VIEWS.SETTINGS) {
+    // Settings is a viewless pane (no transcript, no session chrome): like
+    // metrics it must stop session polling — and, critically, it must NOT fall
+    // through to the !H.currentId restore or the H.currentId metrics-resume
+    // branches below, which would reselect a session and rewrite the hash out
+    // from under #settings (issue #877 review).
+    stopMetricsPolling();
+    hideMetricsChip();
+    hideMetricsPopover();
   } else if (!H.currentId && H.sessions.size > 0) {
     // Factory boot skips session restore; re-establish it on the way back to
     // the sessions view so the UI matches the URL. (With zero sessions the
@@ -2920,5 +2929,10 @@ async function boot() {
     await loadMetrics();
     return;
   }
+  // Settings boot never restores a session: with at least one session present
+  // restoreInitialSession() would selectSession() the first one and rewrite
+  // the hash to "s/<id>", whose hashchange would eject the user from #settings
+  // (issue #877 review).
+  if (currentView() === VIEWS.SETTINGS) return;
   await restoreInitialSession();
 }

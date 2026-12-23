@@ -78,6 +78,10 @@ function renderProfileCard(root, me) {
     cb.onchange = () => {
       document.body.classList.toggle(cls, cb.checked);
       store.set(cls, cb.checked);
+      // Keep the footer's thinking/tools labels in sync with the checkbox the
+      // moment it flips (the footer chip text is only repainted by
+      // paintFooter()).
+      if (typeof paintFooter === "function") paintFooter();
     };
     lb.append(cb, settingsGap(), el("span", "", label));
     prefs.append(lb);

@@ -14860,10 +14860,12 @@ test("#settings users card: inline Add, Edit Role, and Remove drive /api/admin/u
     return { ok: true, json: async () => ({}) };
   };
 
-  // Re-render the card against the mutable store (leaving + re-entering the view).
-  env.element("#view-sessions").click();
-  await drainMicrotasks();
-  env.element("#view-settings").click();
+  // Re-render the card against the mutable store. #settings boot no longer
+  // selects a session (issue #877 review), so leave-and-re-enter via
+  // #view-sessions is off the table (that click now chains into
+  // restoreInitialSession(), which this narrowed fetch cannot serve):
+  // re-render in place instead.
+  await env.context.renderSettings();
   await waitFor(() => settingsTexts(view).includes("Bob"), { what: "users re-render" });
 
   // Add: fill the inline form and submit.
@@ -14929,9 +14931,7 @@ test("#settings users card: network-level failures fail soft with a status line"
     if (url === "/api/me") return { ok: true, json: async () => ({ user: "alice", role: "admin" }) };
     throw new Error("network down");
   };
-  env.element("#view-sessions").click();
-  await drainMicrotasks();
-  env.element("#view-settings").click();
+  await env.context.renderSettings();
   await waitFor(() => settingsTexts(view).includes("failed to load users"), { what: "load-failure status line" });
 
   // GET works again but the mutation rejects: per-action error surfaces
@@ -14941,9 +14941,7 @@ test("#settings users card: network-level failures fail soft with a status line"
     if ((opts.method || "GET") === "GET") return { ok: true, json: async () => ({ success: true, users: usersSeed }) };
     throw new Error("network down");
   };
-  env.element("#view-sessions").click();
-  await drainMicrotasks();
-  env.element("#view-settings").click();
+  await env.context.renderSettings();
   await waitFor(() => settingsByClass(view, "settings-users-table").length > 0, { what: "users table re-render" });
   let removeBtn = null;
   settingsWalk(view, (n) => { if (!removeBtn && n.tagName === "BUTTON" && n._text === "Remove") removeBtn = n; });
@@ -14979,4 +14977,44 @@ test("#settings display prefs persist to localStorage (theme + transcript defaul
   boxes[0].onchange({ target: boxes[0] });
   assert.equal(env.storage.get("piworkbench.show-thinking"), "true", "show-thinking persisted");
   assert.ok(env.document.body.classList.contains("show-thinking"), "body class follows the toggle");
+  // The footer labels must stay in sync with the checkbox (the earlier
+  // settings boot tests leave show-thinking flipped: undo it here so the
+  // assertion below starts from a known body state).
+  boxes[0].checked = false;
+  boxes[0].onchange({ target: boxes[0] });
+  assert.equal(env.element("#f-view-thinking").textContent, "thinking: hidden", "footer label follows the checkbox");
+});
+
+test("#settings boot with sessions present never restores a session (issue #877 review)", async () => {
+  // The harness /api/sessions list carries one session by default, so this
+  // exercises the with-sessions boot path that previously fell through to
+  // restoreInitialSession() and rewrote the hash to "s/<id>".
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "member" },
+  });
+  assert.equal(env.location.hash, "#settings", "booting on #settings keeps the #settings hash");
+  // The readOnly applyView branch blanks the topbar title; selecting a
+  // session would repaint it with the session name.
+  assert.equal(env.element("#tb-title").textContent, "", "no session is selected on #settings boot");
+  assert.ok(!env.calls.some((c) => c.url.includes("/transcript")), "no transcript fetch: selectSession never ran");
+
+  // A real-browser hashchange must not eject from #settings (the bounce the
+  // session-resume fall-through used to trigger via location.hash writes).
+  env.fireHashChange();
+  await drainMicrotasks();
+  assert.equal(env.location.hash, "#settings", "hashchange keeps the #settings hash");
+  assert.equal(env.element("#view-settings").classList.contains("active"), true, "settings pill is still active");
+  assert.equal(env.element("#settings-view").hidden, false, "#settings-view is still shown");
+
+  // Switching to Settings while H.currentId is still null (here via metrics,
+  // which also skips session restore) must land in #settings without the
+  // !H.currentId restore fall-through reselecting a session.
+  env.element("#view-metrics").click();
+  await drainMicrotasks();
+  env.element("#view-settings").click();
+  await drainMicrotasks();
+  assert.equal(env.location.hash, "settings", "clicking Settings with no session selected keeps #settings");
+  assert.equal(env.element("#tb-title").textContent, "", "Settings entry selects no session");
+  assert.equal(env.element("#view-settings").classList.contains("active"), true, "settings pill is active after the click");
 });
