@@ -129,14 +129,27 @@ type rootSummary struct {
 	// old (ch, ts) must migrate to the new key instead of being orphaned.
 	canonical  map[string]string
 	canonOrder []string // session ids, insertion order (eviction, canonical cap)
+
+	// superseded maps a canonical bucket key that a stale-thread re-root
+	// migrated away from to the key that superseded it (issue #893 review,
+	// second finding): a fork-lineage member whose own ThreadStore row was
+	// NOT re-Put by the re-root still resolves to the dead (ch, ts), and
+	// would re-seed a zombie bucket under the dead key instead of joining
+	// the live one — canonicalRootKey follows the recorded chain so the
+	// un-migrated sibling's events land on the re-rooted root. Same
+	// eviction cap as canonical; a dropped entry only forfeits one redirect,
+	// which the next drift detection (or the restart rehydrate) rebuilds.
+	superseded map[string]string
+	supOrder   []string // superseded keys, insertion order (eviction, superseded cap)
 }
 
 func newRootSummary() *rootSummary {
 	return &rootSummary{
-		sessions:  map[string]*plannerRoot{},
-		byIssue:   map[string]*rootBullet{},
-		bySolve:   map[string]*rootBullet{},
-		canonical: map[string]string{},
+		sessions:   map[string]*plannerRoot{},
+		byIssue:    map[string]*rootBullet{},
+		bySolve:    map[string]*rootBullet{},
+		canonical:  map[string]string{},
+		superseded: map[string]string{},
 	}
 }
 
@@ -268,6 +281,16 @@ func (s *rootSummary) mergeKey(fromKey, toKey string) {
 		for _, b := range from.bullets {
 			b.owner = toKey
 		}
+		// The rename moved the bucket to a DIFFERENT key, and any body
+		// previously pushed via chat.update landed on the old key's root
+		// (the dead (ch, ts) for a stale-thread re-root migration). Reset
+		// rendered so the re-keyed root always re-renders: without the
+		// reset, a migrating event that changes no content (a no-op repeat)
+		// would compare equal and push nothing, leaving the freshly
+		// re-rooted root without a summary body until some later
+		// content-changing event (review on #893). One redundant identical
+		// chat.update for the same-root raw->canonical rename is harmless.
+		from.rendered = ""
 		s.sessions[toKey] = from
 		return
 	}
@@ -506,6 +529,53 @@ func (s *rootSummary) recordCanonical(sessionID, key string) (prev string, drift
 	return prev, drifted
 }
 
+// recordSuperseded notes that the canonical bucket key prevKey was
+// migrated to key by a stale-thread re-root (issue #893 review): any
+// session whose own ThreadStore row was not re-Put still resolves to
+// prevKey and must be redirected to key instead of re-seeding a zombie
+// bucket under the dead root. Bounded like canonical (oldest entry dropped
+// on overflow).
+func (s *rootSummary) recordSuperseded(prevKey, key string) {
+	if prevKey == "" || key == "" || prevKey == key {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, seen := s.superseded[prevKey]; !seen {
+		s.supOrder = append(s.supOrder, prevKey)
+		for len(s.supOrder) > maxRootSummaries {
+			drop := s.supOrder[0]
+			s.supOrder = s.supOrder[1:]
+			delete(s.superseded, drop)
+		}
+	}
+	s.superseded[prevKey] = key
+}
+
+// resolveCanonical follows the superseded chain from key to the bucket key
+// that currently owns the lineage's root (issue #893 review): a fork-
+// lineage member whose own mapping row was not re-Put by a stale-thread
+// re-root still resolves to the dead (ch, ts); the drift detection that
+// recorded the migration moved the shared bucket elsewhere, so the
+// un-migrated sibling must join the live key rather than re-seeding under
+// the dead one. Returns key unchanged when no migration was recorded (or
+// on a cycle); the chain is bounded by the recorded entries and the seen
+// set.
+func (s *rootSummary) resolveCanonical(key string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[string]bool{key: true}
+	for len(seen) <= len(s.superseded) {
+		next, ok := s.superseded[key]
+		if !ok || next == "" || seen[next] {
+			return key
+		}
+		seen[next] = true
+		key = next
+	}
+	return key
+}
+
 // evictOldest drops the oldest tracked planner session and its bullet
 // index entries. Caller holds s.mu.
 func (s *rootSummary) evictOldest() {
@@ -641,14 +711,33 @@ func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) strin
 	}
 	if ch, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err == nil && ok && ts != "" {
 		if key := threadRootKey(ch, ts); key != sessionID {
-			n.summaries.mergeKey(sessionID, key)
-			if prev, drifted := n.summaries.recordCanonical(sessionID, key); drifted {
-				// The mapping's (ch, ts) flipped since this session's last
-				// canonical key (stale-thread re-root): migrate the bucket
-				// accumulated under the old key instead of orphaning it.
-				n.summaries.mergeKey(prev, key)
+			// Superseded redirect (issue #893 review): a stale-thread
+			// re-root re-Puts only the re-rooting session's mapping row,
+			// so fork siblings still resolve to the dead (ch, ts) while
+			// the shared bucket already migrated to the live key. Follow
+			// the recorded chain so the un-migrated sibling joins the
+			// live bucket instead of re-seeding a zombie under the dead
+			// root (whose chat.update always fails stale). Residual
+			// limitation: if the sibling later re-roots on its own alert
+			// it lands on a third ts, and only the buckets the drift
+			// migration moves rejoin — without a ts-stable lineage
+			// identifier the roots can still split.
+			if live := n.summaries.resolveCanonical(key); live != key {
+				key = live
 			}
-			return key
+			if key != sessionID {
+				n.summaries.mergeKey(sessionID, key)
+				if prev, drifted := n.summaries.recordCanonical(sessionID, key); drifted {
+					// The mapping's (ch, ts) flipped since this session's
+					// last canonical key (stale-thread re-root): migrate the
+					// bucket accumulated under the old key instead of
+					// orphaning it, and record the supersession so the
+					// un-migrated lineage siblings redirect here too.
+					n.summaries.mergeKey(prev, key)
+					n.summaries.recordSuperseded(prev, key)
+				}
+				return key
+			}
 		}
 	}
 	return sessionID
@@ -836,6 +925,14 @@ func (n *Notifier) updateRoot(ctx context.Context, key string) {
 			// the canonical one so a fork can never chat.update over the
 			// shared root's header and prior bullets (e.g. after a
 			// transient lookup error skipped canonicalization upstream).
+			// A dead canonical key redirected by a stale-thread re-root
+			// resolves to the live one so the guard never revives a
+			// zombie push (issue #893 review).
+			if live := n.summaries.resolveCanonical(canonical); live != canonical {
+				if c2, t2, ok := splitThreadRootKey(live); ok {
+					canonical, ch, ts = live, c2, t2
+				}
+			}
 			n.summaries.mergeKey(key, canonical)
 			key = canonical
 			if text, changed = n.summaries.render(key); !changed {

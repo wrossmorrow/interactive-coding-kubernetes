@@ -1661,3 +1661,160 @@ func TestRootSummaryStaleRerootMigratesCanonicalBucket(t *testing.T) {
 		t.Errorf("keys = %v, want the single re-rooted canonical key", keys)
 	}
 }
+
+// waitForUpdateAtTS blocks until some recorded request body to path has ts
+// want and its text contains wantSub; returns the newest matching text.
+func waitForUpdateAtTS(t *testing.T, s *slackStub, path, want, wantSub string) string {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		s.mu.Lock()
+		var got string
+		found := false
+		for i, p := range s.paths {
+			if p != path {
+				continue
+			}
+			if ts, _ := s.bodies[i]["ts"].(string); ts != want {
+				continue
+			}
+			if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, wantSub) {
+				got, found = text, true
+			}
+		}
+		s.mu.Unlock()
+		if found {
+			return got
+		}
+		select {
+		case <-s.arrived:
+		case <-deadline:
+			t.Fatalf("timed out waiting for a request to %s at ts %q containing %q", path, want, wantSub)
+		}
+	}
+}
+
+// expectNoUpdateWithText fails if any recorded request body to path has ts
+// want and its text contains wantSub (a zombie push to a dead root).
+func expectNoUpdateWithText(t *testing.T, s *slackStub, path, want, wantSub string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.paths {
+		if p != path {
+			continue
+		}
+		if ts, _ := s.bodies[i]["ts"].(string); ts != want {
+			continue
+		}
+		if text, _ := s.bodies[i]["text"].(string); strings.Contains(text, wantSub) {
+			t.Fatalf("unexpected request to %s at ts %q containing %q: %v", path, want, wantSub, s.bodies[i])
+		}
+	}
+}
+
+// TestRootSummaryStaleRerootNoopRepeatRepublishesBody: the bucket rename
+// on a stale-thread re-root moves state to a DIFFERENT Slack root message,
+// so the preserved "rendered" body (last pushed to the dead root) must be
+// reset — otherwise a migrating event that changes no content (an identical
+// issue_created repeat) compares equal, pushes nothing, and the freshly
+// re-rooted root never receives a summary body (review on #893).
+func TestRootSummaryStaleRerootNoopRepeatRepublishesBody(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#5>")
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+
+	// Stale-thread re-root: the mapping flips to a fresh ts.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// An identical repeat of issue #6 changes no content: only the bucket
+	// key moves (dead ts1 -> ts9). The re-rooted root must still receive
+	// the full body via a re-render, not a text==rendered no-op.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#6>")
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("no-op repeat re-push at the re-rooted ts %q missing %q", text, want)
+		}
+	}
+}
+
+// TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot: a stale-thread
+// re-root re-Puts only the re-rooting session's ThreadStore row, so a fork
+// sibling still resolves to the dead (ch, ts). Its next event must follow
+// the recorded supersession into the migrated live bucket instead of
+// re-seeding a zombie bucket under the dead key whose chat.update always
+// fails stale (review on #893).
+func TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Planner and fork share one /plan root (the fork inherits the
+	// mapping, issue #780); both bullets accumulate in the one bucket.
+	for _, key := range []string{"pl-1", "fork-1"} {
+		if err := threads.Put(ctx, key, "C1", tsAt(1), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(6, "Sixth", "fork-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+
+	// Stale-thread re-root: only pl-1's mapping row is re-Put.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(7, "Seventh", "pl-1", false, false)})
+	waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#7>")
+
+	// fork-1's own row still points at the dead ts: its next event must
+	// join the live re-rooted bucket rather than re-seeding a zombie under
+	// the dead key.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(8, "Eighth", "fork-1", false, false)})
+	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#8>")
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+		"\u2022 <https://github.com/o/r/issues/7|#7> \u2014 Seventh",
+		"\u2022 <https://github.com/o/r/issues/8|#8> \u2014 Eighth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("fork sibling's post-reroot update at the live ts %q missing %q", text, want)
+		}
+	}
+	// No zombie push ever targeted the dead root with the sibling's bullet.
+	expectNoUpdateWithText(t, stub, rootChatUpdatePath, tsAt(1), "#8>")
+	// Exactly one bucket, under the live re-rooted key.
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single live re-rooted canonical key", keys)
+	}
+}
