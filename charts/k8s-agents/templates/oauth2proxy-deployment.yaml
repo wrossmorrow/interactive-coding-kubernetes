@@ -133,11 +133,13 @@ spec:
                    Authorization callback URLs. --cookie-secure pairs with
                    the origin scheme: only an https:// publicUrl can carry
                    the Secure cookie; http (or empty) leaves the proxy's
-                   own default. */}}
+                   own default. The scheme match is case-insensitive to
+                   mirror the hub's url.Parse normalization; the
+                   --redirect-url value keeps the operator's spelling. */}}
             {{- $pub := .Values.publicUrl | default "" | trim | trimSuffix "/" }}
             {{- if $pub }}
             - --redirect-url={{ $pub }}/oauth2/callback
-            {{- if hasPrefix "https://" $pub }}
+            {{- if hasPrefix "https://" (lower $pub) }}
             - --cookie-secure=true
             {{- end }}
             {{- end }}

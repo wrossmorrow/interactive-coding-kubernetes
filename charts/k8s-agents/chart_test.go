@@ -3381,6 +3381,23 @@ publicUrl: https://agents.example.com/
 	if strings.Contains(dep, "//oauth2/callback") {
 		t.Errorf("double slash leaked into --redirect-url, got:\n%s", dep)
 	}
+	// Uppercase scheme: the hub normalizes with url.Parse (lowercased
+	// scheme), so the secure-cookie check must be case-insensitive; the
+	// redirect-url keeps the operator's spelling.
+	out = renderChartValues(t, `
+oauth2Proxy:
+  enabled: true
+  existingSecret: creds
+  githubOrg: acme
+publicUrl: HTTPS://agents.example.com
+`)
+	dep = ingestorDoc(t, out, "Deployment", "name: session-hub-oauth2-proxy\n")
+	if !strings.Contains(dep, "--redirect-url=HTTPS://agents.example.com/oauth2/callback") {
+		t.Errorf("expected --redirect-url preserving original scheme casing, got:\n%s", dep)
+	}
+	if !strings.Contains(dep, "--cookie-secure=true") {
+		t.Errorf("uppercase-scheme https publicUrl must still force --cookie-secure, got:\n%s", dep)
+	}
 	// http publicUrl: redirect URL follows the origin, but no --cookie-secure
 	// (the Secure cookie would be dropped on http); proxy default stands.
 	out = renderChartValues(t, `
