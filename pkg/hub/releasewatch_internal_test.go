@@ -276,34 +276,77 @@ func TestReleaseWatchQuiescenceDefersSettle(t *testing.T) {
 }
 
 // TestReleaseWatchAtMostOncePerRepoTag: a second arming for the same
-// (repo, tag) is ignored, and a duplicate settle signal for an already
-// delivered watch delivers nothing.
+// (repo, tag) is ignored WHILE the watch is running, a duplicate settle
+// signal for an already delivered watch delivers nothing (w.deliverd is the
+// per-watch guard), and the finished watch prunes its registry entry (issue
+// #858 review: the entry used to leak and silently block re-cuttings).
 func TestReleaseWatchAtMostOncePerRepoTag(t *testing.T) {
 	t.Parallel()
 	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
 	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
 
 	cut := armReleaseWatchForCut(t, srv)
-	// The duplicate arming must be a no-op (registry dedup on repo+tag).
+	// Capture the armed watch, then assert the duplicate arming is a no-op
+	// while it is running (registry dedup on repo+tag, same pointer).
+	srv.releaseWatchMu.Lock()
+	w := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	srv.releaseWatchMu.Unlock()
+	if w == nil {
+		t.Fatal("release watch registry lost the armed watch")
+	}
 	srv.armReleaseWatch(releaseWatchRepo, releaseWatchTag, releaseWatchSession, cut)
-	if n := len(srv.releaseWatches); n != 1 {
-		t.Fatalf("armed watches = %d, want 1 (duplicate (repo, tag) arming must be ignored)", n)
+	srv.releaseWatchMu.Lock()
+	still := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	n := len(srv.releaseWatches)
+	srv.releaseWatchMu.Unlock()
+	if still != w || n != 1 {
+		t.Fatalf("duplicate (repo, tag) arming while active must be ignored (entry = armed watch: %v, len = %d)", still == w, n)
 	}
 	waitReleaseWatches(t, srv)
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want exactly 1 after the first settle", n)
 	}
 
-	// A duplicate settle signal for the same watch is refused too.
-	w := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
-	if w == nil {
-		t.Fatal("release watch registry lost the armed watch")
+	// The finished watch pruned its registry entry (no leak, and a re-cut
+	// of the tag can arm afresh).
+	srv.releaseWatchMu.Lock()
+	pruned := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	srv.releaseWatchMu.Unlock()
+	if pruned != nil {
+		t.Fatal("finished watch must prune its registry entry")
 	}
+
+	// A duplicate settle signal for the same (captured) watch is refused
+	// too: w.deliverd is the per-arming at-most-once guard.
 	if delivered := srv.deliverReleaseWatch(context.Background(), w, releaseWatchOutcomeSettled); delivered {
 		t.Fatal("deliverReleaseWatch reported a delivery for an already-delivered watch")
 	}
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want still exactly 1 after the duplicate signal", n)
+	}
+}
+
+// TestReleaseWatchRecutRearmsAfterCompletion: after a watch completes, a
+// re-cut of the same tag arms a FRESH watch that delivers again (issue #858
+// review): re-cutting a tag after a failed/incomplete release must not be
+// silently ignored for the hub process lifetime.
+func TestReleaseWatchRecutRearmsAfterCompletion(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+
+	// First cut: empty ledger, so it reaches TIMEOUT at the budget.
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 from the first watch", n)
+	}
+
+	// The re-cut arms a fresh watch (the pruned registry entry no longer
+	// dedups it away) and delivers its own verdict.
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want 2 (a re-cut after the first watch completed must arm a fresh watch)", n)
 	}
 }
 
@@ -701,6 +744,51 @@ func TestReleaseWatchStoreFailureStillTimesOut(t *testing.T) {
 
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want 1 TIMEOUT delivery under a permanently failing store read", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// blockingJobStore blocks every ledger read until the read context is cut
+// off, simulating a stalled store read (an unreachable Postgres, a wedged
+// GCS call) that ignores anything but its context deadline.
+type blockingJobStore struct {
+	state.JobStore
+}
+
+func (blockingJobStore) ListJobsByRepoKinds(ctx context.Context, repo string, kinds []state.JobKind, since time.Time, limit int) ([]state.Job, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestReleaseWatchStalledStoreReadIsCutOffByReadTimeout: a store read that
+// blocks forever must be cut off by the watcher's bounded read context
+// (issue #858 review): unbounded context.Background() reads used to let a
+// stalled store pin the watcher goroutine (and releaseWatchWG) indefinitely
+// past the timeout budget. The watch must still reach TIMEOUT quickly.
+func TestReleaseWatchStalledStoreReadIsCutOffByReadTimeout(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.jobs = blockingJobStore{}
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   time.Millisecond,
+		quiet:   time.Millisecond,
+		timeout: 20 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+
+	start := time.Now()
+	armReleaseWatchForCut(t, srv)
+	// waitReleaseWatches fails the test at 20s if the watcher wedged; the
+	// bounded read context must cut the stalled read off long before that.
+	waitReleaseWatches(t, srv)
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("watcher took %v; the stalled store read must be cut off by the bounded read context", elapsed)
+	}
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 TIMEOUT delivery after the stalled read is cut off", n)
 	}
 	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeTimeout) {
 		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
