@@ -1404,3 +1404,164 @@ func TestMergeHubMetadataPreservesWaveWrapUpAt(t *testing.T) {
 		t.Fatalf("WaveWrapUpAt = %q after merge, want %q preserved", incoming.WaveWrapUpAt, existing.WaveWrapUpAt)
 	}
 }
+
+// TestWaveWrapStampStaleTable pins the waveStampIsStale predicate directly
+// (issue #867): a stamp is stale when any wave task postdates it; an empty
+// stamp is never stale and an unparseable stamp always is.
+func TestWaveWrapStampStaleTable(t *testing.T) {
+	t.Parallel()
+	const stamp = "2026-01-01T12:00:00Z"
+	before := state.Task{CreatedAt: time.Date(2026, 1, 1, 11, 59, 59, 0, time.UTC)}
+	at := state.Task{CreatedAt: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	after := state.Task{CreatedAt: time.Date(2026, 1, 1, 12, 0, 1, 0, time.UTC)}
+	zero := state.Task{}
+	cases := []struct {
+		name  string
+		stamp string
+		tasks []state.Task
+		want  bool
+	}{
+		{"empty stamp never stale", "", []state.Task{after}, false},
+		{"blank stamp never stale", "  ", []state.Task{after}, false},
+		{"no tasks", stamp, nil, false},
+		{"all tasks predate stamp", stamp, []state.Task{before, at}, false},
+		{"zero CreatedAt never stale", stamp, []state.Task{zero}, false},
+		{"one task postdates stamp", stamp, []state.Task{before, after}, true},
+		{"unparseable stamp is stale", "not-a-timestamp", []state.Task{before}, true},
+	}
+	for _, c := range cases {
+		if got := waveStampIsStale(c.stamp, c.tasks); got != c.want {
+			t.Errorf("waveStampIsStale(%q, %d tasks) = %v, want %v", c.name, len(c.tasks), got, c.want)
+		}
+	}
+}
+
+// seedWaveTaskAfter stamps a wave-2 task committed at `createdAt` (pinned
+// so the test can place it after an RFC3339-second-resolution stamp) with
+// an ExternalRef on issue `number` of o/r.
+func seedWaveTaskAfter(t *testing.T, tasks *state.MemoryTaskStore, id string, number int, createdAt time.Time) {
+	t.Helper()
+	if err := tasks.CreateTask(context.Background(), &state.Task{
+		ID:               id,
+		Repo:             "o/r",
+		Title:            "Task " + id,
+		Body:             "body",
+		Status:           state.TaskStatusSolving,
+		PlannerSessionID: "sess-wave",
+		ExternalRef: &state.TaskExternalRef{
+			Provider: taskSubmitExternalProvider,
+			Number:   number,
+			URL:      "https://github.com/o/r/issues/" + strconv.Itoa(number),
+		},
+		CreatedAt: createdAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestWaveWrapStaleStampSelfHealsAfterFailedClear (issue #867): when a
+// clearWaveWrapUpStamp store error leaves the previous wave's stamp set
+// while a new wave's task is already committed, the next wave's completion
+// must still fire the wrap-up — the guarded stamp Update treats the
+// stamp-as-predating-the-wave as stale and re-arms with a fresh stamp.
+// Duplicate completion signals within the already-re-armed wave still skip
+// (per-wave at-most-once preserved).
+func TestWaveWrapStaleStampSelfHealsAfterFailedClear(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-sh-1", 1, state.TaskStatusSolving)
+
+	// Wave 1 completes: the wrap-up fires once and stamps.
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 after Wave 1 completion", n)
+	}
+	stamp1 := loadWaveMeta(t, srv).WaveWrapUpAt
+	if stamp1 == "" {
+		t.Fatal("WaveWrapUpAt is empty after Wave 1 wrap-up")
+	}
+
+	// Simulate the failed-clear state: the Wave 2 task commits AFTER the
+	// stamp, but the clearWaveWrapUpStamp clear never landed (genuine store
+	// error) and the stale stamp is still set.
+	stampTime, err := time.Parse(time.RFC3339, stamp1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedWaveTaskAfter(t, tasks, "task-sh-2", 2, stampTime.Add(time.Second))
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt != stamp1 {
+		t.Fatalf("WaveWrapUpAt = %q, want the stale stamp %q still set", m.WaveWrapUpAt, stamp1)
+	}
+
+	// Completing Wave 2 must still fire the wrap-up. Wait past the first
+	// stamp's second so the re-stamped value is observably fresh (RFC3339,
+	// second resolution).
+	time.Sleep(1100 * time.Millisecond)
+	srv.markTaskDoneForIssue(ctx, "o/r", 2, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want 2 (a stale stamp must not suppress the next wave's wrap-up)", n)
+	}
+	stamp2 := loadWaveMeta(t, srv).WaveWrapUpAt
+	if stamp2 == "" || stamp2 == stamp1 {
+		t.Fatalf("WaveWrapUpAt = %q after Wave 2 wrap-up, want a fresh stamp distinct from %q", stamp2, stamp1)
+	}
+
+	// Per-wave at-most-once preserved: a duplicate completion signal for
+	// Wave 2 (every task now predates the fresh stamp) must not fire a
+	// third time.
+	srv.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-sh-1"))
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want still 2 (WaveWrapUpAt must still block re-delivery within a wave)", n)
+	}
+}
+
+// TestWaveWrapClosedForkStaleStampSelfHealsAfterFailedClear (issue #867,
+// closed-fork sibling): the same failed-clear residual on a CLOSED planner
+// must self-heal through waveWrapUpClosedFork's guarded stamp — a stale
+// stamp predating Wave 2's tasks re-arms the wrap-up and Wave 2's
+// completion forks and delivers again.
+func TestWaveWrapClosedForkStaleStampSelfHealsAfterFailedClear(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
+	seedWaveTask(t, tasks, "task-shc-1", 1, state.TaskStatusSolving)
+
+	// Wave 1 completes on the closed planner: stamp on the original,
+	// fork, deliver.
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := sp.spawnCount(); n != 1 || daemon.promptCount() != 1 {
+		t.Fatalf("after Wave 1: spawns = %d, prompts = %d, want 1/1", sp.spawnCount(), daemon.promptCount())
+	}
+	stamp1 := loadWaveMeta(t, srv).WaveWrapUpAt
+	if stamp1 == "" {
+		t.Fatal("WaveWrapUpAt is empty on the original after Wave 1 closed-fork wrap-up")
+	}
+
+	// Simulate the failed-clear state: Wave 2's task commits after the
+	// stamp; the stale stamp survives.
+	stampTime, err := time.Parse(time.RFC3339, stamp1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedWaveTaskAfter(t, tasks, "task-shc-2", 2, stampTime.Add(time.Second))
+
+	// Completing Wave 2 must fork and deliver again (self-heal).
+	time.Sleep(1100 * time.Millisecond)
+	srv.markTaskDoneForIssue(ctx, "o/r", 2, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := sp.spawnCount(); n != 2 {
+		t.Fatalf("spawner spawns = %d, want 2 (a stale stamp must not suppress the next wave's closed-fork wrap-up)", n)
+	}
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want 2 delivered to the second fork", n)
+	}
+	stamp2 := loadWaveMeta(t, srv).WaveWrapUpAt
+	if stamp2 == "" || stamp2 == stamp1 {
+		t.Fatalf("WaveWrapUpAt = %q after Wave 2 closed-fork wrap-up, want a fresh stamp distinct from %q", stamp2, stamp1)
+	}
+}

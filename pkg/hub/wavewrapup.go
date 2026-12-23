@@ -102,7 +102,11 @@ package hub
 // re-trigger. A genuinely new wave — a new draft via create_draft, or a
 // task submission that actually files a new issue (issue #865) — clears
 // the stamp via clearWaveWrapUpStamp, re-arming the wrap-up for the next
-// wave. The stamp Update fn (live-state and closed-fork alike) re-verifies
+// wave. If that clear fails with a genuine store error, the next wave is
+// still re-armed structurally (issue #867): the stamp Update fns treat a
+// stamp that predates the wave's newest tasks as stale (waveStampIsStale)
+// and stamp afresh, so a failed clear can never silently suppress the
+// next wave's wrap-up. The stamp Update fn (live-state and closed-fork alike) re-verifies
 // waveComplete under the guard (a late draft landing between the snapshot
 // and the stamp refuses the stamp instead of forfeiting the new wave's
 // wrap-up). The field
@@ -169,6 +173,34 @@ func waveComplete(tasks []state.Task) bool {
 		}
 	}
 	return done
+}
+
+// waveStampIsStale reports whether a WaveWrapUpAt stamp is stale relative
+// to a planner's current wave tasks (issue #867): a task whose CreatedAt is
+// AFTER the stamp means the wave contains work authored after the previous
+// wave wrapped up — a genuinely new wave whose clearWaveWrapUpStamp re-arm
+// (issue #865) never landed, because that clear is a best-effort guarded
+// Update and a genuine store error can leave the stamp set. Treating such a
+// stamp as stale re-arms the wrap-up structurally, so a failed clear cannot
+// silently suppress the next wave's wrap-up. The per-wave at-most-once
+// guarantee is preserved: duplicate completion signals within one wave see
+// only tasks that predate the stamp and still skip. An empty stamp is never
+// stale; an unparseable one is (a corrupt stamp must not suppress the
+// wrap-up); tasks with a zero CreatedAt never mark a stamp stale.
+func waveStampIsStale(stamp string, tasks []state.Task) bool {
+	if strings.TrimSpace(stamp) == "" {
+		return false
+	}
+	stampTime, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return true
+	}
+	for _, t := range tasks {
+		if t.CreatedAt.After(stampTime) {
+			return true
+		}
+	}
+	return false
 }
 
 // waveTaskRef renders a task's repo-qualified ref ("owner/repo#N"): the
@@ -335,10 +367,12 @@ func (s *Server) publishWaveWrapUpEvent(plannerID string, meta *sessions.Metadat
 // guard dedups duplicate completion signals within the same wave; a
 // genuinely new wave (new draft created, or a task submission that files a
 // new issue) clears the stamp first via clearWaveWrapUpStamp (issue #865),
-// re-arming the wrap-up, and the stamp Update fns (live-state and closed-
-// fork alike) re-verify waveComplete under the guard so a late draft
-// landing after the snapshot refuses the stamp instead of forfeiting the
-// new wave's wrap-up. No-op with the flag
+// re-arming the wrap-up — and if that clear fails, the stamp Update fns
+// treat a stamp predating the wave's newest tasks as stale and re-arm
+// anyway (waveStampIsStale, issue #867). Both stamp Update fns (live-state
+// and closed-fork alike) also re-verify waveComplete under the guard so a
+// late draft landing after the snapshot refuses the stamp instead of
+// forfeiting the new wave's wrap-up. No-op with the flag
 // off (cfg.TasksWaveWrapUp); every failure logs and returns.
 func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	if s == nil || s.tasks == nil || !s.tasksWaveWrapUp || s.state == nil {
@@ -406,22 +440,49 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	// no longer complete; the new wave's own completion signal re-enters the
 	// hook and wraps up with a fresh stamp. A transient re-list failure is
 	// fail-open (stamp from the snapshot, as before the re-check existed).
+	//
+	// A set stamp is NOT an unconditional skip (issue #867): the
+	// clearWaveWrapUpStamp clear is best-effort, so a genuine store error can leave the
+	// previous wave's stamp set while a new wave's task is already committed.
+	// When the re-listed wave contains a task created AFTER the stamp
+	// (waveStampIsStale), the stamp is stale — the wave is genuinely new —
+	// and the fn stamps afresh instead of skipping. Duplicate completion
+	// signals within the already-wrapped wave still see only tasks predating
+	// the stamp and skip, keeping the per-wave at-most-once guarantee.
 	var racedClosed, waveReopened bool
 	var stampAt string
 	stamped, err := s.state.Update(ctx, plannerID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
 			return nil, nil
 		}
-		if existing.WaveWrapUpAt != "" || existing.SessionKind.IsAutomated() {
+		if existing.SessionKind.IsAutomated() {
 			return nil, nil
 		}
 		if existing.Status == sessions.StatusClosed {
 			racedClosed = true
 			return nil, nil
 		}
-		if fresh, ferr := s.tasks.ListTasks(ctx, plannerID); ferr != nil {
+		fresh, ferr := s.tasks.ListTasks(ctx, plannerID)
+		if ferr != nil {
 			log.Printf("wave wrap-up: re-list tasks under the stamp guard for planner %s: %v (stamping from the snapshot; fail-open)", plannerID, ferr)
-		} else if !waveComplete(fresh) {
+			if existing.WaveWrapUpAt != "" {
+				// Already stamped and staleness is unevaluable: keep the
+				// duplicate skip rather than risk a re-stamp.
+				return nil, nil
+			}
+		} else if existing.WaveWrapUpAt != "" {
+			if !waveStampIsStale(existing.WaveWrapUpAt, fresh) {
+				// The stamp postdates every task in the wave: a duplicate
+				// completion signal for the wave already wrapped up.
+				return nil, nil
+			}
+			// Self-healing re-arm (issue #867): the stamp predates the
+			// wave's newest tasks, so the clear that was supposed to disarm
+			// it (clearWaveWrapUpStamp, issue #865) never landed. The wave
+			// is genuinely new; re-arm with a fresh stamp below.
+			log.Printf("wave wrap-up: planner %s WaveWrapUpAt %q predates the wave's current tasks; treating it as stale and re-arming (issue #867 self-heal after a failed stamp clear)", plannerID, existing.WaveWrapUpAt)
+		}
+		if ferr == nil && !waveComplete(fresh) {
 			waveReopened = true
 			return nil, nil
 		}
@@ -436,10 +497,10 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	if stamped == nil {
 		switch {
 		case waveReopened:
-			// Refused, not duplicate: a new task landed between the snapshot
-			// and the stamp, so the wave is no longer complete and no wrap-up
-			// is due. Distinguished from the already-stamped case so the
-			// caller never delivers and the log reads as a deferral.
+			// Refused, not duplicate: the wave is no longer complete at stamp
+			// time (a task landed between the snapshot and the stamp), so no
+			// wrap-up is due. Distinguished from the already-stamped case so
+			// the caller never delivers and the log reads as a deferral.
 			log.Printf("wave wrap-up: planner %s wave no longer complete at stamp time (new task landed after the snapshot); wrap-up deferred to the new wave", plannerID)
 			return
 		case racedClosed:
@@ -485,7 +546,12 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 // task is already committed — a caller disconnect or a store error
 // mid-clear must not leave the stale stamp in place, because nothing
 // re-arms it later and the next wave's wrap-up would be suppressed
-// permanently. The wrap-up stays at-most-once PER WAVE: duplicate completion signals within the same
+// permanently. If the clear does fail (a genuine store error — the
+// canceled-context arm is closed by the detach below), the failure is no
+// longer fatal (issue #867): the stamp Update fns in maybeWaveWrapUp and
+// waveWrapUpClosedFork treat a stamp predating the wave's newest tasks as
+// stale (waveStampIsStale) and re-arm with a fresh stamp, so the residual
+// suppression window is self-healing rather than durable. The wrap-up stays at-most-once PER WAVE: duplicate completion signals within the same
 // wave still fire at most once, and the next wrap-up re-stamps. Deliberately
 // NOT called from handleBoardCreateIssue: the lazy Task row minted there is
 // unlinked (issue #768), so the wave list never changes and clearing would
@@ -537,7 +603,10 @@ func (s *Server) clearWaveWrapUpStamp(ctx context.Context, sessionID string) {
 // it re-lists the wave's tasks under the guard and refuses the stamp when
 // the wave is no longer complete — a draft committed between the snapshot
 // and this stamp would otherwise be absorbed into the already-wrapped wave
-// and silently forfeit the reopened wave 2's wrap-up. The refusal
+// and silently forfeit the reopened wave 2's wrap-up — and it mirrors the
+// live path's stale-stamp self-heal (issue #867): a stamp predating the
+// wave's newest tasks is treated as stale and re-armed instead of skipped.
+// The refusal
 // deliberately forfeits nothing: a closed-then-completed wave 2 re-enters
 // maybeWaveWrapUp from its own done/abandoned transition. A replica
 // with neither a spawner nor a remote dispatch base, or a fork/spawn
@@ -553,7 +622,7 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 	var stampAt string
 	var waveReopened bool
 	stamped, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status != sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+		if existing == nil || existing.Status != sessions.StatusClosed || existing.SessionKind.IsAutomated() {
 			return nil, nil
 		}
 		// Re-verify wave completion under the guard, mirroring the live-state
@@ -565,10 +634,28 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		// when the wave is no longer complete; the reopened wave's own
 		// completion signal re-enters the hook and wraps up with a fresh
 		// stamp. A transient re-list failure is fail-open (stamp from the
-		// snapshot, as before the re-check existed).
-		if fresh, ferr := s.tasks.ListTasks(ctx, id); ferr != nil {
+		// snapshot, as before the re-check existed). A set stamp is NOT an
+		// unconditional skip (issue #867): a stamp predating the wave's
+		// newest tasks is stale (the clearWaveWrapUpStamp clear never landed)
+		// and re-arms with a fresh stamp.
+		fresh, ferr := s.tasks.ListTasks(ctx, id)
+		if ferr != nil {
 			log.Printf("wave wrap-up: re-list tasks under the closed-fork stamp guard for planner %s: %v (stamping from the snapshot; fail-open)", id, ferr)
-		} else if !waveComplete(fresh) {
+			if existing.WaveWrapUpAt != "" {
+				// Already stamped and staleness is unevaluable: keep the
+				// duplicate skip rather than risk a re-stamp.
+				return nil, nil
+			}
+		} else if existing.WaveWrapUpAt != "" {
+			if !waveStampIsStale(existing.WaveWrapUpAt, fresh) {
+				// The stamp postdates every task in the wave: a duplicate
+				// completion signal for the wave already wrapped up.
+				return nil, nil
+			}
+			// Self-healing re-arm (issue #867), mirroring the live path.
+			log.Printf("wave wrap-up: planner %s WaveWrapUpAt %q predates the wave's current tasks; treating it as stale and re-arming on the closed-fork path (issue #867 self-heal after a failed stamp clear)", id, existing.WaveWrapUpAt)
+		}
+		if ferr == nil && !waveComplete(fresh) {
 			waveReopened = true
 			return nil, nil
 		}
@@ -582,10 +669,10 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 	}
 	if stamped == nil {
 		if waveReopened {
-			// Refused, not duplicate: a new task landed between the snapshot
-			// and the stamp, so the wave is no longer complete and no wrap-up
-			// is due. Distinguished from the already-stamped case so the log
-			// reads as a deferral.
+			// Refused, not duplicate: the wave is no longer complete at stamp
+			// time (a task landed between the snapshot and the stamp), so no
+			// wrap-up is due. Distinguished from the already-stamped case so
+			// the log reads as a deferral.
 			log.Printf("wave wrap-up: planner %s wave no longer complete at closed-fork stamp time (new task landed after the snapshot); wrap-up deferred to the new wave", id)
 			return
 		}
