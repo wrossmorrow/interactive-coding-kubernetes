@@ -1118,6 +1118,198 @@ func TestClearWaveWrapUpStampNoOps(t *testing.T) {
 	}
 }
 
+// staggeredTaskStore wraps a TaskStore and, from the Nth ListTasks call
+// onward, appends a synthetic non-terminal draft to the addressed planner's
+// listing — simulating a draft committed between maybeWaveWrapUp's snapshot
+// ListTasks and the stamp's guarded Update (the TOCTOU seam the issue #865
+// review flagged: the snapshot wave looks complete, but a late draft reopens
+// it before the stamp commits).
+type staggeredTaskStore struct {
+	state.TaskStore
+	mu        sync.Mutex
+	calls     int
+	inject    bool
+	afterCall int
+	injectID  string
+	plannerID string
+}
+
+func (w *staggeredTaskStore) ListTasks(ctx context.Context, plannerID string) ([]state.Task, error) {
+	tasks, err := w.TaskStore.ListTasks(ctx, plannerID)
+	if err != nil {
+		return tasks, err
+	}
+	w.mu.Lock()
+	w.calls++
+	inject := w.inject && plannerID == w.plannerID && w.calls >= w.afterCall
+	w.mu.Unlock()
+	if inject {
+		tasks = append(tasks, state.Task{
+			ID:               w.injectID,
+			PlannerSessionID: plannerID,
+			Title:            "late draft",
+			Status:           state.TaskStatusDraft,
+		})
+	}
+	return tasks, nil
+}
+
+func (w *staggeredTaskStore) setInject(on bool) {
+	w.mu.Lock()
+	w.inject = on
+	w.mu.Unlock()
+}
+
+// TestWaveWrapStampRefusesWhenWaveReopensBeforeStamp (issue #865 review,
+// TOCTOU): a draft committed after maybeWaveWrapUp's snapshot but before the
+// guarded stamp Update — so clearWaveWrapUpStamp found the stamp still empty
+// and cleared nothing — must be seen by the re-check inside the stamp's own
+// Update: the stamp is refused, nothing is delivered, and the next completion
+// signal wraps the (now-settled) wave with a fresh stamp.
+func TestWaveWrapStampRefusesWhenWaveReopensBeforeStamp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-toc-1", 1, state.TaskStatusSolving)
+	if _, err := tasks.UpdateTask(ctx, "task-toc-1", func(cur *state.Task) (*state.Task, error) {
+		cur.Status = state.TaskStatusDone
+		return cur, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrap := &staggeredTaskStore{
+		TaskStore: tasks, inject: true, afterCall: 2,
+		injectID: "task-toc-late", plannerID: "sess-wave",
+	}
+	srv.tasks = wrap
+
+	// First completion signal: the snapshot (call 1) sees a complete wave,
+	// but the re-check under the stamp guard (call 2) sees the late draft.
+	srv.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-toc-1"))
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 (a wave reopened at stamp time must not deliver)", n)
+	}
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty (the stamp must be refused for a wave reopened by a late draft)", m.WaveWrapUpAt)
+	}
+
+	// With the seam closed, the next completion signal wraps the wave and
+	// stamps it — the refusal is a deferral, not a permanent block.
+	wrap.setInject(false)
+	srv.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-toc-1"))
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 after the wave settles", n)
+	}
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty after the settled wave's wrap-up")
+	}
+}
+
+// TestSubmitClearsWrapUpStampOnlyOnNewIssue (issue #865 review): the
+// WaveWrapUpAt clear runs ONLY where a batch actually files a new issue.
+// An all-reused batch (the normal retry-after-wrap-up case, including done
+// tasks from the wave that already wrapped up) must preserve the guard, and
+// a batch that files a genuinely new issue must clear it.
+func TestSubmitClearsWrapUpStampOnlyOnNewIssue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskSubmitServer(t, gh.handler())
+	srv.tasksWaveWrapUp = true
+	seedTaskSession(t, store, "sess-wrap-submit")
+	seedTaskRow(t, tasks, "task-ws-1", "sess-wrap-submit", "Wave 1 task", "## Problem\nW1.")
+
+	stampSession := func(t *testing.T) {
+		t.Helper()
+		if _, err := srv.state.Update(ctx, "sess-wrap-submit", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+			m.WaveWrapUpAt = "2026-01-01T00:00:00Z"
+			return m, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loadStamp := func(t *testing.T) string {
+		t.Helper()
+		m, err := srv.state.Get(ctx, "sess-wrap-submit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.WaveWrapUpAt
+	}
+
+	// Submit Wave 1 so a later batch over the same task takes the reuse
+	// branch (external_ref / ledger hit).
+	if _, err := srv.SubmitTasks(ctx, "sess-wrap-submit", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// All-reused batch: no new issue exists, so the guard must survive.
+	stampSession(t)
+	subs, err := srv.SubmitTasks(ctx, "sess-wrap-submit", "", nil)
+	if err != nil || len(subs) != 1 || !subs[0].Reused {
+		t.Fatalf("subs = %+v err = %v, want a reused submission", subs, err)
+	}
+	if got := loadStamp(t); got == "" {
+		t.Fatal("WaveWrapUpAt cleared by an all-reused submit; want the stamp preserved")
+	}
+
+	// A batch that actually files a new issue re-arms the wrap-up.
+	seedTaskRow(t, tasks, "task-ws-2", "sess-wrap-submit", "Wave 2 task", "## Problem\nW2.")
+	stampSession(t)
+	subs, err = srv.SubmitTasks(ctx, "sess-wrap-submit", "", nil)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("subs = %+v err = %v, want the reused + newly created submissions", subs, err)
+	}
+	if got := loadStamp(t); got != "" {
+		t.Fatalf("WaveWrapUpAt = %q after filing a new issue; want the stamp cleared for the new wave", got)
+	}
+}
+
+// TestBoardCreateIssueKeepsWrapUpStamp (issue #865 review): the board
+// create-issue path must NOT clear WaveWrapUpAt — the lazy Task row it mints
+// is unlinked (issue #768), so the wave task list never changes and a clear
+// would only disarm the at-most-once guard for the already-wrapped wave.
+func TestBoardCreateIssueKeepsWrapUpStamp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	ghSrv := httptest.NewServer(gh.handler())
+	t.Cleanup(ghSrv.Close)
+	srv, store, _ := newTaskSubmitServer(t, gh.handler())
+	srv.tasksWaveWrapUp = true
+	srv.auth = AuthConfig{Mode: AuthModeProxyHeaders}
+	seedTaskSession(t, store, "sess-wave")
+	if _, err := srv.state.Update(ctx, "sess-wave", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+		m.WaveWrapUpAt = "2026-01-01T00:00:00Z"
+		return m, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/board/issues", strings.NewReader(`{
+		"repo": "o/r",
+		"title": "follow-up",
+		"body": "body",
+		"session_id": "sess-wave"
+	}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), identityContextKey{}, Identity{User: "alice", AccessToken: "test-token"}))
+	rec := httptest.NewRecorder()
+	srv.handleBoardCreateIssue(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d body = %s, want 201", rec.Code, rec.Body.String())
+	}
+	m, err := srv.state.Get(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt cleared by board create-issue; want the stamp preserved (the minted task row is unlinked)")
+	}
+}
+
 // TestMergeHubMetadataPreservesWaveWrapUpAt pins the ingest invariant
 // (issue #778, requirement 5): a daemon flush never carries the hub-owned
 // WaveWrapUpAt stamp, so mergeHubMetadata must keep it — otherwise a flush
