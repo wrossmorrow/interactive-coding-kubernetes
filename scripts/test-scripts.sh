@@ -190,6 +190,13 @@ else
     bad "check-mcp: happy path failed (rc=$rc): $OUT"
 fi
 
+# --- go-test-retry.py ----------------------------------------------------
+if OUT=$(PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "$HERE/test_go_test_retry.py" 2>&1); then
+    ok "go-test-retry: unit tests pass"
+else
+    bad "go-test-retry: unit tests failed: $OUT"
+fi
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

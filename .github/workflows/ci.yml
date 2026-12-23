@@ -21,6 +21,7 @@ jobs:
       tree_sha: ${{ steps.meta.outputs.tree_sha }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
       proof_hit: ${{ steps.proof.outputs.hit }}
+      flaky_summary: ${{ steps.validate.outputs.flaky_summary }}
     steps:
       - uses: actions/checkout@v7
 
@@ -69,8 +70,13 @@ jobs:
           fail-open: "true"
 
       - name: Run validation suite
+        id: validate
         if: steps.proof.outputs.hit != 'true'
-        run: just check
+        run: |
+          set -euo pipefail
+          just fmt-check vet build
+          python3 scripts/go-test-retry.py
+          just test-ui test-ext test-site test-scripts
 
   attest-go:
     name: Attest Go & E2E checks
@@ -103,6 +109,51 @@ jobs:
           toolchain: ${{ needs.go.outputs.toolchain }}
           egress: blocked
           fail-open: "true"
+
+  report-flakes:
+    name: Report flaky tests
+    needs: [go]
+    if: >-
+      ${{
+        success() &&
+        needs.go.outputs.flaky_summary != '' &&
+        github.repository == 'wrossmorrow/interactive-coding-kubernetes' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      # Checkout-free: posts suspected flaky tests to a rolling tracker issue.
+      - name: Post flaky test report to tracker issue
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FLAKY_SUMMARY: ${{ needs.go.outputs.flaky_summary }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF_LABEL: "${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || github.ref_name }}"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          gh label create flaky-tests --repo "$REPO" --color d93f0b \
+            --description "Rolling tracker for potential flaky CI tests" >/dev/null 2>&1 || true
+          issue_num="$(gh issue list --repo "$REPO" --label flaky-tests --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -z "$issue_num" ]; then
+            issue_url="$(gh issue create --repo "$REPO" --label flaky-tests \
+              --title "Flaky test tracker" \
+              --body "Rolling issue tracking Go tests that failed on the initial CI run and passed on targeted retry.")"
+            issue_num="${issue_url##*/}"
+          fi
+          body_file="$(mktemp)"
+          trap 'rm -f "$body_file"' EXIT
+          {
+            printf 'Potential flaky Go test(s) passed on targeted retry in %s (`%s`)\n\n' "$REF_LABEL" "${HEAD_SHA:0:7}"
+            printf 'Run: %s\n\n' "$RUN_URL"
+            printf '%s\n' "$FLAKY_SUMMARY"
+          } > "$body_file"
+          gh issue comment "$issue_num" --repo "$REPO" --body-file "$body_file"
 
   lint:
     name: Lint workflows & K8s manifests
