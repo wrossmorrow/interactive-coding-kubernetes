@@ -693,3 +693,48 @@ func TestSubmitPlannerDraftsLegacyMintStampsCreatedBy(t *testing.T) {
 		t.Fatalf("task CreatedBy = %q, want %q", task.CreatedBy, "octocat")
 	}
 }
+
+// Issue #873 (Users & Settings Phase 4): the /internal/archive lazy mint
+// (ensureTaskForArchivedSession) stamps the archived session's Author onto
+// the minted Task's CreatedBy — issue-keyed and PR-keyed alike — so
+// externally-filed sessions that bypass the planner pipeline carry
+// attribution whenever the session Author is known. An author-less session
+// keeps the "" sentinel (legacy-row convention).
+func TestArchiveLazyMintStampsCreatedBy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		issueNumber int
+		prNumber    int
+		createdBy   string
+		want        string
+	}{
+		{"issue-keyed stamps author", 7, 0, "octocat", "octocat"},
+		{"PR-keyed stamps author", 0, 42, "slack-login", "slack-login"},
+		{"author-less keeps sentinel", 8, 0, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks := state.NewMemoryTaskStore()
+			t.Cleanup(func() { _ = tasks.Close() })
+			srv := NewServer(Config{Store: store, Tasks: tasks, ArchiveSinkToken: "sink-token"})
+
+			id, ok := srv.ensureTaskForArchivedSession(ctx, "o/r", tc.issueNumber, tc.prNumber, archivedTaskCache{}, tc.createdBy)
+			if !ok || id == "" {
+				t.Fatalf("mint returned (%q, %v), want an id", id, ok)
+			}
+			task, err := tasks.GetTask(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.CreatedBy != tc.want {
+				t.Fatalf("task CreatedBy = %q, want %q", task.CreatedBy, tc.want)
+			}
+		})
+	}
+}
