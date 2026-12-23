@@ -11697,7 +11697,10 @@ test("metrics Estimated cost panel hides the $0.00 aggregate for telemetry-less 
   const flatText = textTree(flat.element("#metrics"));
   assert.ok(!flatText.includes("total $0.00"), `no all-zero aggregate line, got: ${flatText}`);
   assert.ok(!/LLM \$0\.00 · Compute \$0\.00/.test(flatText), `no zero LLM/Compute rollup, got: ${flatText}`);
-  assert.ok(flatText.includes("No costable session telemetry."), `dim placeholder line, got: ${flatText}`);
+  // Wording is scoped to the filtered view (issue #891 review): the
+  // per-card rollups come from the unfiltered /api/board payload, so an
+  // unqualified claim could contradict visible costable card rows.
+  assert.ok(flatText.includes("No costable session telemetry in the selected view."), `dim placeholder line scoped to the selected view, got: ${flatText}`);
 
   // With telemetry present, the aggregate line still renders.
   const withTelemetry = await bootCostView([
