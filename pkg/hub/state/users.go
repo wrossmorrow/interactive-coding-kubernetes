@@ -216,18 +216,20 @@ func (m *MemoryUserStore) clock() time.Time {
 	return time.Now()
 }
 
-// findUserLocked returns a copy of the user matching id or (when non-empty)
-// the case-insensitive GitHub login; nil when no row matches. The caller
-// must hold m.mu.
-func (m *MemoryUserStore) findUserLocked(id, loginKey string) *User {
+// findUserLocked returns a copy of the user in users matching id or (when
+// non-empty) the case-insensitive GitHub login; nil when no row matches.
+// The users map is a parameter (not m.users) so UpsertBootstrapUsers can
+// resolve against a scratch copy and commit the batch atomically. The
+// caller must hold m.mu.
+func findUserLocked(users map[string]User, id, loginKey string) *User {
 	if id != "" {
-		if u, ok := m.users[id]; ok {
+		if u, ok := users[id]; ok {
 			cp := copyUser(u)
 			return &cp
 		}
 	}
 	if loginKey != "" {
-		for _, u := range m.users {
+		for _, u := range users {
 			if userLoginKey(u.GitHubLogin) == loginKey {
 				cp := copyUser(u)
 				return &cp
@@ -238,18 +240,19 @@ func (m *MemoryUserStore) findUserLocked(id, loginKey string) *User {
 }
 
 // checkIdentityFreeLocked reports ErrUserConflict when loginKey or
-// slackID already belongs to a different user id. The caller must hold
-// m.mu.
-func (m *MemoryUserStore) checkIdentityFreeLocked(id, loginKey, slackID string) error {
+// slackID already belongs to a different user id in users. The users map
+// is a parameter for the same scratch-copy reason as findUserLocked. The
+// caller must hold m.mu.
+func checkIdentityFreeLocked(users map[string]User, id, loginKey, slackID string) error {
 	if loginKey != "" {
-		for otherID, u := range m.users {
+		for otherID, u := range users {
 			if otherID != id && userLoginKey(u.GitHubLogin) == loginKey {
 				return fmt.Errorf("state: github login %q already belongs to user %s: %w", u.GitHubLogin, otherID, ErrUserConflict)
 			}
 		}
 	}
 	if slackID != "" {
-		for otherID, u := range m.users {
+		for otherID, u := range users {
 			if otherID != id && u.SlackUserID == slackID {
 				return fmt.Errorf("state: slack user %q already belongs to user %s: %w", u.SlackUserID, otherID, ErrUserConflict)
 			}
@@ -263,7 +266,9 @@ func (m *MemoryUserStore) checkIdentityFreeLocked(id, loginKey, slackID string) 
 // existing admin is left untouched (no admin downgrade), a non-admin
 // existing row is refreshed with the seed's display name, email (when
 // non-empty), Slack id (when non-empty), and role, and an absent row is
-// inserted with stamped id/timestamps.
+// inserted with stamped id/timestamps. The whole batch is applied to a
+// scratch copy and committed only on success — a mid-batch conflict leaves
+// the store untouched, matching PostgresUserStore's transactional rollback.
 func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) error {
 	for _, in := range users {
 		if in.GitHubLogin == "" {
@@ -275,12 +280,17 @@ func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Scratch copy: entries are applied here and the copy is swapped in
+	// only after every entry succeeds, so a conflict on entry N cannot
+	// leave the applied prefix of entries 1..N-1 behind (the Postgres
+	// store's transaction rolls the whole batch back on the same failure).
+	scratch := make(map[string]User, len(m.users)+len(users))
+	for id, u := range m.users {
+		scratch[id] = copyUser(u)
+	}
 	for _, in := range users {
-		if m.users == nil {
-			m.users = map[string]User{}
-		}
 		loginKey := userLoginKey(in.GitHubLogin)
-		if existing := m.findUserLocked(in.ID, loginKey); existing != nil {
+		if existing := findUserLocked(scratch, in.ID, loginKey); existing != nil {
 			if existing.Role == UserRoleAdmin {
 				continue // never downgrade a bootstrap admin
 			}
@@ -293,21 +303,22 @@ func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) 
 			}
 			existing.Role = in.Role
 			existing.UpdatedAt = m.clock().UTC()
-			if err := m.checkIdentityFreeLocked(existing.ID, loginKey, existing.SlackUserID); err != nil {
+			if err := checkIdentityFreeLocked(scratch, existing.ID, loginKey, existing.SlackUserID); err != nil {
 				return err
 			}
-			m.users[existing.ID] = copyUser(*existing)
+			scratch[existing.ID] = copyUser(*existing)
 			continue
 		}
 		user := in
 		if err := stampUser(&user); err != nil {
 			return err
 		}
-		if err := m.checkIdentityFreeLocked(user.ID, loginKey, user.SlackUserID); err != nil {
+		if err := checkIdentityFreeLocked(scratch, user.ID, loginKey, user.SlackUserID); err != nil {
 			return err
 		}
-		m.users[user.ID] = copyUser(user)
+		scratch[user.ID] = copyUser(user)
 	}
+	m.users = scratch
 	return nil
 }
 
@@ -333,7 +344,7 @@ func (m *MemoryUserStore) CreateUser(_ context.Context, u *User) (*User, error) 
 	if err := stampUser(u); err != nil {
 		return nil, err
 	}
-	if err := m.checkIdentityFreeLocked(u.ID, userLoginKey(u.GitHubLogin), u.SlackUserID); err != nil {
+	if err := checkIdentityFreeLocked(m.users, u.ID, userLoginKey(u.GitHubLogin), u.SlackUserID); err != nil {
 		return nil, err
 	}
 	m.users[u.ID] = copyUser(*u)
@@ -371,7 +382,7 @@ func (m *MemoryUserStore) UpdateUser(_ context.Context, id string, fn func(*User
 	user.AddedBy = stored.AddedBy // provenance is immutable
 	user.AddedAt = stored.AddedAt
 	user.UpdatedAt = m.clock().UTC()
-	if err := m.checkIdentityFreeLocked(id, userLoginKey(user.GitHubLogin), user.SlackUserID); err != nil {
+	if err := checkIdentityFreeLocked(m.users, id, userLoginKey(user.GitHubLogin), user.SlackUserID); err != nil {
 		return nil, err
 	}
 	m.users[id] = copyUser(user)
@@ -613,8 +624,12 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
 // updateUsersSQL persists fn's result under the row lock; the store stamps
 // updated_at = now() and the RETURNING clause hands back the committed row.
 // The immutable identity columns (id, added_by, added_at) are not written.
+// last_login_at IS written from fn's result: MemoryUserStore persists fn's
+// returned user wholesale, so both stores must honor a fn that changes it
+// (fn's result carries the stored value unchanged when it does not).
 const updateUsersSQL = `UPDATE users SET
-	display_name = $2, github_login = $3, email = $4, slack_user_id = $5, role = $6, updated_at = now()
+	display_name = $2, github_login = $3, email = $4, slack_user_id = $5, role = $6,
+	last_login_at = $7, updated_at = now()
 WHERE id = $1
 RETURNING ` + userSelectCols
 
@@ -650,10 +665,12 @@ func (s *PostgresUserStore) CreateUser(ctx context.Context, u *User) (*User, err
 // UpsertBootstrapUsers implements UserStore in one transaction: each entry
 // takes a transaction-scoped advisory lock keyed on its (case-insensitive)
 // GitHub login so concurrent hub replicas serialize on the same identity;
-// the existing row (if any) is then selected FOR UPDATE — an admin is left
-// untouched (no admin downgrade through repeated seeds), a non-admin is
-// refreshed with the seed's display name, email/Slack id (when non-empty),
-// and role — and an absent entry is inserted with stamped id/timestamps.
+// the existing row (if any) is then selected FOR UPDATE — by id first, then
+// by case-insensitive GitHub login, matching the UserStore contract and
+// MemoryUserStore's findUserLocked order — an admin is left untouched (no
+// admin downgrade through repeated seeds), a non-admin is refreshed with
+// the seed's display name, email/Slack id (when non-empty), and role — and
+// an absent entry is inserted with stamped id/timestamps.
 func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []User) error {
 	for _, in := range users {
 		if in.GitHubLogin == "" {
@@ -677,10 +694,34 @@ func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []Us
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey("users", loginKey)); err != nil {
 			return fmt.Errorf("state: advisory lock user %s: %w", in.GitHubLogin, err)
 		}
+		// Match an existing row by id first, then by case-insensitive GitHub
+		// login (the memory store's findUserLocked order and the documented
+		// contract). Skipping the id lookup would let a seed carrying an
+		// explicit id collide with an unrelated existing row's id on insert
+		// (raw users_pkey 23505) instead of refreshing that row.
 		var existing userRow
-		err := tx.QueryRow(ctx, lookupUserByGitHubSQL+" FOR UPDATE", in.GitHubLogin).Scan(scanUserDest(&existing)...)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
+		found := false
+		if in.ID != "" {
+			err := tx.QueryRow(ctx, getUserForUpdateSQL, in.ID).Scan(scanUserDest(&existing)...)
+			switch {
+			case err == nil:
+				found = true
+			case errors.Is(err, pgx.ErrNoRows):
+			default:
+				return err
+			}
+		}
+		if !found {
+			err := tx.QueryRow(ctx, lookupUserByGitHubSQL+" FOR UPDATE", in.GitHubLogin).Scan(scanUserDest(&existing)...)
+			switch {
+			case err == nil:
+				found = true
+			case errors.Is(err, pgx.ErrNoRows):
+			default:
+				return err
+			}
+		}
+		if !found {
 			user := in
 			if user.ID == "" {
 				id, idErr := uuid.NewV7()
@@ -699,25 +740,22 @@ func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []Us
 				user.AddedBy, user.AddedAt, user.LastLoginAt, user.UpdatedAt); err != nil {
 				return mapUserUniqueViolation(err)
 			}
-		case err != nil:
-			return err
-		default:
-			if UserRole(existing.role) == UserRoleAdmin {
-				continue // never downgrade a bootstrap admin
-			}
-			email, slack := existing.email, existing.slackUserID
-			if in.Email != "" {
-				email = in.Email
-			}
-			if in.SlackUserID != "" {
-				slack = in.SlackUserID
-			}
-			_, err := tx.Exec(ctx, `UPDATE users SET
+			continue
+		}
+		if UserRole(existing.role) == UserRoleAdmin {
+			continue // never downgrade a bootstrap admin
+		}
+		email, slack := existing.email, existing.slackUserID
+		if in.Email != "" {
+			email = in.Email
+		}
+		if in.SlackUserID != "" {
+			slack = in.SlackUserID
+		}
+		if _, err := tx.Exec(ctx, `UPDATE users SET
 	display_name = $2, email = $3, slack_user_id = $4, role = $5, updated_at = now()
-WHERE id = $1`, existing.id, in.DisplayName, email, slack, string(in.Role))
-			if err != nil {
-				return mapUserUniqueViolation(err)
-			}
+WHERE id = $1`, existing.id, in.DisplayName, email, slack, string(in.Role)); err != nil {
+			return mapUserUniqueViolation(err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -762,7 +800,7 @@ func (s *PostgresUserStore) UpdateUser(ctx context.Context, id string, fn func(*
 		return nil, fmt.Errorf("state: unknown user role %q", out.Role)
 	}
 	result, err := scanUserRow(tx.QueryRow(ctx, updateUsersSQL,
-		id, out.DisplayName, out.GitHubLogin, out.Email, out.SlackUserID, string(out.Role)))
+		id, out.DisplayName, out.GitHubLogin, out.Email, out.SlackUserID, string(out.Role), out.LastLoginAt))
 	if err != nil {
 		return nil, mapUserUniqueViolation(err)
 	}

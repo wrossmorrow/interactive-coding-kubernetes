@@ -263,12 +263,86 @@ func TestUserStoreBootstrapParity(t *testing.T) {
 			t.Fatalf("bootstrap refresh mismatch: %+v", refreshed)
 		}
 
+		// A seed carrying an explicit id matches the existing row by id even
+		// when its GitHub login differs (the contract's "login or id"
+		// matching): the row is refreshed, not re-inserted or failed.
+		idMatched, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleMember})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			ID: idMatched.ID, DisplayName: "Seeded", GitHubLogin: itestLogin(t), Role: UserRoleAdmin,
+		}}); err != nil {
+			t.Fatalf("seed matching an existing id must refresh that row: %v", err)
+		}
+		users, err = st.ListUsers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var idMatches int
+		for _, u := range users {
+			if u.ID == idMatched.ID {
+				idMatches++
+			}
+		}
+		if idMatches != 1 {
+			t.Fatalf("id-matched seed produced %d rows for id %s, want 1", idMatches, idMatched.ID)
+		}
+		refreshedByID, err := st.GetUser(ctx, idMatched.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refreshedByID.DisplayName != "Seeded" || refreshedByID.Role != UserRoleAdmin {
+			t.Fatalf("id-matched seed did not refresh the row: %+v", refreshedByID)
+		}
+
 		// Entries must carry a login and a valid role.
 		if err := st.UpsertBootstrapUsers(ctx, []User{{Role: UserRoleMember}}); err == nil {
 			t.Fatal("seed without github login must fail")
 		}
 		if err := st.UpsertBootstrapUsers(ctx, []User{{GitHubLogin: itestLogin(t), Role: UserRole("bogus")}}); err == nil {
 			t.Fatal("seed with unknown role must fail")
+		}
+	})
+}
+
+// TestUserStoreBootstrapBatchAtomicParity pins the batch failure semantics
+// of UpsertBootstrapUsers: when a later entry in a batch conflicts, the
+// earlier entries of the SAME batch must not remain applied (the Postgres
+// store rolls the whole transaction back; the memory store must not leave
+// a half-applied prefix behind).
+func TestUserStoreBootstrapBatchAtomicParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		// An existing user owning a Slack id the batch will also claim.
+		takenSlack := "U" + strings.ToUpper(uuid.NewString()[:8])
+		if _, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), SlackUserID: takenSlack, Role: UserRoleMember}); err != nil {
+			t.Fatal(err)
+		}
+		firstLogin, secondLogin := itestLogin(t), itestLogin(t)
+		err := st.UpsertBootstrapUsers(ctx, []User{
+			{DisplayName: "First", GitHubLogin: firstLogin, Role: UserRoleMember},
+			{DisplayName: "Second", GitHubLogin: secondLogin, SlackUserID: takenSlack, Role: UserRoleMember},
+		})
+		if !errors.Is(err, ErrUserConflict) {
+			t.Fatalf("batch conflict = %v, want ErrUserConflict", err)
+		}
+		// The first entry of the failed batch must have rolled back too.
+		if _, err := st.LookupByGitHub(ctx, firstLogin); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("failed batch left entry 1 applied: %+v", err)
+		}
+		// The conflicting entry is still absent, and the seed is retryable:
+		// re-running without the conflict applies the whole batch.
+		if _, err := st.LookupByGitHub(ctx, secondLogin); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("conflicting entry was applied: %+v", err)
+		}
+		if err := st.UpsertBootstrapUsers(ctx, []User{
+			{DisplayName: "First", GitHubLogin: firstLogin, Role: UserRoleMember},
+		}); err != nil {
+			t.Fatalf("retry after rollback: %v", err)
+		}
+		if got, err := st.LookupByGitHub(ctx, firstLogin); err != nil || got.Role != UserRoleMember {
+			t.Fatalf("retry did not seed entry 1: (%+v, %v)", got, err)
 		}
 	})
 }
@@ -368,6 +442,27 @@ func TestUserStoreUpdateDeleteParity(t *testing.T) {
 		}
 		if bumped.AddedBy != "bootstrap" || !bumped.AddedAt.Equal(unchanged.AddedAt) {
 			t.Fatalf("provenance not preserved: %+v", bumped)
+		}
+		// A fn that changes LastLoginAt: both stores must persist fn's
+		// LastLoginAt (the memory store persists fn's result wholesale, so
+		// PostgresUserStore's UPDATE must write last_login_at too).
+		at := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+		touched, err := st.UpdateUser(ctx, created.ID, func(u *User) (*User, error) {
+			u.LastLoginAt = &at
+			return u, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if touched.LastLoginAt == nil || !touched.LastLoginAt.Equal(at) {
+			t.Fatalf("UpdateUser result LastLoginAt = %v, want %v", touched.LastLoginAt, at)
+		}
+		persisted, err := st.GetUser(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if persisted.LastLoginAt == nil || !persisted.LastLoginAt.Equal(at) {
+			t.Fatalf("fn's LastLoginAt not persisted: %+v, want %v", persisted.LastLoginAt, at)
 		}
 		// Identity collision on update is ErrUserConflict.
 		other, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleReadOnly})
