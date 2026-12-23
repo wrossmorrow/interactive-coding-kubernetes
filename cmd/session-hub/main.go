@@ -425,6 +425,17 @@ func main() {
 
 	authAllowedUsers := parseUserList(*authAllowedUsersFlag)
 
+	// Hub user store (issue #870, Phase 1 PR 1.2): the durable hub identity
+	// registry lives on the shared Postgres pool; nil in DirStore/dev mode
+	// keeps the static-allowlist behavior byte-for-byte. Seeding is
+	// idempotent: adminUsers/allowedUsers and the static Slack map are
+	// (re)seeded at every startup and an existing admin is never downgraded.
+	var userStore state.UserStore
+	if pgStore != nil {
+		userStore = state.NewPostgresUserStore(pgStore)
+		seedBootstrapUsers(userStore, authAdminUsers, authAllowedUsers, *slackUserMap)
+	}
+
 	// Slack thread correlation store (issue #505) + outbound notifier
 	// credential resolution (issue #504) live in slack.go (issue #606).
 	notifyThreads := buildNotifyThreads(pgStore, hubRole, slackAppToken, slackChannel)
@@ -468,6 +479,7 @@ func main() {
 		Auth:                     hub.AuthConfig{Mode: *authMode, UserHeader: *authUserHeader, EmailHeader: *authEmailHeader, AccessTokenHeader: *authAccessTokenHeader, AllowedUsers: authAllowedUsers, LogoutURL: *authLogoutURL},
 		Authorizer:               repoScopeAuthorizer,
 		AuthAdminUsers:           authAdminUsers,
+		Users:                    userStore,
 		Spawner:                  spawner,
 		Catalog:                  cat,
 		UIFS:                     ui.FS(),
@@ -522,7 +534,7 @@ func main() {
 	logOutboundNotifierEnabled(notifySlackURL, notifyBotToken, notifyFilters)
 	// Slack Socket Mode inbound listener (issue #533) wiring lives in
 	// slack.go (issue #606).
-	startSlackSocketListener(hubRole, slackAppToken, slackBotToken, slackChannel, slackAllowedUsers, slackUserMap, slackReactionActions, publicURL, slackLlmEndpoint, slackLlmModel, slackLlmToken, slackAutoResume, slackAuthorizer, srv, notifyThreads, notifySlackURL, notifyBotToken, notifyChannel, githubAppTokenProvider)
+	startSlackSocketListener(hubRole, slackAppToken, slackBotToken, slackChannel, slackAllowedUsers, slackUserMap, slackReactionActions, publicURL, slackLlmEndpoint, slackLlmModel, slackLlmToken, slackAutoResume, slackAuthorizer, srv, notifyThreads, notifySlackURL, notifyBotToken, notifyChannel, githubAppTokenProvider, userStore)
 	if strings.TrimSpace(*deploymentIngestToken) != "" {
 		log.Printf("deployment ingest enabled (POST /internal/deployments)")
 	}

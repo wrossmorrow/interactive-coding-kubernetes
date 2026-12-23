@@ -68,7 +68,7 @@ func logOutboundNotifierEnabled(notifySlackURL, notifyBotToken string, notifyFil
 // outbound WebSocket dialed via apps.connections.open, so no Ingress /
 // oauth2-proxy changes are needed and the sandbox no-new-egress invariant
 // is untouched (the hub itself, not a sandbox, dials Slack's API host).
-func startSlackSocketListener(hubRole string, appToken, botToken, channel, allowedUsers, userMap, reactionActions, publicURL, llmEndpoint, llmModel, llmToken *string, autoResume *bool, repoScopeAuthorizer hub.RepoAuthorizer, srv *hub.Server, notifyThreads notify.ThreadStore, notifySlackURL, notifyBotToken, notifyChannel string, githubAppTokenProvider hub.TokenProvider) {
+func startSlackSocketListener(hubRole string, appToken, botToken, channel, allowedUsers, userMap, reactionActions, publicURL, llmEndpoint, llmModel, llmToken *string, autoResume *bool, repoScopeAuthorizer hub.RepoAuthorizer, srv *hub.Server, notifyThreads notify.ThreadStore, notifySlackURL, notifyBotToken, notifyChannel string, githubAppTokenProvider hub.TokenProvider, userStore state.UserStore) {
 	if !slackSocketEnabled(hubRole, *appToken, *channel) {
 		return
 	}
@@ -105,6 +105,10 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		LLMToken:           strings.TrimSpace(*llmToken),
 		DraftRegistry:      dispatch,
 		DraftSelector:      dispatch,
+		// Unified Slack→GitHub identity (issue #870): senders without a
+		// static --slack-user-map entry resolve their GitHub login through
+		// the hub UserStore (nil in DirStore/dev mode = static map only).
+		Users: userStore,
 		// Task-backed reaction resolution + submit (issue #699): the same
 		// DispatchClient surfaces the notifier's task_notifications receipts
 		// (in-process or web-tier HTTP).
@@ -129,6 +133,29 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		}
 		log.Printf("slack socket-mode listener enabled (commands /plan /solve /fix /create /audit; in-thread !solve/!fix/!create/!submit/!close/!release; draft-message reactions; auto-resume=%t)", *autoResume)
 	}
+}
+
+// parseSlackUserMap parses the static --slack-user-map value into a Slack
+// member-ID → GitHub login map for UserStore bootstrap seeding (issue
+// #870). Malformed entries (missing colon or an empty side) are skipped
+// with a warning: seeding is best-effort and must never fail startup —
+// the listener (slackbot.New) parses the same value strictly and reports
+// the misconfiguration at its own layer.
+func parseSlackUserMap(raw string) map[string]string {
+	out := map[string]string{}
+	for _, entry := range strings.Split(raw, ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		uid, login, found := strings.Cut(entry, ":")
+		uid, login = strings.TrimSpace(uid), strings.TrimSpace(login)
+		if !found || uid == "" || login == "" {
+			log.Printf("WARNING: ignoring malformed --slack-user-map entry %q (want slackMemberId:githubLogin pairs)", entry)
+			continue
+		}
+		out[uid] = login
+	}
+	return out
 }
 
 // slackLLMEnabled reports whether the opt-in LLM-backed Slack features

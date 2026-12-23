@@ -2,9 +2,13 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
 // Trusted-proxy identity header modes.
@@ -47,6 +51,12 @@ type Identity struct {
 	// user. It is populated ONLY when auth mode is proxy-headers and is never
 	// logged, persisted, or returned in API responses.
 	AccessToken string `json:"-"`
+	// Role is the hub-level UserRole resolved via the configured UserStore
+	// (issue #870): empty when no UserStore is wired (DirStore/dev mode),
+	// when the caller is not a known user, or in "none" mode. Note this is
+	// the hub identity role (admin/member/readonly), distinct from the
+	// process --role flag (all/web/ingestor).
+	Role state.UserRole
 }
 
 // identityContextKey is the unexported context key for the Identity resolved by
@@ -162,8 +172,52 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "forbidden"})
 			return
 		}
+		// Role resolution (issue #870): with a UserStore configured, resolve
+		// the caller's hub-level role alongside the static allowlist and
+		// record the login time (throttled). Backward compatible: a nil
+		// store (DirStore/dev mode) or an unknown user leaves the role
+		// empty and the request exactly as it was before.
+		if s.users != nil {
+			if u, err := s.users.LookupByGitHub(r.Context(), id.User); err == nil && u != nil {
+				id.Role = u.Role
+				s.touchUserLastLogin(r.Context(), u)
+			} else if err != nil && !errors.Is(err, state.ErrUserNotFound) {
+				// A store error (e.g. a Postgres blip) leaves the role empty,
+				// which lets the request through un-gated: log it so a silently
+				// disabled readonly gate is at least observable.
+				log.Printf("auth: resolve role for %q: %v", id.User, err)
+			}
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identityContextKey{}, id)))
 	})
+}
+
+// authLoginTouchThrottle bounds how often the auth middleware fires
+// TouchLastLogin per user, so high-frequency authenticated reads do not
+// amplify into per-request writes (the memory store applies a matching
+// internal throttle; this guard also covers the Postgres store, which is
+// an unthrottled plain update).
+const authLoginTouchThrottle = 5 * time.Minute
+
+// touchUserLastLogin records u's login time at most once per
+// authLoginTouchThrottle per user id. Best-effort: an ErrUserNotFound or a
+// store error is logged, never propagated — login tracking must not fail
+// an otherwise-authenticated request.
+func (s *Server) touchUserLastLogin(ctx context.Context, u *state.User) {
+	if s.users == nil {
+		return
+	}
+	now := time.Now()
+	s.loginTouchMu.Lock()
+	if last, ok := s.loginTouch[u.ID]; ok && now.Sub(last) < authLoginTouchThrottle {
+		s.loginTouchMu.Unlock()
+		return
+	}
+	s.loginTouch[u.ID] = now
+	s.loginTouchMu.Unlock()
+	if err := s.users.TouchLastLogin(ctx, u.ID, now.UTC()); err != nil && !errors.Is(err, state.ErrUserNotFound) {
+		log.Printf("auth: record last login for %q: %v", u.GitHubLogin, err)
+	}
 }
 
 // handleMe serves GET /api/me: the authenticated principal plus the configured
