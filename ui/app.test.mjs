@@ -167,7 +167,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
-  egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null,
+  egressGrants = null, egressDecisionFail = null, settingsActionFailMsg = null, costRatesResponse = null,
   k8sEventsResponse = null, k8sEventsPollMs = 50,
   plannerTasks = null, plannerTasksTransientFails = 0, resolveTasks = null, taskJobs = null, repoJobs = null, holdRepoJobs = false, taskSubmitFail = null, taskSubmitFailMsg = "task submission failed", taskEditFail = null, taskEditFailMsg = "task edit failed", taskSubmitBlockedBy = null, taskSubmitBlockedAlsoQueued = false, taskSubmitBlockedNew = false, taskSubmitBlockedLabelFailed = false, transcriptBodiesById = null } = {}) {
   const meta = { ...baseMeta, ...metaOverride };
@@ -630,6 +630,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ success: true, data: { isStreaming: false } });
     }
     if (url.endsWith("/api/info")) return ok({ cwd: "/home/pi", branch: "main" });
+    // Issue #872: hub settings cost-rates surface (GET). Default null table:
+    // cost rollups fail closed to "hidden" unless a test seeds rates.
+    if (url === "/api/settings/cost-rates") {
+      return ok(costRatesResponse || { success: true, cost_rates: null, defaults: null });
+    }
     return ok({});
   };
 
@@ -2958,6 +2963,134 @@ test("factory board cards roll up session resource summaries", async () => {
   assert.ok(!noneStats.includes("CPU"), `no resource segment expected, got: ${noneStats}`);
   assert.ok(!noneStats.includes("throttled"), `no resource segment expected, got: ${noneStats}`);
   assert.ok(!noneStats.includes("peak"), `no resource segment expected, got: ${noneStats}`);
+});
+
+test("factory board cards derive a cost chip from settings rates (issue #872)", async () => {
+  const costCard = {
+    ...boardLiveCard,
+    issue_number: 23,
+    issue: { ...boardLiveCard.issue, number: 23 },
+    sessions: [
+      {
+        session_id: "sess_c1", session_name: "worker-c1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z",
+        tokens: { input: 1000000, output: 500000, cacheRead: 0, cacheWrite: 0, total: 1500000 },
+        model_config: { modelId: "claude-x" },
+      },
+    ],
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [costCard] },
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { "claude-x": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+        compute: { cpuPerHour: 0, gbPerHour: 0 },
+      },
+    },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const statsText = textTree(findChildrenByClass(cardEl, "board-stats")[0]);
+  // 1M × $3/1M + 500k × $15/1M = $3 + $7.5 = $10.50; compute rates are 0.
+  assert.ok(statsText.includes("cost ~$10.5"), `cost chip on the card, got: ${statsText}`);
+  assert.ok(statsText.includes("$10.5 LLM"), `LLM split on the chip, got: ${statsText}`);
+});
+
+test("costRatesReady retries after a failed fetch and ignores superseded responses (issue #878 review)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+
+  // (1) A transient failure must not stick: the settled-null promise is
+  // dropped so later callers (SSE-triggered reloads, view switches) retry.
+  let calls = 0;
+  c.fetch = async () => { calls += 1; throw new Error("network blip"); };
+  assert.equal(await vm.runInContext("costRatesReady()", c), null, "failed fetch resolves null (fail closed)");
+  assert.equal(calls, 1);
+  assert.equal(vm.runInContext("costRatesPromise", c), null, "failure drops the cached promise");
+  const rates = { models: { default: { input: 3, output: 15 } }, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  c.fetch = async () => { calls += 1; return { ok: true, json: async () => ({ success: true, cost_rates: rates }) }; };
+  const got = await vm.runInContext("costRatesReady()", c);
+  assert.equal(calls, 2, "the next call retries the fetch after the transient failure");
+  assert.equal(got, rates, "the retry resolves the fresh rate table");
+  await vm.runInContext("costRatesReady()", c);
+  assert.equal(calls, 2, "a settled success stays cached (no refetch on every reload)");
+
+  // (1b) A non-OK HTTP status (e.g. hub 500, proxy 502/503) must retry the
+  // same way a thrown network error does — it must not settle the cached
+  // promise to null for the page lifetime.
+  vm.runInContext("costRatesPromise = null; costRatesCache = null;", c);
+  let statusCalls = 0;
+  c.fetch = async () => {
+    statusCalls += 1;
+    if (statusCalls === 1) return { ok: false, status: 503, json: async () => ({ success: false }) };
+    return { ok: true, json: async () => ({ success: true, cost_rates: rates }) };
+  };
+  assert.equal(await vm.runInContext("costRatesReady()", c), null, "non-OK status resolves null (fail closed)");
+  assert.equal(vm.runInContext("costRatesPromise", c), null, "non-OK status drops the cached promise");
+  assert.equal(await vm.runInContext("costRatesReady()", c), rates, "the next call retries after the non-OK status");
+  assert.equal(statusCalls, 2, "exactly one retry was issued");
+
+  // (2) A forced re-fetch (settings save) resolves before a still-in-flight
+  // boot fetch; the late boot response must not clobber the fresh cache.
+  vm.runInContext("costRatesPromise = null; costRatesCache = null;", c);
+  const resolvers = [];
+  c.fetch = () => new Promise((resolve) => resolvers.push(resolve));
+  const bootP = vm.runInContext("costRatesReady()", c);
+  const forcedP = vm.runInContext("costRatesReady(true)", c);
+  assert.equal(resolvers.length, 2, "the forced re-fetch issues its own request");
+  const fresh = { models: { default: { input: 9 } }, compute: { cpuPerHour: 1, gbPerHour: 1 } };
+  resolvers[1]({ ok: true, json: async () => ({ success: true, cost_rates: fresh }) });
+  assert.equal(await forcedP, fresh, "the forced re-fetch resolves with fresh rates");
+  resolvers[0]({ ok: true, json: async () => ({ success: true, cost_rates: rates }) });
+  assert.equal(await bootP, fresh, "the superseded boot fetch yields the fresh cache, not the stale table");
+  assert.equal(vm.runInContext("costRatesCache", c), fresh, "the late boot response did not overwrite the fresh cache");
+});
+
+test("estimateSessionCost returns null for telemetry-less sessions (issue #878 review)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+  c.COST_TEST_RATES = { models: { default: { input: 3, output: 15 } }, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  const r = JSON.parse(vm.runInContext(`JSON.stringify({
+    nullTelemetry: estimateSessionCost(null, null, "m", COST_TEST_RATES),
+    emptyMaps: estimateSessionCost({}, {}, "m", COST_TEST_RATES),
+    tokensOnly: estimateSessionCost({ input: 1000000, output: 500000 }, null, "m", COST_TEST_RATES),
+    rsOnly: estimateSessionCost(null, { cpu_sec: 3600 }, "m", COST_TEST_RATES),
+    noRates: estimateSessionCost({ input: 1 }, null, "m", null),
+  })`, c));
+  assert.equal(r.nullTelemetry, null, "no tokens + no resource_summary → null");
+  assert.equal(r.emptyMaps, null, "empty maps carry no telemetry → null");
+  assert.ok(r.tokensOnly && r.tokensOnly.total > 0, "tokens-only sessions still cost");
+  assert.ok(r.rsOnly && r.rsOnly.compute > 0, "resource-summary-only sessions still cost");
+  assert.equal(r.noRates, null, "fail closed when rates are unavailable");
+});
+
+test("factory board omits the cost chip for telemetry-less cards (issue #878 review)", async () => {
+  const bareCard = {
+    ...boardLiveCard,
+    issue_number: 24,
+    issue: { ...boardLiveCard.issue, number: 24 },
+    sessions: [
+      { session_id: "sess_bare", session_name: "bare", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [bareCard] },
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { default: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } },
+        compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+      },
+    },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const statsText = textTree(findChildrenByClass(cardEl, "board-stats")[0]);
+  assert.ok(!statsText.includes("cost ~"), `no all-zero cost chip for a telemetry-less card, got: ${statsText}`);
 });
 
 // ── task status chips (issue #734) ──
@@ -11284,7 +11417,7 @@ test("metrics view renders tokens/cache, compute, and funnel panels with correct
   assert.equal(env.element("#board").hidden, true);
   assert.equal(env.element("#scroll").hidden, true);
   assert.equal(env.element("#bottom").hidden, true);
-  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "three metrics panels" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 4, { what: "three metrics panels" });
 
   const text = textTree(env.element("#metrics"));
   assert.ok(text.includes("metrics — 4 of 4 sessions"), `header count, got: ${text}`);
@@ -11323,13 +11456,75 @@ test("metrics view renders the empty state with zero sessions", async () => {
   assert.ok(textTree(env.element("#metrics")).includes("metrics — 0 of 0 sessions"));
 });
 
+test("metrics Estimated cost panel derives LLM $/Compute $ from settings rates (issue #872)", async () => {
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsFunnelBoard,
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+        compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+      },
+    },
+  });
+  await waitFor(
+    () => textTree(env.element("#metrics")).includes("Estimated cost"),
+    { what: "estimated cost panel" },
+  );
+  const text = textTree(env.element("#metrics"));
+  assert.ok(text.includes("LLM $"), `LLM rollup line, got: ${text}`);
+  assert.ok(text.includes("Compute $"), `compute rollup line, got: ${text}`);
+  assert.ok(text.includes("#settings rates"), "panel attributes the rates to #settings");
+});
+
+test("metrics Estimated cost panel sorts card rows by numeric total, not formatted text (issue #878 review)", async () => {
+  // $9.50 vs $12.30: lexicographic sort of the formatted strings would put
+  // "$9.50" above "$12.3" (digit-boundary inversion); the numeric sort must
+  // rank the $12.30 card first.
+  const costCard = (num, tokens) => ({
+    ...boardLiveCard,
+    issue_number: num,
+    issue: { ...boardLiveCard.issue, number: num },
+    sessions: [
+      { session_id: `sess_${num}`, session_name: `w${num}`, session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", tokens },
+    ],
+  });
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: {
+      generated_at: "2025-01-04T00:00:00Z",
+      github_configured: true,
+      cards: [
+        costCard(101, { input: 1000000, output: 433334 }), // 1M×$3/1M + 433334×$15/1M ≈ $9.50
+        costCard(202, { input: 4100000, output: 0 }),      // 4.1M×$3/1M = $12.30
+      ],
+    },
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { default: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } },
+        compute: { cpuPerHour: 0, gbPerHour: 0 },
+      },
+    },
+  });
+  await waitFor(() => textTree(env.element("#metrics")).includes("Estimated cost"), { what: "estimated cost panel" });
+  const text = textTree(env.element("#metrics"));
+  const iBig = text.indexOf("owner/repo#202");
+  const iSmall = text.indexOf("owner/repo#101");
+  assert.ok(iBig >= 0 && iSmall >= 0, `both cost rows render, got: ${text}`);
+  assert.ok(iBig < iSmall, `highest-cost row first ($12.30 before $9.50), got: ${text}`);
+});
+
 test("metrics view window + repo filters re-aggregate in place and persist", async () => {
   const env = await bootApp({
     storedView: "metrics",
     sessionsList: metricsFixtureSessions(),
     boardResponse: metricsFunnelBoard,
   });
-  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial panels" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 4, { what: "initial panels" });
 
   // Repo dropdown is built from the distinct session repos.
   const repoSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
@@ -11388,7 +11583,7 @@ const countSessionsGets = (env) => env.calls.filter((c) => c.url === "/api/sessi
 
 test("hub events refresh the metrics view (debounced) while it is open", async () => {
   const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
-  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 4, { what: "initial metrics render" });
   const before = countSessionsGets(env);
   assert.ok(before >= 2, "boot fetches /api/sessions twice (loadSessions + loadMetrics)");
 
@@ -11396,7 +11591,7 @@ test("hub events refresh the metrics view (debounced) while it is open", async (
   env.fireHubEvent({ type: "board_updated", at: new Date().toISOString() });
   assert.equal(countSessionsGets(env), before, "metrics refetch must be debounced (not immediate)");
   await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
-  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "panels still rendered after the refresh");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 4, "panels still rendered after the refresh");
 });
 
 // Issue #338: the metrics view adopts the board's in-place repaint pattern
@@ -11404,7 +11599,7 @@ test("hub events refresh the metrics view (debounced) while it is open", async (
 // and #metrics' scroll position instead of rebuilding #metrics wholesale.
 test("metrics hub-event repaints keep the same filter-bar DOM instances and scroll position", async () => {
   const env = await bootApp({ storedView: "metrics", sessionsList: metricsFixtureSessions(), boardResponse: metricsFunnelBoard });
-  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 4, { what: "initial metrics render" });
   const winBefore = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
   const repoBefore = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
   assert.ok(winBefore && repoBefore, "filter selects exist");
@@ -11420,7 +11615,7 @@ test("metrics hub-event repaints keep the same filter-bar DOM instances and scro
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0], winBefore, "window select is the same element instance");
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0], repoBefore, "repo select is the same element instance");
   assert.equal(env.element("#metrics").scrollTop, 123, "#metrics scroll position preserved across the repaint");
-  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 3, "three panels still rendered after the repaint");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 4, "four panels still rendered after the repaint");
 });
 
 // Issue #338 review: the metrics repo-drop guard must mirror the board's
@@ -11435,7 +11630,7 @@ test("an empty metrics payload never resets the repo filter; a non-empty payload
     boardResponse: metricsFunnelBoard,
     storedMetricsFilters: { window: "all", repo: "owner/repo" },
   });
-  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 3, { what: "initial metrics render" });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 4, { what: "initial metrics render" });
   const repoSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
   assert.equal(repoSel.value, "owner/repo", "persisted repo filter restored");
 
@@ -15013,6 +15208,88 @@ test("#settings users card: overlapping reloads never stack duplicate DOM (regre
   assert.equal(settingsByClass(view, "settings-users-table").length, 1, "exactly one users table after overlapping reloads");
   assert.equal(settingsByClass(view, "settings-add-form").length, 1, "exactly one add form after overlapping reloads");
   assert.equal(settingsByClass(view, "settings-users-table")[0], freshTable, "stale reload left the fresh DOM untouched");
+});
+
+// Cost Estimation Rates card (issue #872, Phase 3): the hub_settings-backed
+// rate table. Admins edit + Save/Reset via PUT; everyone reads.
+test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-rates", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+      compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+    },
+    defaults: {
+      models: { default: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 } },
+      compute: { cpuPerHour: 0.1, gbPerHour: 0.01 },
+    },
+    updated_by: "alice",
+    updated_at: "2025-01-01T00:00:00Z",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  assert.ok(env.calls.some((c) => c.url === "/api/settings/cost-rates"), "GET /api/settings/cost-rates fired");
+  assert.ok(settingsTexts(view).includes("last updated by alice"), "provenance line renders");
+
+  // Admins get numeric inputs: 4 token-rate fields + 2 compute fields.
+  const inputs = settingsByClass(view, "settings-cost-num");
+  assert.equal(inputs.length, 6, "4 token-rate fields + 2 compute fields for the one model");
+
+  // Edit the output rate, then Save PUTs { models, compute }.
+  inputs[1].value = "20"; // fields order: input, output, cacheRead, cacheWrite
+  inputs[1].oninput();
+  const save = settingsButton(view, "Save rates");
+  assert.ok(save, "admin gets a Save button");
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  save.click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.equal(puts[0].models.default.output, 20, "edited output rate rides along");
+  assert.equal(puts[0].compute.cpuPerHour, 0.05, "untouched compute rate preserved");
+  assert.equal(puts[0].compute.gbPerHour, 0.005);
+
+  // Reset re-submits the server-provided defaults.
+  const reset = settingsButton(view, "Reset to defaults");
+  assert.ok(reset, "admin gets a Reset button");
+  reset.click();
+  await waitFor(() => puts.length === 2, { what: "reset PUT" });
+  assert.equal(puts[1].models.default.output, 2, "reset restores default output rate");
+  assert.equal(puts[1].compute.cpuPerHour, 0.1, "reset restores default compute rate");
+});
+
+test("#settings cost rates card: read-only for non-admins", async () => {
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "bob", role: "member" },
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+        compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+      },
+    },
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  assert.ok(env.calls.some((c) => c.url === "/api/settings/cost-rates"), "GET fires for every authenticated user");
+  assert.equal(settingsByClass(view, "settings-cost-num").length, 0, "no editable inputs for non-admins");
+  assert.ok(!settingsButton(view, "Save rates"), "no Save button for non-admins");
+  assert.ok(!settingsButton(view, "Reset to defaults"), "no Reset button for non-admins");
+  // The rates still render as plain cells (table text nodes carry the values).
+  assert.ok(settingsTexts(view).includes("15"), "output rate renders read-only");
 });
 
 test("#settings display prefs persist to localStorage (theme + transcript defaults)", async () => {

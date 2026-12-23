@@ -327,6 +327,11 @@ function buildFlowDAG(boardData, repo, opts) {
 
   const issueNodes = new Map(); // "issue:N" → node
   const prNodes = new Map(); // "pr:N" → node
+  // cardKey → band epoch placement (issue #872): recorded for every
+  // in-window card so the band labels can derive per-release cost rollups
+  // without re-deriving placement (cards with neither issue nor PR still
+  // carry costable sessions).
+  const cardEpoch = new Map();
 
   // ── pass 1: issue + PR nodes from cards, epoch/unreleased placement ──
   for (const c of cards) {
@@ -340,6 +345,7 @@ function buildFlowDAG(boardData, repo, opts) {
     const outsideWindow = !!(merged && tag && !epochIdxByTag.has(tag));
     // Outside the selected window: history the user collapsed away — skip.
     if (outsideWindow) continue;
+    cardEpoch.set(cardKey(c), epoch);
     if (!issue && !pr) continue;
     const where = epoch >= 0 ? { epoch, stage: "" } : { epoch: -1, stage: "" };
     let issueNode = null;
@@ -858,8 +864,22 @@ function buildFlowDAG(boardData, repo, opts) {
   }
 
   // One left-gutter band label per band (issue #339): { label, unreleased,
-  // y, h } — y/h span the band vertically.
-  const epochs = display.map((band) => ({ label: band.label, unreleased: band.unreleased, y: band.y, h: band.h }));
+  // y, h } — y/h span the band vertically. Each band also carries its derived
+  // cost rollup (issue #872): LLM $ + Compute $ over the cards placed in it
+  // at the hub's settings rates (null when rates are unavailable — the label
+  // renders as before).
+  const epochs = display.map((band) => {
+    const e = { label: band.label, unreleased: band.unreleased, y: band.y, h: band.h, cost: null };
+    let llm = 0, compute = 0, any = false;
+    for (const c of cards) {
+      if (cardEpoch.get(cardKey(c)) !== band.epoch) continue;
+      const est = cardCostEstimate(c, costRatesCache);
+      if (!est) continue;
+      any = true; llm += est.llm; compute += est.compute;
+    }
+    if (any) e.cost = { llm, compute, total: llm + compute };
+    return e;
+  });
 
   let width = 0, height = 0;
   for (const n of nodes) {
@@ -1450,6 +1470,13 @@ function renderFlow(data) {
   stage.append(edgeSvg);
   for (const h of dag.epochs) {
     const s = el("span", "flow-epoch" + (h.unreleased ? " flow-epoch-unreleased" : ""), h.label);
+    // Derived per-release cost rollup (issue #872): a second line under the
+    // band label (LLM $ / Compute $ at the #settings rates), plus a tooltip.
+    if (h.cost) {
+      s.textContent = "";
+      s.append(el("span", "flow-epoch-label", h.label), el("span", "flow-epoch-cost", `~${fmtCost(h.cost.total)} · LLM ${fmtCost(h.cost.llm)} / C ${fmtCost(h.cost.compute)}`));
+      s.title = `Estimated cost — LLM ${fmtCost(h.cost.llm)} · Compute ${fmtCost(h.cost.compute)} (rates from #settings)`;
+    }
     s.style.top = `${h.y}px`;
     s.style.height = `${Math.max(h.h, 18)}px`;
     stage.append(s);

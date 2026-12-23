@@ -18,8 +18,8 @@ func TestAuthzGrantMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 16 {
-		t.Fatalf("embedded migration count = %d, want 16", len(migrations))
+	if len(migrations) != 17 {
+		t.Fatalf("embedded migration count = %d, want 17", len(migrations))
 	}
 	m := migrations[9]
 	if m.version != 10 || m.name != "010_authz_grants.sql" {

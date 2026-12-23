@@ -1,8 +1,10 @@
 // ---------------------------------------------------------------- #settings view (issue #871, Phase 2 PR 2.1)
 // Profile & Display for every signed-in user (personal prefs live in
-// localStorage only — zero backend) plus the admin-only Users table backed
-// by the /api/admin/users API (rendered only when /api/me reports role
-// "admin"). The API never returns tokens/secrets.
+// localStorage only — zero backend), the Cost Estimation Rates card
+// (issue #872, Phase 3: read-only for non-admins, editable for admins —
+// backed by GET/PUT /api/settings/cost-rates), plus the admin-only Users
+// table backed by the /api/admin/users API (rendered only when /api/me
+// reports role "admin"). The API never returns tokens/secrets.
 "use strict";
 
 // Render sequence guard: applyView may re-enter renderSettings; a fetch
@@ -218,6 +220,177 @@ function renderAdminUsersCard(root) {
   void reload();
 }
 
+// Cost Estimation Rates card (issue #872, Phase 3): the hub-wide LLM $ /
+// Compute $ rate table (hub_settings "cost_rates"). Read-only for
+// non-admins; admins get inline-editable inputs with Save + Reset (reset
+// re-submits the server-provided defaults, and invalidates the Factory /
+// Flow / Metrics cost-chip cache via costRatesReady(true)). The hub
+// independently enforces the same gate (PUT answers 403 for non-admins).
+const COST_RATE_FIELDS = ["input", "output", "cacheRead", "cacheWrite"];
+
+function renderCostRatesCard(root, isAdmin) {
+  const card = settingsCard("Cost Estimation Rates");
+  const status = el("div", "settings-users-status dim");
+  card.append(status);
+  root.append(card);
+
+  (async () => {
+    let res;
+    try {
+      const r = await fetch("/api/settings/cost-rates");
+      res = { ok: r.ok, body: r.ok ? await r.json().catch(() => ({})) : {} };
+    } catch {
+      res = { ok: false, body: {} };
+    }
+    // Stale-render guard: a newer #settings render cleared the root.
+    if (!card.isConnected) return;
+    if (!res.ok || !res.body.cost_rates) {
+      status.textContent = "failed to load cost rates";
+      return;
+    }
+    const rates = res.body.cost_rates;
+    const defaults = res.body.defaults || null;
+
+    // Editable form state (admins only): deep copies so Reset/Save never
+    // mutate the fetched payload in place.
+    const cloneModels = (m) => JSON.parse(JSON.stringify(m || {}));
+    const form = {
+      models: cloneModels(rates.models),
+      compute: {
+        cpuPerHour: Number(rates.compute && rates.compute.cpuPerHour) || 0,
+        gbPerHour: Number(rates.compute && rates.compute.gbPerHour) || 0,
+      },
+    };
+
+    const wrap = el("div", "settings-cost");
+    card.append(wrap);
+
+    // modelKeys: reserved "default" first, then alphabetical.
+    const modelKeys = () => Object.keys(form.models).sort((a, b) => {
+      if (a === "default") return -1;
+      if (b === "default") return 1;
+      return a.localeCompare(b);
+    });
+    const num = (v) => {
+      const n = Number(v);
+      return isFinite(n) ? n : 0;
+    };
+
+    function draw() {
+      wrap.textContent = "";
+      const table = el("table", "settings-users-table");
+      const head = el("tr");
+      for (const h of ["Model", "Input $/1M", "Output $/1M", "Cache read $/1M", "Cache write $/1M", ""]) {
+        head.append(el("th", "", h));
+      }
+      table.append(head);
+      for (const k of modelKeys()) {
+        const m = form.models[k] || {};
+        const tr = el("tr");
+        tr.append(el("td", "", k));
+        for (const f of COST_RATE_FIELDS) {
+          const td = el("td");
+          if (isAdmin) {
+            const inp = el("input", "settings-cost-num");
+            inp.type = "number";
+            inp.min = "0";
+            inp.step = "any";
+            inp.value = String(num(m[f]));
+            inp.oninput = () => {
+              if (!form.models[k]) form.models[k] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+              form.models[k][f] = Math.max(0, num(inp.value));
+            };
+            td.append(inp);
+          } else {
+            td.textContent = String(num(m[f]));
+          }
+          tr.append(td);
+        }
+        table.append(tr);
+      }
+      wrap.append(table);
+
+      const computeRow = el("div", "settings-cost-compute");
+      const mk = (label, key) => {
+        const lb = el("label", "settings-pref", `${label} `);
+        if (isAdmin) {
+          const inp = el("input", "settings-cost-num");
+          inp.type = "number";
+          inp.min = "0";
+          inp.step = "any";
+          inp.value = String(num(form.compute[key]));
+          inp.oninput = () => { form.compute[key] = Math.max(0, num(inp.value)); };
+          lb.append(inp);
+        } else {
+          lb.append(el("span", "", String(num(form.compute[key]))));
+        }
+        return lb;
+      };
+      computeRow.append(mk("Compute $/CPU-hr", "cpuPerHour"), mk("Compute $/GB-hr", "gbPerHour"));
+      wrap.append(computeRow);
+
+      if (isAdmin) {
+        const put = async (payload) => {
+          try {
+            const r = await fetch("/api/settings/cost-rates", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              status.textContent = (j && j.error) || `save failed (HTTP ${r.status})`;
+              return false;
+            }
+            status.textContent = "";
+            // Refresh the Factory/Flow/Metrics cost chips with the new rates.
+            void costRatesReady(true);
+            return true;
+          } catch {
+            status.textContent = "hub unreachable — network error";
+            return false;
+          }
+        };
+        const actions = el("div", "settings-cost-actions");
+        const addBtn = el("button", "mini-btn", "Add model");
+        addBtn.type = "button";
+        addBtn.onclick = () => {
+          const key = (window.prompt("Model id for the new rate row:") || "").trim();
+          if (!key) return;
+          if (form.models[key]) { status.textContent = `model ${key} already has a rate row`; return; }
+          form.models[key] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+          status.textContent = "";
+          draw();
+        };
+        const saveBtn = el("button", "mini-btn", "Save rates");
+        saveBtn.type = "button";
+        saveBtn.onclick = async () => {
+          await put({ models: form.models, compute: form.compute });
+        };
+        const resetBtn = el("button", "mini-btn", "Reset to defaults");
+        resetBtn.type = "button";
+        resetBtn.onclick = async () => {
+          if (!defaults || !window.confirm("Reset cost rates to the hub defaults?")) return;
+          form.models = cloneModels(defaults.models);
+          form.compute = {
+            cpuPerHour: num(defaults.compute && defaults.compute.cpuPerHour),
+            gbPerHour: num(defaults.compute && defaults.compute.gbPerHour),
+          };
+          draw();
+          await put({ models: form.models, compute: form.compute });
+        };
+        actions.append(addBtn, saveBtn, resetBtn);
+        wrap.append(actions);
+      }
+    }
+
+    if (res.body.updated_by) {
+      status.textContent = `last updated by ${res.body.updated_by}`;
+    }
+    draw();
+  })();
+}
+
 async function renderSettings() {
   const root = $("#settings-view");
   if (!root) return;
@@ -227,6 +400,9 @@ async function renderSettings() {
   const me = await settingsFetchMe();
   if (seq !== settingsRenderSeq) return; // a newer render superseded this one
   renderProfileCard(root, me);
+  // Cost Estimation Rates (issue #872): read-only for non-admins, editable
+  // for admins; the API independently enforces the same write gate (403).
+  renderCostRatesCard(root, me.role === "admin");
   // The Users table is admin-only, gated by the role /api/me reports — the
   // API independently enforces the same gate (403) regardless.
   if (me.role === "admin") renderAdminUsersCard(root);

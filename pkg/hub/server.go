@@ -75,7 +75,14 @@ type Config struct {
 	// (handleCreateSession, handleForkSession) fail closed with 403 for
 	// readonly callers. Nil (DirStore/dev mode) keeps the static
 	// allowlist behavior unchanged.
-	Users                   state.UserStore
+	Users state.UserStore
+	// Settings is the hub-wide runtime settings registry (issue #872,
+	// Phase 3 PR 3.1): the cost-estimation rate table (GET/PUT
+	// /api/settings/cost-rates) and future safe runtime toggles. Nil
+	// (DirStore/dev mode) falls back to an in-memory store, so the API
+	// works everywhere; writes stay admin-gated through the UserStore
+	// role regardless.
+	Settings                state.SettingsStore
 	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
 	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
 	GitHubAPIBaseURL        string        // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
@@ -271,6 +278,13 @@ type Server struct {
 	users        state.UserStore
 	loginTouch   map[string]time.Time
 	loginTouchMu sync.Mutex
+
+	// settings is the hub-wide runtime settings registry (issue #872):
+	// cost-estimation rates and future safe runtime toggles. Never nil —
+	// an unset Config.Settings falls back to an in-memory store so the
+	// settings API keeps working in DirStore/dev mode (writes stay
+	// admin-gated through the UserStore role).
+	settings state.SettingsStore
 
 	// Repo-scope enforcement (issue #583): authorizer + admin allowlist +
 	// the precomputed enforcement flag (false for nil/AllowAllAuthorizer,
@@ -583,6 +597,7 @@ func NewServer(cfg Config) *Server {
 		store:                    cfg.Store,
 		auth:                     normalizeAuthConfig(cfg.Auth),
 		users:                    cfg.Users,
+		settings:                 cfg.Settings,
 		loginTouch:               map[string]time.Time{},
 		spawner:                  cfg.Spawner,
 		catalog:                  cfg.Catalog,
@@ -696,6 +711,12 @@ func NewServer(cfg Config) *Server {
 			srv.notifier = n
 			n.Start(context.Background())
 		}
+	}
+	if srv.settings == nil {
+		// Dev/DirStore fallback (issue #872): the settings API stays fully
+		// functional without Postgres; writes just don't persist across
+		// restarts (and remain admin-gated via the UserStore role).
+		srv.settings = state.NewMemorySettingsStore()
 	}
 	return srv
 }
@@ -919,9 +940,10 @@ const (
 	// policyAdmin: cluster-wide admin surface; requireAdmin gate inside the
 	// handler (e.g. k8s events, unmapped egress-grant listing).
 	policyAdmin routePolicy = "admin"
-	// policyUserAdmin: hub user-registry management surface (issue #871);
-	// gated inside the handler by the Phase 1b context UserRole being admin
-	// (the UserStore role), not the static AuthAdminUsers list.
+	// policyUserAdmin: hub user-registry management surface (issue #871)
+	// and hub-wide settings writes (issue #872); gated inside the handler
+	// by the Phase 1b context UserRole being admin (the UserStore role),
+	// not the static AuthAdminUsers list.
 	policyUserAdmin routePolicy = "user-admin"
 	// policyRepoRead: repo-scoped read surface; PermRead+ on the target
 	// repo(s), enforced in-handler (filters or existence-hiding 404s).
@@ -1078,6 +1100,11 @@ func (s *Server) publicHandler() http.Handler {
 	s.registerRoute(pub, "POST", "/api/admin/users", policyUserAdmin, s.handleAdminCreateUser)
 	s.registerRoute(pub, "PATCH", "/api/admin/users/{id}", policyUserAdmin, s.handleAdminUpdateUser)
 	s.registerRoute(pub, "DELETE", "/api/admin/users/{id}", policyUserAdmin, s.handleAdminDeleteUser)
+	// Hub settings API (issue #872, Phase 3 PR 3.1): the cost-estimation
+	// rate table. Reads are any authenticated caller; writes are strictly
+	// admin (requireUserAdmin, the Phase 2 gate).
+	s.registerRoute(pub, "GET", "/api/settings/cost-rates", policyPublic, s.handleGetCostRates)
+	s.registerRoute(pub, "PUT", "/api/settings/cost-rates", policyUserAdmin, s.handlePutCostRates)
 
 	// Deployment record surface (issue #496): read-only post-release
 	// deployment records posted by CI via POST /internal/deployments;

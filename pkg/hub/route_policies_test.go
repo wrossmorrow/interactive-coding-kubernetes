@@ -70,6 +70,8 @@ func TestRoutePolicyDeclarationTable(t *testing.T) {
 		"POST /api/admin/users":                       policyUserAdmin,
 		"PATCH /api/admin/users/{id}":                 policyUserAdmin,
 		"DELETE /api/admin/users/{id}":                policyUserAdmin,
+		"GET /api/settings/cost-rates":                policyPublic,
+		"PUT /api/settings/cost-rates":                policyUserAdmin,
 		"GET /api/deployments":                        policyRepoRead,
 	}
 
