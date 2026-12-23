@@ -82,7 +82,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_users_slack_user_id
 
 Implemented with full parity by `MemoryUserStore` and `PostgresUserStore`:
 
-- `UpsertBootstrapUsers(ctx, users []User) error` — idempotent startup seeding; never downgrades an existing bootstrap admin.
+- `UpsertBootstrapUsers(ctx, users []User) error` — idempotent startup seeding; never downgrades an existing bootstrap admin; re-applies the seed's role, but only overwrites profile fields (display name, email, Slack id) the seed carries a non-empty value for, so runtime profile edits on bootstrap rows survive restarts.
 - `CreateUser(ctx, *User) (*User, error)` — assigns UUIDv7 if empty.
 - `UpdateUser(ctx, id, fn) (*User, error)` — CAS / locked update.
 - `DeleteUser(ctx, id) error`
@@ -146,7 +146,7 @@ Add `#settings` as a canonical hash view matching `#factory`, `#flow`, `#metrics
 
 - **Profile & Display** (all signed-in users): whoami card (`DisplayName`, `GitHubLogin`, linked `SlackUserID`, `Role`), theme, and transcript defaults.
 - **Cost Estimation Rates** (read-only for non-admins, editable for `admin`): per-model token rates and compute rates, with sensible defaults and a reset action.
-- **Users** (`admin`-only): table showing `DisplayName`, `GitHubLogin`, `SlackUserID`, `Role`, `AddedAt`, and `LastLoginAt`, plus inline Add / Edit Role / Link Slack / Remove controls. Guards prevent an admin from deleting or demoting themselves or a bootstrap admin.
+- **Users** (`admin`-only): table showing `DisplayName`, `GitHubLogin`, `SlackUserID`, `Role`, `AddedAt`, and `LastLoginAt`, plus inline Add / Edit Role / Link Slack / Remove controls. Guards prevent an admin from deleting or demoting themselves, from deleting or demoting any bootstrap-seeded user (`AddedBy == "bootstrap"`, of any role — `UpsertBootstrapUsers` re-inserts rows absent from `auth.allowedUsers` on every hub startup, so a database-side removal would silently resurrect; remove such entries from the Helm/startup auth flags instead), and from promoting a bootstrap-provenance member to admin (the guards key off immutable `AddedBy`, which would move rows between the protected and manageable classes with no in-product path back), and from changing the role between non-admin roles on any bootstrap-seeded row (the startup re-seed re-applies the flag-derived role, so such an edit would silently revert on the next restart — roles on bootstrap rows are flag-owned). Profile deltas (display name, email, Slack) stay allowed on bootstrap rows: display-name/email edits persist because the seed carries neither (the re-seed never blanks a field the seed leaves empty), and a flag-carried Slack id is deliberately re-applied on restart. PATCH field deltas apply inside the store's serialization lock so concurrent edits never clobber each other.
 
 ---
 
