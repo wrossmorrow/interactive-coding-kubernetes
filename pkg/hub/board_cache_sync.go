@@ -1190,16 +1190,32 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 				// mapping) until some replica next polls the PR — which may
 				// never happen for a terminal PR. Project the stored pull's
 				// flat fields onto the written row under the same row lock.
-				// ReleaseTag/ReleaseResolved are deliberately NOT projected:
-				// the release-invalidation flush relies on peers applying a
-				// resolved=false row as a chip clear (#445/flushRelease
-				// Invalidation), and they are record columns, not envelope
-				// sections.
 				if env.Pull == nil && seen.Pull != nil {
 					rec.State = seen.Pull.State
 					rec.Merged = seen.Pull.Merged
 					rec.HeadSHA = seen.Pull.HeadSHA
 					rec.MergeCommitSHA = seen.Pull.MergeCommitSHA
+					// Release-projection carry (#911): a zero-state (prData-less)
+					// write-through for an unpolled-but-released key must NOT
+					// blank the row's ReleaseTag/ReleaseResolved either —
+					// applyBoardSnapshotLocked reads a resolved=false row as a
+					// two-way clear (#445), so the blanked chip/resolution would
+					// propagate cluster-wide until the next resolution poll
+					// re-resolves the tag, worst for exactly the released/terminal
+					// PRs least likely to be re-polled. The two resolved=false
+					// cases are distinguishable here: a release-invalidation
+					// write-through runs while its key is queued in the flush-
+					// scoped skip set (releaseInvalidatedKeys — fetchTags queues
+					// it before flushReleaseInvalidation drains it, and entries
+					// are pruned only after the write lands), so carry the
+					// stored release projections ONLY when the key is not
+					// invalidation-pending: an invalidation flush still persists
+					// the deliberate resolved=false chip clear, and an
+					// unrelated zero-state write leaves the projections intact.
+					if !w.releaseInvalidatedKeys[key] {
+						rec.ReleaseTag = existing.ReleaseTag
+						rec.ReleaseResolved = existing.ReleaseResolved
+					}
 				}
 			}
 		}
@@ -1263,10 +1279,12 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 // pull that write would drop the only copy of the Pull payload alongside
 // the sections above. On the same prData-less path the caller
 // (upsertPRCacheErr's store mutate callback) also projects the stored
-// pull's flat fields (State/Merged/HeadSHA/MergeCommitSHA) onto the written
-// record, so the row's flat columns are not blanked until the next
-// poll-driven write-through; ReleaseTag/ReleaseResolved are not projected
-// (see the comment there).
+// pull's flat fields (State/Merged/HeadSHA/MergeCommitSHA) — and, unless
+// the key is invalidation-pending in the flush-scoped skip set,
+// ReleaseTag/ReleaseResolved — onto the written record, so the row's
+// flat columns are not blanked until the next poll-driven write-through
+// (see the comments there for the #911 invalidation-vs-zero-state
+// distinction).
 //
 // SHA-scoped sections are gated: checks/runs/runs_known are keyed under
 // the pull's head/merge SHA everywhere else, so they are carried only when

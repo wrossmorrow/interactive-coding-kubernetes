@@ -2022,18 +2022,23 @@ func TestUpsertPRCacheShasScopedSectionsGate(t *testing.T) {
 }
 
 // TestUpsertPRCachePrDatalessCarriesFlatProjections pins the #909 review
-// follow-up: a write-through for a key this replica holds no local prData
-// for (webhook before first poll, or an aged-out terminal PR) must still
-// carry the stored pull's flat projections (State/Merged/HeadSHA/
-// MergeCommitSHA) onto the written row, under the same row lock as the
-// envelope-section carry. boardUpdatePRRowSQL sets those columns
-// unconditionally, so a prData-less write-through would otherwise blank
-// them until some replica next polls the PR — which may never happen for a
-// terminal PR — and the task backfill (decodeBackfillPR reads rec.Merged
+// follow-up (+ #911 extension): a write-through for a key this replica holds
+// no local prData for (webhook before first poll, or an aged-out terminal
+// PR) must still carry the stored pull's flat projections (State/Merged/
+// HeadSHA/MergeCommitSHA) AND the stored release projections
+// (ReleaseTag/ReleaseResolved) onto the written row, under the same row
+// lock as the envelope-section carry. boardUpdatePRRowSQL sets those
+// columns unconditionally, so a prData-less write-through would otherwise
+// blank them until some replica next polls the PR — which may never happen
+// for a terminal PR — and the task backfill (decodeBackfillPR reads rec.Merged
 // for the merged->done status mapping) would import a merged PR as
-// unmerged/in_review. The release projections (ReleaseTag/
-// ReleaseResolved) must NOT be carried: the release-invalidation flush
-// relies on peers applying a resolved=false row as a chip clear (#445).
+// unmerged/in_review. Blanking ReleaseTag/ReleaseResolved would additionally
+// trip the two-way release clear in applyBoardSnapshotLocked (#445) and
+// blink the resolved chip away cluster-wide until the next resolution poll
+// re-resolves it (#911). The release projections are still NOT carried when
+// the key is invalidation-pending: the release-invalidation flush relies on
+// peers applying a resolved=false row as the deliberate chip clear (#445) —
+// pinned in TestUpsertPRCacheInvalidatedPrDatalessClearsReleaseProjections.
 func TestUpsertPRCachePrDatalessCarriesFlatProjections(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -2088,8 +2093,8 @@ func TestUpsertPRCachePrDatalessCarriesFlatProjections(t *testing.T) {
 		written.HeadSHA != "oldhead" || written.MergeCommitSHA != "oldmerge" {
 		t.Fatalf("prData-less write-through blanked flat projections: %+v", written)
 	}
-	if written.ReleaseTag != "" || written.ReleaseResolved {
-		t.Fatalf("release projections must not be carried from the stored row: %+v", written)
+	if written.ReleaseTag != "v1.2.3" || !written.ReleaseResolved {
+		t.Fatalf("prData-less write-through dropped release projections: %+v", written)
 	}
 	env, ok, _ := decodePREnvelopeDetailed(written.Data)
 	if !ok {
@@ -2097,5 +2102,77 @@ func TestUpsertPRCachePrDatalessCarriesFlatProjections(t *testing.T) {
 	}
 	if env.Pull == nil || env.Pull.HeadSHA != "oldhead" || !env.Pull.Merged {
 		t.Fatalf("stored pull section not carried: %+v", env.Pull)
+	}
+}
+
+// TestUpsertPRCacheInvalidatedPrDatalessClearsReleaseProjections pins the
+// other half of the #911 distinction: a prData-less write-through whose key
+// is invalidation-pending (in the flush-scoped releaseInvalidatedKeys skip
+// set, as during a #445 release-invalidation flush) must still persist the
+// deliberate resolved=false chip clear — the release-projection carry must
+// not turn invalidation into a no-op.
+func TestUpsertPRCacheInvalidatedPrDatalessClearsReleaseProjections(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+	storedPull := &PullInfo{
+		Number: 52, Title: "T", State: "closed", Merged: true,
+		HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+		MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+	}
+	storedData, err := json.Marshal(prCacheEnvelope{Pull: storedPull})
+	if err != nil {
+		t.Fatalf("marshal stored envelope: %v", err)
+	}
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			State: "closed", Merged: true,
+			HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+			ReleaseTag: "v1.2.3", ReleaseResolved: true,
+			Data: storedData,
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	// Simulate a release-invalidation flush in flight: this replica cleared
+	// its in-memory release projections for the key and queued it in the
+	// flush-scoped skip set (fetchTags / applyBoardSnapshotLocked do this
+	// before flushReleaseInvalidation drains it), so upsertPRCacheErr sees
+	// cleared releaseData/releaseDone for it.
+	w.mu.Lock()
+	w.releaseInvalidatedKeys["o/r#52"] = true
+	w.mu.Unlock()
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var written state.PRCacheRecord
+	found := false
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			written = r
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	if written.ReleaseTag != "" || written.ReleaseResolved {
+		t.Fatalf("invalidation write-through must persist the resolved=false chip clear: %+v", written)
+	}
+	// The flat pull projections are still carried — the #911 skip only
+	// gates the release columns.
+	if written.State != "closed" || !written.Merged ||
+		written.HeadSHA != "oldhead" || written.MergeCommitSHA != "oldmerge" {
+		t.Fatalf("prData-less write-through blanked flat projections: %+v", written)
 	}
 }
