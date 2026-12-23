@@ -155,11 +155,17 @@ func issueIndexKey(repo string, number int) string {
 // key mapped to one Slack root — a planner session and the forks that
 // inherit its ThreadStore mapping (issue #780) — shares a single bucket so
 // a fork's issue_created cannot chat.update over — and erase — the
-// parent's header and bullets. Session ids never carry this prefix
-// (they are hub-generated slugs/uuids), so the shape is unambiguous.
+// parent's header and bullets. Hub-generated session ids never carry
+// this prefix (they are slugs/uuids), but session ids reach the tracker
+// from client-supplied event payloads, so the boundary is enforced,
+// not assumed: canonicalRootKey rejects any id carrying this prefix
+// (issue #894 review) rather than letting it masquerade as a canonical
+// (ch, ts) bucket key.
 const threadRootKeyPrefix = "thread:"
 
 // threadRootKey builds the canonical root-summary key for a Slack root.
+// ts is required: threadRootKey with an empty ts would produce the same
+// shape splitThreadRootKey rejects, so the two must stay in lockstep.
 func threadRootKey(ch, ts string) string { return threadRootKeyPrefix + ch + "|" + ts }
 
 // splitThreadRootKey parses a canonical root-summary key back into its
@@ -169,7 +175,7 @@ func splitThreadRootKey(key string) (ch, ts string, ok bool) {
 	if !found {
 		return "", "", false
 	}
-	if ch, ts, found = strings.Cut(rest, "|"); !found || ch == "" {
+	if ch, ts, found = strings.Cut(rest, "|"); !found || ch == "" || ts == "" {
 		return "", "", false
 	}
 	return ch, ts, true
@@ -412,9 +418,11 @@ func (s *rootSummary) noteSolveStarted(repo string, number int, solveSessionID s
 // — the canonical (thread:) key when the event's session has a live
 // thread mapping, since a canonicalized planner event migrates the bucket
 // off the raw session id (issue #893 review); nameKey == "" falls back to
-// sessionID. The bySolve/byIssue matches below stay on the raw solve
-// session id, which never keys a bucket. Returns the planner session key
-// to update, or "" when nothing matched.
+// sessionID, except for an id carrying threadRootKeyPrefix — which
+// canonicalRootKey now rejects and whose raw form must never key a bucket
+// (issue #894 review). The bySolve/byIssue matches below stay on the raw
+// solve session id, which never keys a bucket. Returns the planner session
+// key to update, or "" when nothing matched.
 func (s *rootSummary) noteSessionUpdated(sessionID, nameKey, name, status, repo string, issueNumber int) string {
 	var emoji string
 	switch status {
@@ -426,7 +434,10 @@ func (s *rootSummary) noteSessionUpdated(sessionID, nameKey, name, status, repo 
 	default:
 		return ""
 	}
-	if nameKey == "" {
+	// Do not fall back to a raw thread:<ch>|<ts> sessionID: canonicalRootKey
+	// rejects that shape (issue #894 review) precisely so it cannot reach
+	// s.sessions under a canonical-namespace key.
+	if nameKey == "" && !strings.HasPrefix(sessionID, threadRootKeyPrefix) {
 		nameKey = sessionID
 	}
 	s.mu.Lock()
@@ -656,6 +667,17 @@ func (n *Notifier) maintainRootSummary(ctx context.Context, ev events.Event) {
 // buckets, which the updateRoot guard still reconciles before pushing).
 func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) string {
 	if sessionID == "" {
+		return ""
+	}
+	// Fail closed on the canonical key shape (issue #894 review): a
+	// client-supplied session_id shaped like thread:<ch>|<ts> must not
+	// pass through as a bucket key. Without this guard, such an id would
+	// miss the ThreadStore, land in the canonical bucket namespace
+	// unchanged, and updateRoot's splitThreadRootKey branch would push
+	// chat.update to the (ch, ts) it carries without ever consulting the
+	// store. Dropping the event (returning "") is the safe degradation:
+	// real session ids never carry the prefix.
+	if strings.HasPrefix(sessionID, threadRootKeyPrefix) {
 		return ""
 	}
 	if ch, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err == nil && ok && ts != "" {

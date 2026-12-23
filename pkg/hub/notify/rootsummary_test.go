@@ -1889,3 +1889,105 @@ func TestRootSummaryRawKeyGuardedBucketSurvivesStaleReroot(t *testing.T) {
 		t.Errorf("keys = %v, want the single re-rooted canonical key (dead-ts bucket must not survive)", keys)
 	}
 }
+
+// TestRootSummaryRejectsThreadShapedSessionID: POST /api/board/issues
+// accepts an arbitrary client-supplied session_id (only TrimSpace-
+// validated; unknown sessions pass through under enforceAuthz), so an
+// issue_created / session_updated can carry a raw string shaped like
+// thread:<ch>|<ts> (issue #894 review). canonicalRootKey must fail closed
+// on that shape: it cannot seed or mutate a canonical bucket — including
+// the bucket of a real /plan root whose canonical key the id copies —
+// and updateRoot must never chat.update to an (ch, ts) riding inside a
+// client-supplied session id without a ThreadStore lookup.
+func TestRootSummaryRejectsThreadShapedSessionID(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	n, stub := newRootSummaryHarness(t, evtLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// A legitimate planner bullet: the C1 @ 100.0001 bucket exists under
+	// its canonical key.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fifth", "s1", false, false),
+	})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#5>")
+	canonical := threadRootKey("C1", "100.0001")
+	before, _ := n.summaries.render(canonical)
+	if !strings.Contains(before, "#5>") {
+		t.Fatalf("canonical bucket missing seeded bullet: %q", before)
+	}
+
+	// Unit-level guard: canonicalRootKey rejects the canonical key shape
+	// outright, mapped or not.
+	if got := n.canonicalRootKey(ctx, canonical); got != "" {
+		t.Errorf("canonicalRootKey(%q) = %q, want \"\" (fail closed)", canonical, got)
+	}
+
+	// 1. A session_id copying an existing canonical key must not mutate
+	// that bucket with an extra bullet.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: canonical,
+		Payload: issueCreatedPayload(7, "Hijacked", canonical, false, false),
+	})
+	// 2. A canonical-shaped id unknown to ThreadStore must not seed a new
+	// bucket nor drive chat.update to the (ch, ts) it carries.
+	forged := threadRootKey("C2", "999.9999")
+	if got := n.canonicalRootKey(ctx, forged); got != "" {
+		t.Errorf("canonicalRootKey(%q) = %q, want \"\" (fail closed)", forged, got)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "issue_created", Repo: "o/r", SessionID: forged,
+		Payload: issueCreatedPayload(8, "Forged", forged, false, false),
+	})
+	// 3. A session_updated with a canonical-shaped id must not fall back
+	// from the empty nameKey to the raw id (which would seed a bucket
+	// under the canonical namespace).
+	nb, err := json.Marshal(map[string]any{
+		"type": "session_updated",
+		"session": map[string]any{"session_id": forged, "session_name": "Impostor",
+			"status": "needs-attention", "repo": "o/r", "issue_number": 9},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "session_updated", Repo: "o/r", SessionID: forged, Payload: nb,
+	})
+
+	// Barrier: the egress alert post lands after all three forged events'
+	// maintenance ran (the notifier goroutine processes events in order),
+	// so the checks below see their final state.
+	mustPublish(t, ctx, evtLog, events.Event{
+		Type: "egress_denied", SessionID: "s1",
+		Payload: egressDeniedPayload("example.com", "bnd894barrier"),
+	})
+	waitForUpdateText(t, stub, "/api/chat.postMessage", "bnd894barrier")
+
+	// No chat.update may have reached the victim root or the forged
+	// (ch, ts) with forged content.
+	stub.mu.Lock()
+	for i, p := range stub.paths {
+		if p != rootChatUpdatePath {
+			continue
+		}
+		ch, _ := stub.bodies[i]["channel"].(string)
+		text, _ := stub.bodies[i]["text"].(string)
+		for _, bad := range []string{"Hijacked", "Forged", "Impostor"} {
+			if ch == "C2" || strings.Contains(text, bad) {
+				t.Errorf("thread-shaped session_id drove chat.update: %v", stub.bodies[i])
+			}
+		}
+	}
+	stub.mu.Unlock()
+
+	// The victim bucket is untouched, no bucket exists under the forged
+	// key, and no name fill landed there.
+	if text, _ := n.summaries.render(canonical); text != before {
+		t.Errorf("canonical bucket mutated by thread-shaped session_id: %q (was %q)", text, before)
+	}
+	if text, _ := n.summaries.render(forged); text != "" {
+		t.Errorf("thread-shaped session_id seeded a canonical bucket: %q", text)
+	}
+}
