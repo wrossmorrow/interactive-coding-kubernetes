@@ -281,6 +281,12 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			return nil, fmt.Errorf("task %s has no title; fix the task and retry", t.ID)
 		}
 	}
+	// Submitting tasks authors a genuinely new wave (issue #865): clear the
+	// previous wave's WaveWrapUpAt stamp so the wrap-up re-fires when this
+	// wave completes. The caller holds submitSessionMutex(sessionID); the
+	// update is fail-open, so a later submission failure leaving the tasks
+	// in draft simply means the wave is incomplete and no wrap-up is due.
+	s.clearWaveWrapUpStamp(ctx, sessionID)
 	repo := strings.TrimSpace(meta.Repo)
 	tok, err := s.githubAppTokenProvider.Token(ctx)
 	if err != nil {

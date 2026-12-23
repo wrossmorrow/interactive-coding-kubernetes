@@ -230,6 +230,10 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	// fail-open on metadata link errors (logged, never blocks the 201).
 	if req.SessionID != "" {
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
+		// A user-authored follow-up issue on a planner card is a genuinely
+		// new wave (issue #865): clear the previous wave's WaveWrapUpAt stamp
+		// so the wrap-up re-fires when this wave completes. Best-effort.
+		s.clearWaveWrapUpStamp(r.Context(), req.SessionID)
 	}
 
 	// Lazy Task row (issue #768): a board-created issue never passes the

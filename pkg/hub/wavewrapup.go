@@ -95,10 +95,13 @@ package hub
 // handleInternalTurnEnd (pkg/hub/ingest.go), so the close-out is never
 // permanently forfeited.
 //
-// At-most-once: the hub stamps the hub-owned WaveWrapUpAt metadata field
-// (sessions.Metadata) under a state.Update transaction BEFORE delivery,
-// so duplicate completion signals (webhook + poll overlap, late close
-// signals) and post-wrap-up transitions cannot re-trigger. The field
+// At-most-once per wave: the hub stamps the hub-owned WaveWrapUpAt metadata
+// field (sessions.Metadata) under a state.Update transaction BEFORE
+// delivery, so duplicate completion signals (webhook + poll overlap, late
+// close signals) and post-wrap-up transitions within the same wave cannot
+// re-trigger. A genuinely new wave — a new draft via create_draft or a new
+// task submission (issue #865) — clears the stamp via clearWaveWrapUpStamp,
+// re-arming the wrap-up for the next wave. The field
 // survives daemon flushes per the mergeHubMetadata hub-owned-fields
 // invariant (pkg/hub/ingest.go). Delivery runs on a request-detached
 // goroutine (the webhook/poll handler must not block on the daemon-wait
@@ -284,12 +287,15 @@ type waveWrapUpEventPayload struct {
 }
 
 // publishWaveWrapUpEvent emits the hub-owned wave close-out signal
-// (issue #845) after the at-most-once WaveWrapUpAt stamp succeeds, on both
-// the live-state path and the closed-fork path: the Slack-visible completion
-// signal that does not depend on the model ending its wrap-up turn with a
-// summary. Best-effort and fail-open — publishEvent logs failures and
-// nothing here gates the wrap-up delivery. Dedup/at-most-once come free
-// from the stamp: one wave per planner session, stamped once.
+// (issue #845) after the at-most-once-per-wave WaveWrapUpAt stamp succeeds,
+// on both the live-state path and the closed-fork path: the Slack-visible
+// completion signal that does not depend on the model ending its wrap-up
+// turn with a summary. Best-effort and fail-open — publishEvent logs
+// failures and nothing here gates the wrap-up delivery. Dedup/at-most-once
+// come free from the stamp: at-most-once per wave — one wrap-up per wave,
+// stamped once; a genuinely new wave (new draft or task submission) clears
+// the stamp first (clearWaveWrapUpStamp, issue #865), so a Wave 2+ wrap-up
+// still fires and re-publishes.
 func (s *Server) publishWaveWrapUpEvent(plannerID string, meta *sessions.Metadata, tasks []state.Task, stampedAt string) {
 	facts := make([]waveWrapUpEventTask, 0, len(tasks))
 	for _, t := range tasks {
@@ -314,9 +320,13 @@ func (s *Server) publishWaveWrapUpEvent(plannerID string, meta *sessions.Metadat
 // verdict, issue #779 review) from the turn-end verdict path in
 // handleInternalTurnEnd: when the transition completes
 // the planner's wave (waveComplete over TaskStore.ListTasks), it stamps the
-// at-most-once WaveWrapUpAt guard and delivers BuildWaveWrapUpPrompt to the
-// planner on a request-detached goroutine. No-op with the flag off
-// (cfg.TasksWaveWrapUp); every failure logs and returns.
+// at-most-once-per-wave WaveWrapUpAt guard and delivers
+// BuildWaveWrapUpPrompt to the planner on a request-detached goroutine. The
+// guard dedups duplicate completion signals within the same wave; a
+// genuinely new wave (new draft created or new task submitted) clears the
+// stamp first via clearWaveWrapUpStamp (issue #865), re-arming the wrap-up.
+// No-op with the flag off (cfg.TasksWaveWrapUp); every failure logs and
+// returns.
 func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	if s == nil || s.tasks == nil || !s.tasksWaveWrapUp || s.state == nil {
 		return
@@ -422,6 +432,40 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 		defer cancel()
 		s.deliverWaveWrapUp(wctx, plannerID, meta, prompt)
 	}()
+}
+
+// clearWaveWrapUpStamp re-arms the wave wrap-up for a genuinely new wave
+// (issue #865): when a planner authors follow-up work — a new draft via
+// create_draft (mcpCreateDraft), a task submission (submitTaskDrafts), or a
+// board create-issue on the planner card (handleBoardCreateIssue) — the
+// WaveWrapUpAt stamp from the previous wave must not short-circuit
+// maybeWaveWrapUp, so the stamp is cleared under the same guarded
+// read-modify-write Update (no-op write when already empty). The wrap-up
+// stays at-most-once PER WAVE: duplicate completion signals within the same
+// wave still fire at most once, and the next wrap-up re-stamps. No-op with
+// the flag off (cfg.TasksWaveWrapUp); best-effort — a store error logs and
+// returns, never propagates to the caller.
+func (s *Server) clearWaveWrapUpStamp(ctx context.Context, sessionID string) {
+	if s == nil || s.state == nil || !s.tasksWaveWrapUp {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	if _, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, nil
+		}
+		if existing.WaveWrapUpAt == "" {
+			// Already clear: no-op write (no store round-trip churn).
+			return nil, nil
+		}
+		existing.WaveWrapUpAt = ""
+		return existing, nil
+	}); err != nil {
+		log.Printf("wave wrap-up: clear WaveWrapUpAt stamp on planner %s: %v", sessionID, err)
+	}
 }
 
 // waveWrapUpClosedFork is the closed-session delivery path (issue #780):

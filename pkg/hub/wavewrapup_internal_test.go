@@ -998,6 +998,126 @@ func TestWaveWrapUpForkPromptSuffixContent(t *testing.T) {
 	}
 }
 
+// TestWaveWrapNewWaveReArmsAfterDraft (issue #865): the wrap-up is
+// at-most-once PER WAVE. Wave 1 completes and stamps WaveWrapUpAt; the
+// planner then authors a Wave 2 follow-up via mcpCreateDraft, which clears
+// the stamp; Wave 2 completes and the wrap-up fires a second time with a
+// fresh stamp. A duplicate completion signal after the Wave 2 wrap-up must
+// NOT fire a third time.
+func TestWaveWrapNewWaveReArmsAfterDraft(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	seedWaveTask(t, tasks, "task-rw-1", 1, state.TaskStatusSolving)
+
+	// Wave 1 completes: wrap-up fires once and stamps.
+	srv.markTaskDoneForIssue(ctx, "o/r", 1, "completed")
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 after Wave 1 completion", n)
+	}
+	stamp1 := loadWaveMeta(t, srv).WaveWrapUpAt
+	if stamp1 == "" {
+		t.Fatal("WaveWrapUpAt is empty after Wave 1 wrap-up")
+	}
+
+	// The planner authors a Wave 2 follow-up draft: the stamp clears.
+	tok := &MCPToken{ID: "test-rw-draft", SessionOwnerID: "sess-wave", Repos: []string{"o/r"}}
+	args, err := json.Marshal(map[string]any{"title": "Wave 2 follow-up", "body": "## Problem\n\nfollow-up body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := srv.mcpCreateDraft(ctx, tok, args); res.IsError {
+		t.Fatalf("create_draft failed: %+v", res)
+	}
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q after creating a Wave 2 draft, want cleared", m.WaveWrapUpAt)
+	}
+
+	// Find the created draft and abandon it to complete Wave 2 (the only
+	// other task is already done), re-firing the wrap-up on the new wave.
+	list, err := tasks.ListTasks(ctx, "sess-wave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var draftID string
+	for _, tl := range list {
+		if tl.Status == state.TaskStatusDraft {
+			draftID = tl.ID
+		}
+	}
+	if draftID == "" {
+		t.Fatal("no draft task found after create_draft")
+	}
+	// Wait past the first stamp's second so the re-stamped value is
+	// observably fresh (WaveWrapUpAt is RFC3339, second resolution).
+	time.Sleep(1100 * time.Millisecond)
+	abandonArgs, err := json.Marshal(map[string]any{"task_id": draftID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := srv.mcpAbandonDraft(ctx, tok, abandonArgs); res.IsError {
+		t.Fatalf("abandon_draft failed: %+v", res)
+	}
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want 2 (Wave 2 completion must re-fire the wrap-up)", n)
+	}
+	stamp2 := loadWaveMeta(t, srv).WaveWrapUpAt
+	if stamp2 == "" {
+		t.Fatal("WaveWrapUpAt is empty after Wave 2 wrap-up")
+	}
+	if stamp2 == stamp1 {
+		t.Fatalf("WaveWrapUpAt = %q unchanged; want a fresh stamp for the new wave", stamp2)
+	}
+
+	// Duplicate completion signal after Wave 2 wrapped up: no third fire.
+	srv.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-rw-1"))
+	waitWaveWrapUps(t, srv)
+	if n := daemon.promptCount(); n != 2 {
+		t.Fatalf("daemon prompts = %d, want still 2 (WaveWrapUpAt must block a third fire)", n)
+	}
+}
+
+// TestClearWaveWrapUpStampNoOps pins clearWaveWrapUpStamp's guard and
+// no-op-write behavior (issue #865): a no-op with the flag off (stamp
+// untouched, no error path), a no-op when the stamp is already empty, and a
+// clear when the stamp is set.
+func TestClearWaveWrapUpStampNoOps(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	stampNow := func(t *testing.T, srv *Server) {
+		t.Helper()
+		if _, err := srv.state.Update(ctx, "sess-wave", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+			m.WaveWrapUpAt = "2026-01-01T00:00:00Z"
+			return m, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Flag off: the helper is a no-op — the stamp survives.
+	off, _, _, _ := waveWrapFixture(t, false, sessions.StatusActive)
+	stampNow(t, off)
+	off.clearWaveWrapUpStamp(ctx, "sess-wave")
+	if m := loadWaveMeta(t, off); m.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt cleared with the flag off; want no-op")
+	}
+
+	// Flag on: a set stamp is cleared; a second call on the empty stamp is
+	// a no-op (no error path, stamp stays empty).
+	on, _, _, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	stampNow(t, on)
+	on.clearWaveWrapUpStamp(ctx, "sess-wave")
+	if m := loadWaveMeta(t, on); m.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want cleared", m.WaveWrapUpAt)
+	}
+	on.clearWaveWrapUpStamp(ctx, "sess-wave")
+	if m := loadWaveMeta(t, on); m.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q after the already-empty no-op call, want empty", m.WaveWrapUpAt)
+	}
+}
+
 // TestMergeHubMetadataPreservesWaveWrapUpAt pins the ingest invariant
 // (issue #778, requirement 5): a daemon flush never carries the hub-owned
 // WaveWrapUpAt stamp, so mergeHubMetadata must keep it — otherwise a flush
