@@ -281,7 +281,8 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   for (const sel of [
     "#working", "#spinner", "#modal-backdrop", "#menu", "#dialog",
     "#archive-banner", "#busy-banner", "#provision-banner", "#conn", "#jump", "#editor",
-    "#sb-filter-meta", "#tb-badge", "#popup", "#tb-auth", "#auth-logout",
+    "#sb-filter-meta", "#tb-badge", "#popup", "#tb-menu", "#tb-menu-dot",
+    "#auth-user", "#auth-logout",
     "#board", "#flow-view", "#policy-modal", "#release-modal", "#cut-release-modal",
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
     "#view-menu", "#egress-modal", "#tb-egress",
@@ -959,7 +960,7 @@ async function bootApp(opts) {
     } else if (bootViewName === "flow") {
       if (env.element("#view-flow").classList.contains("active") && env.element("#flow-view").hidden === false) return env;
     } else if (bootViewName === "settings") {
-      if (env.element("#view-settings").classList.contains("active") && env.element("#settings-view").hidden === false) return env;
+      if (env.element("#settings-view").hidden === false) return env;
     } else if (env.element("#tb-title").textContent === title) {
       return env;
     }
@@ -1559,6 +1560,125 @@ test("outside click and Escape close the open narrow view menu", async () => {
   assert.equal(menu.hidden, true, "Escape closes the view menu");
   assert.equal(bubble.getAttribute("aria-expanded"), "false");
   assert.equal(env.abortCalls().length, 0, "Escape dismissed the menu rather than aborting");
+});
+
+// ── top-right utility/account dropdown (issue #879) ──
+
+test("tb-menu opens and closes via its trigger with aria-expanded tracking", async () => {
+  const env = await bootApp();
+  const btn = env.element("#tb-menu-btn");
+  const menu = env.element("#tb-menu");
+  assert.equal(menu.hidden, true, "menu closed initially");
+  btn.click();
+  assert.equal(menu.hidden, false, "trigger click opens the menu");
+  assert.equal(btn.getAttribute("aria-expanded"), "true");
+  btn.click();
+  assert.equal(menu.hidden, true, "trigger click closes the menu");
+  assert.equal(btn.getAttribute("aria-expanded"), "false");
+});
+
+test("outside mousedown and Escape close the open tb-menu; Escape never aborts a live run", async () => {
+  const env = await bootApp();
+  // The harness creates elements on demand without static classes; mirror the
+  // production classList so the closest() guards behave like the real DOM.
+  const btn = env.element("#tb-menu-btn");
+  btn.className = "chip tb-menu-btn";
+  const menu = env.element("#tb-menu");
+  menu.className = "tb-menu";
+
+  // Outside click closes.
+  btn.click();
+  assert.equal(menu.hidden, false, "menu open");
+  env.document._fire("mousedown", { target: env.document.createElement("div") });
+  assert.equal(menu.hidden, true, "outside click closes the menu");
+  assert.equal(btn.getAttribute("aria-expanded"), "false");
+
+  // Mousedown on the trigger itself keeps it open (the toggle handler owns close).
+  btn.click();
+  env.document._fire("mousedown", { target: btn });
+  assert.equal(menu.hidden, false, "trigger mousedown does not close the menu");
+
+  // Mousedown inside the menu keeps it open.
+  const item = env.element("#tb-settings");
+  item.className = "view-btn";
+  menu.append(item);
+  env.document._fire("mousedown", { target: item });
+  assert.equal(menu.hidden, false, "menu-internal mousedown does not close the menu");
+
+  // Escape closes the menu instead of aborting the active stream.
+  env.fireSessionEvent({ type: "agent_start" });
+  env.document._fire("keydown", ESC);
+  assert.equal(menu.hidden, true, "Escape closes the tb-menu");
+  assert.equal(btn.getAttribute("aria-expanded"), "false");
+  assert.equal(env.abortCalls().length, 0, "Escape dismissed the menu rather than aborting");
+});
+
+test("#tb-settings switches to the settings view and closes the menu", async () => {
+  const env = await bootApp();
+  env.element("#tb-menu-btn").click();
+  assert.equal(env.element("#tb-menu").hidden, false, "menu open");
+  env.element("#tb-settings").click();
+  await drainMicrotasks();
+  assert.equal(env.element("#tb-menu").hidden, true, "menu closed on selection");
+  assert.equal(env.element("#tb-menu-btn").getAttribute("aria-expanded"), "false");
+  assert.equal(env.element("#settings-view").hidden, false, "settings view shown");
+  assert.equal(env.location.hash, "settings", "#settings hash set");
+});
+
+test("pending egress and K8s warning counts surface on the trigger dot and menu items", async () => {
+  const zeroEnv = await bootApp({ egressGrants: { enabled: true, grants: [] } });
+  await waitFor(() => zeroEnv.element("#tb-egress").hidden === false, { what: "egress chip painted" });
+  assert.equal(zeroEnv.element("#tb-menu-dot").hidden, true, "dot stays hidden with zero pending");
+
+  const pendingEnv = await bootApp({ egressGrants: { enabled: true, grants: [pendingEgressGrant] } });
+  await waitFor(() => pendingEnv.element("#tb-menu-dot").hidden === false, { what: "pending egress arms the dot" });
+  assert.equal(pendingEnv.element("#tb-egress").textContent, "egress (1)", "menu item shows the pending count");
+  assert.equal(pendingEnv.element("#tb-egress").classList.contains("has-pending"), true, "pending warning tone on the menu item");
+
+  const warnEnv = await bootApp({ k8sEventsResponse: keEnabled([keWarn()]) });
+  await waitFor(() => warnEnv.element("#tb-menu-dot").hidden === false, { what: "K8s warnings arm the dot" });
+  assert.equal(warnEnv.element("#tb-events").textContent, "events (1)", "menu item shows the warning count");
+  assert.equal(warnEnv.element("#tb-events").classList.contains("has-warnings"), true, "warning tone on the menu item");
+});
+
+test("hookUtilityChipPaints resyncs the trigger dot once at install time", async () => {
+  const env = await bootApp({ egressGrants: { enabled: true, grants: [] }, k8sEventsResponse: keEnabled([keWarn()]) });
+  await waitFor(() => env.element("#tb-menu-dot").hidden === false, { what: "K8s warnings arm the dot" });
+  // #880 review: a k8s repaint that commits before boot() installs the wrappers
+  // never re-arms the dot on its own (the poll loop only runs while a surface
+  // is open). Re-running the install must resync the dot from the chips' state
+  // even when no wrapped paint runs.
+  env.element("#tb-menu-dot").hidden = true;
+  vm.runInContext("hookUtilityChipPaints()", env.context);
+  assert.equal(env.element("#tb-menu-dot").hidden, false, "install-time repaint re-arms the dot");
+  // And the other direction: with the warning cleared, the install disarms it.
+  env.element("#tb-events").classList.remove("has-warnings");
+  env.element("#tb-menu-dot").hidden = false;
+  vm.runInContext("hookUtilityChipPaints()", env.context);
+  assert.equal(env.element("#tb-menu-dot").hidden, true, "install-time repaint disarms the dot");
+});
+
+test("tb-menu closes when activating the egress/events/theme items", async () => {
+  const env = await bootApp({ egressGrants: { enabled: true, grants: [] }, k8sEventsResponse: keEnabled([]) });
+  // #tb-theme toggles the palette AND closes the dropdown in one click.
+  env.element("#tb-menu-btn").click();
+  assert.equal(env.element("#tb-menu").hidden, false, "menu open");
+  env.element("#tb-theme").click();
+  assert.equal(env.element("#tb-menu").hidden, true, "#tb-theme closes the menu");
+  assert.equal(env.element("#tb-menu-btn").getAttribute("aria-expanded"), "false");
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light", "theme toggle still applies");
+  // #tb-egress opens the panel; the menu must not linger behind the backdrop.
+  env.element("#tb-menu-btn").click();
+  env.element("#tb-egress").click();
+  await drainMicrotasks();
+  assert.equal(env.element("#egress-modal").hidden, false, "egress panel opened");
+  assert.equal(env.element("#tb-menu").hidden, true, "#tb-egress closes the menu");
+  // #tb-events likewise.
+  env.element("#tb-menu-btn").click();
+  env.element("#tb-events").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, false, "events modal opened");
+  assert.equal(env.element("#egress-modal").hidden, true, "shared backdrop switched to the events modal");
+  assert.equal(env.element("#tb-menu").hidden, true, "#tb-events closes the menu");
 });
 
 test("Escape with an extension dialog open leaves it alone and does not abort", async () => {
@@ -2682,7 +2802,8 @@ test("boot tolerates /api/repos failure and keeps the repo field usable", async 
 
 test("boot shows the signed-in user and sign-out link", async () => {
   const env = await bootApp({ meResponse: { user: "alice", email: "alice@example.com", logoutUrl: "/oauth2/sign_out" } });
-  await waitFor(() => env.element("#tb-auth").hidden === false, { what: "auth block to appear" });
+  await waitFor(() => env.element("#auth-user").hidden === false, { what: "auth identity item to appear" });
+  assert.equal(env.element("#tb-menu-label").textContent, "alice", "trigger label mirrors the signed-in user");
   assert.equal(env.element("#auth-user").textContent, "alice");
   const link = env.element("#auth-logout");
   assert.equal(link.hidden, false, "sign-out link visible when logoutUrl is set");
@@ -2692,7 +2813,8 @@ test("boot shows the signed-in user and sign-out link", async () => {
 test("boot hides the auth block when no user is returned", async () => {
   const env = await bootApp({ meResponse: { authMode: "none" } });
   await waitFor(() => env.calls.some((c) => c.url === "/api/me"), { what: "auth fetch" });
-  assert.equal(env.element("#tb-auth").hidden, true, "auth block stays hidden in auth-none mode");
+  assert.equal(env.element("#auth-user").hidden, true, "identity item stays hidden in auth-none mode");
+  assert.equal(env.element("#tb-menu-label").textContent, "menu", "trigger falls back to the neutral label");
   assert.equal(env.element("#auth-logout").hidden, true, "no sign-out link in auth-none mode");
 });
 
@@ -6934,7 +7056,7 @@ test("Submit as Issue appears only when canWriteGitHub and the active session is
     meResponse: writeMe,
   });
   // Wait for auth resolution — the topbar repaints once happens.
-  await waitFor(() => issuedEnv.element("#tb-auth").hidden === false, { what: "auth block resolved" });
+  await waitFor(() => issuedEnv.element("#auth-user").hidden === false, { what: "auth identity resolved" });
   assert.ok(findButtonByText(issuedEnv.element("#tb-actions"), "Submit as Issue"), "Submit as Issue stays visible once an issue is attached");
 });
 
@@ -11755,7 +11877,8 @@ test("index.html splits the topbar: constant bar keeps view tabs + auth; #sessio
   const headerEnd = html.indexOf("</header>");
   const topbar = html.slice(headerStart, headerEnd);
   assert.ok(topbar.includes('id="view-factory"') && topbar.includes('id="view-sessions"') && topbar.includes('id="view-metrics"'), "topbar keeps the view tabs");
-  assert.ok(topbar.includes('id="tb-auth"'), "topbar keeps the auth controls");
+  assert.ok(topbar.includes('id="tb-menu-btn"') && topbar.includes('id="auth-logout"'), "topbar keeps the account dropdown (issue #879)");
+  assert.ok(!topbar.includes('id="view-settings"') && !topbar.includes('id="view-menu-settings"'), "settings leaves the view switcher for the #tb-menu item");
   assert.ok(!topbar.includes('id="tb-title"') && !topbar.includes('id="tb-badge"') && !topbar.includes('id="tb-meta"'), "session name/badge/meta leave the topbar");
   assert.ok(!topbar.includes('id="tb-actions"'), "session action buttons leave the topbar");
   assert.ok(!topbar.includes('id="btn-toggle-sidebar"'), "sidebar toggle leaves the topbar");
@@ -14991,7 +15114,7 @@ test("#settings hash boots the settings view with a whoami card from /api/me", a
     adminUsersResponse: { success: true, users: [] },
   });
   const view = env.element("#settings-view");
-  assert.equal(env.element("#view-settings").classList.contains("active"), true, "settings pill is active");
+  assert.equal(env.element("#view-bubble-label").textContent, "settings", "settings view is active (bubble label mirrors it)");
   assert.equal(view.hidden, false, "#settings-view is shown");
   assert.equal(env.element("#board").hidden, true, "board pane stays hidden in settings");
   assert.equal(env.element("#view-sessions").classList.contains("active"), false, "sessions pill is not active");
@@ -15346,7 +15469,7 @@ test("#settings boot with sessions present never restores a session (issue #877 
   env.fireHashChange();
   await drainMicrotasks();
   assert.equal(env.location.hash, "#settings", "hashchange keeps the #settings hash");
-  assert.equal(env.element("#view-settings").classList.contains("active"), true, "settings pill is still active");
+  assert.equal(env.element("#view-bubble-label").textContent, "settings", "settings view is still active");
   assert.equal(env.element("#settings-view").hidden, false, "#settings-view is still shown");
 
   // Switching to Settings while H.currentId is still null (here via metrics,
@@ -15354,9 +15477,11 @@ test("#settings boot with sessions present never restores a session (issue #877 
   // !H.currentId restore fall-through reselecting a session.
   env.element("#view-metrics").click();
   await drainMicrotasks();
-  env.element("#view-settings").click();
+  env.element("#tb-menu-btn").click();
+  env.element("#tb-settings").click();
   await drainMicrotasks();
+  assert.equal(env.element("#tb-menu").hidden, true, "the settings menu item closes the dropdown");
   assert.equal(env.location.hash, "settings", "clicking Settings with no session selected keeps #settings");
   assert.equal(env.element("#tb-title").textContent, "", "Settings entry selects no session");
-  assert.equal(env.element("#view-settings").classList.contains("active"), true, "settings pill is active after the click");
+  assert.equal(env.element("#view-bubble-label").textContent, "settings", "settings view is active after the click");
 });

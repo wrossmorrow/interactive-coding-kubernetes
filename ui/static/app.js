@@ -1148,7 +1148,6 @@ function applyView(view) {
   $("#view-factory").classList.toggle("active", factory);
   $("#view-metrics").classList.toggle("active", metrics);
   $("#view-flow").classList.toggle("active", flow);
-  $("#view-settings").classList.toggle("active", settings);
   $("#view-sessions").classList.toggle("active", !readOnly);
   // The narrow-viewport bubble + dropdown (issue #333) mirror the pill row:
   // same view state, repainted on every applyView (boot, setView, SSE
@@ -1156,6 +1155,9 @@ function applyView(view) {
   $("#view-bubble-label").textContent = view;
   for (const v of Object.values(VIEWS)) {
     const item = $("#view-menu-" + v);
+    // Issue #879: #view-menu-settings is gone (settings now lives in the
+    // top-right #tb-menu); skip menu items the markup no longer carries.
+    if (!item) continue;
     const on = view === v;
     item.classList.toggle("active", on);
     if (on) item.setAttribute("aria-current", "page");
@@ -1391,7 +1393,6 @@ $("#view-factory").onclick = () => setView(VIEWS.FACTORY);
 $("#view-sessions").onclick = () => setView(VIEWS.SESSIONS);
 $("#view-metrics").onclick = () => setView(VIEWS.METRICS);
 $("#view-flow").onclick = () => setView(VIEWS.FLOW);
-$("#view-settings").onclick = () => setView(VIEWS.SETTINGS);
 
 // Narrow-viewport compact switcher (issue #333): the bubble opens/closes the
 // dropdown; menu items call the same setView() as the wide pill row and close
@@ -1406,7 +1407,7 @@ $("#view-bubble").onclick = () => {
   $("#view-menu").hidden = !open;
   $("#view-bubble").setAttribute("aria-expanded", open ? "true" : "false");
 };
-for (const [id, view] of [["#view-menu-factory", VIEWS.FACTORY], ["#view-menu-sessions", VIEWS.SESSIONS], ["#view-menu-metrics", VIEWS.METRICS], ["#view-menu-flow", VIEWS.FLOW], ["#view-menu-settings", VIEWS.SETTINGS]]) {
+for (const [id, view] of [["#view-menu-factory", VIEWS.FACTORY], ["#view-menu-sessions", VIEWS.SESSIONS], ["#view-menu-metrics", VIEWS.METRICS], ["#view-menu-flow", VIEWS.FLOW]]) {
   $(id).onclick = () => { setView(view); closeViewMenu(); };
 }
 // Outside click closes the dropdown. Class-based closest() guards (issue #280
@@ -1417,6 +1418,71 @@ document.addEventListener("mousedown", (e) => {
   if (e.target.closest(".view-bubble") || e.target.closest(".view-menu")) return;
   closeViewMenu();
 });
+
+// Top-right utility/account dropdown (issue #879): one trigger replaces the
+// former .tb-right strip (#tb-egress/#tb-events/#tb-theme/#tb-auth). The
+// chips keep their ids so egress.js/k8sevents.js paint hooks stay untouched;
+// they render as menu items now. Open/close mirrors the #view-menu pattern
+// above: aria-expanded toggle on the trigger, outside-mousedown close, and
+// the global Escape handler closes it before the streaming-abort branch.
+function closeTbMenu() {
+  $("#tb-menu").hidden = true;
+  $("#tb-menu-btn").setAttribute("aria-expanded", "false");
+}
+$("#tb-menu-btn").onclick = () => {
+  const open = $("#tb-menu").hidden;
+  $("#tb-menu").hidden = !open;
+  $("#tb-menu-btn").setAttribute("aria-expanded", open ? "true" : "false");
+};
+$("#tb-settings").onclick = () => { setView(VIEWS.SETTINGS); closeTbMenu(); };
+document.addEventListener("mousedown", (e) => {
+  if ($("#tb-menu").hidden) return;
+  if (e.target.closest(".tb-menu-btn") || e.target.closest(".tb-menu")) return;
+  closeTbMenu();
+});
+// Activating the other items opens their panel/modal (#tb-egress/#tb-events)
+// or toggles the theme (#tb-theme) via handlers owned by egress.js/
+// k8sevents.js/app.js; close the dropdown after their handler runs so the
+// menu never lingers open (hidden=false) behind #modal-backdrop (both
+// z-index 30) and Escape does not need a second press (#880 review).
+// #tb-settings already closes itself in its own onclick.
+for (const id of ["#tb-egress", "#tb-events", "#tb-theme"]) {
+  const item = $(id);
+  if (item) item.addEventListener("click", () => closeTbMenu());
+}
+
+// The trigger dot mirrors the egress/K8s-warning signals without touching
+// egress.js/k8sevents.js: boot() wraps their paint entry points so every
+// repaint (boot fetch, SSE refresh, modal poll) recomputes the dot from the
+// chips' own hidden/has-pending/has-warnings state. hookUtilityChipPaints()
+// then repaints once immediately: k8sevents.js fires its boot check at its
+// own eval time (script 3 of 12), so a fetch resolving before boot() installs
+// the wrappers would otherwise leave the dot stale until some later wrapped
+// paint happens — which may never come in a browser (#880 review).
+function updateTbMenuDot() {
+  const dot = $("#tb-menu-dot");
+  const egress = $("#tb-egress");
+  const events = $("#tb-events");
+  dot.hidden = !((!egress.hidden && egress.classList.contains("has-pending")) ||
+    (!events.hidden && events.classList.contains("has-warnings")));
+}
+function hookUtilityChipPaints() {
+  for (const name of ["paintEgressHeader", "k8sEventsPaintChip"]) {
+    const fn = globalThis[name];
+    if (typeof fn === "function" && !fn.__tbMenuHooked) {
+      const wrapped = function (...args) {
+        const r = fn.apply(this, args);
+        updateTbMenuDot();
+        return r;
+      };
+      wrapped.__tbMenuHooked = true;
+      globalThis[name] = wrapped;
+    }
+  }
+  // Sync the dot with the chips' current state now, not only on the next
+  // wrapped repaint, so the initial state is always reflected.
+  updateTbMenuDot();
+}
 
 // Collapse/expand the session sidebar (sessions view only); the state
 // persists across view switches and reloads via the store wrapper.
@@ -2645,18 +2711,23 @@ async function loadAuthInfo() {
     if (r.ok) {
       const data = await r.json().catch(() => ({}));
       canWriteGitHub = !!(data && data.canWriteGitHub === true);
-      const box = $("#tb-auth");
       const user = data && data.user ? String(data.user) : "";
+      // Issue #879: identity lives in the #tb-menu dropdown; the trigger
+      // label mirrors the signed-in user and falls back to "menu" unauthenticated.
+      const label = $("#tb-menu-label");
+      const userEl = $("#auth-user");
+      const logout = $("#auth-logout");
       if (!user) {
-        if (box) box.hidden = true;
+        if (label) label.textContent = "menu";
+        if (userEl) userEl.hidden = true;
+        if (logout) logout.hidden = true;
       } else {
-        if (box) box.hidden = false;
-        const userEl = $("#auth-user");
+        if (label) label.textContent = user;
         if (userEl) {
           userEl.textContent = user;
+          userEl.hidden = false;
           if (data.email) userEl.title = String(data.email);
         }
-        const logout = $("#auth-logout");
         if (logout) {
           if (data.logoutUrl) {
             logout.href = String(data.logoutUrl);
@@ -2971,6 +3042,8 @@ document.addEventListener("keydown", (e) => {
   if (!menu.hidden) { menu.hidden = true; return; }
   const viewMenu = $("#view-menu");
   if (!viewMenu.hidden) { closeViewMenu(); return; }
+  const tbMenu = $("#tb-menu");
+  if (!tbMenu.hidden) { closeTbMenu(); return; }
   const metricsPop = $("#metrics-popover");
   if (!metricsPop.hidden) { metricsPop.hidden = true; return; }
   // The factory view is read-only: Escape must never abort the active run.
@@ -3015,6 +3088,9 @@ async function restoreInitialSession() {
 // ---------------------------------------------------------------- boot
 
 async function boot() {
+  // Issue #879: wrap the egress/k8s-events paint entry points before any
+  // chip repaint so the #tb-menu trigger dot tracks their warning state.
+  hookUtilityChipPaints();
   // Deep-link boot override (issue #514): persist + apply before any
   // isBoardFamilyView() branch below, so the board branch's applyBoardTaskHash()
   // and the sessions branch's restoreInitialSession() see the overridden view.

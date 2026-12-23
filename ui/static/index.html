@@ -18,7 +18,6 @@
         <button id="view-sessions" type="button" class="view-btn" role="tab" title="Session list and transcript">sessions</button>
         <button id="view-metrics" type="button" class="view-btn" role="tab" title="Factory economics, right-sizing, and funnel">metrics</button>
         <button id="view-flow" type="button" class="view-btn" role="tab" title="Causal pipeline map: release history → in-flight work → Unreleased">flow</button>
-        <button id="view-settings" type="button" class="view-btn" role="tab" title="Profile, display prefs, and (for admins) user management">settings</button>
       </div>
       <!-- Narrow-viewport compact switcher (issue #333): shown below 640px
            in place of the overflowing pill row. CSS show/hide only; both
@@ -29,16 +28,25 @@
         <button id="view-menu-sessions" type="button" class="view-btn" role="menuitem" title="Session list and transcript">sessions</button>
         <button id="view-menu-metrics" type="button" class="view-btn" role="menuitem" title="Factory economics, right-sizing, and funnel">metrics</button>
         <button id="view-menu-flow" type="button" class="view-btn" role="menuitem" title="Causal pipeline map: release history → in-flight work → Unreleased">flow</button>
-        <button id="view-menu-settings" type="button" class="view-btn" role="menuitem" title="Profile, display prefs, and (for admins) user management">settings</button>
       </div>
     </div>
+    <!-- Issue #879: the utility strip (egress/events chips, theme toggle) and
+         the account block consolidated into one top-right dropdown. The
+         chips keep their #tb-egress/#tb-events ids (and #auth-user/#auth-logout)
+         so egress.js/k8sevents.js paint hooks stay untouched; they now render
+         as menu items. The trigger shows the signed-in user (or "menu") plus a
+         dot when pending egress grants / K8s warnings are non-zero. -->
     <div class="tb-right">
-      <button type="button" class="chip" id="tb-egress" title="Pending egress grant escalations" hidden></button>
-      <button type="button" class="chip" id="tb-events" title="Kubernetes events" hidden></button>
-      <button type="button" class="chip" id="tb-theme" title="Switch between light and dark mode"></button>
-      <div class="tb-auth" id="tb-auth" hidden>
-        <span id="auth-user" class="dim"></span>
-        <a id="auth-logout" href="#" hidden>sign out</a>
+      <button id="tb-menu-btn" type="button" class="chip tb-menu-btn" aria-haspopup="true" aria-expanded="false" title="Account, settings, and utility controls">
+        <span id="tb-menu-label">menu</span><span class="view-caret" aria-hidden="true">▾</span><span id="tb-menu-dot" class="tb-menu-dot" hidden></span>
+      </button>
+      <div id="tb-menu" class="tb-menu" role="menu" aria-label="Account and settings" hidden>
+        <div id="auth-user" class="tb-menu-user" hidden></div>
+        <button id="tb-settings" type="button" class="view-btn" role="menuitem" title="Profile, display prefs, and (for admins) user management">settings</button>
+        <button type="button" class="chip" id="tb-egress" role="menuitem" title="Pending egress grant escalations" hidden></button>
+        <button type="button" class="chip" id="tb-events" role="menuitem" title="Kubernetes events" hidden></button>
+        <button type="button" class="chip" id="tb-theme" role="menuitem" title="Switch between light and dark mode"></button>
+        <a id="auth-logout" href="#" role="menuitem" hidden>sign out</a>
       </div>
     </div>
   </header>
