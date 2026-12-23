@@ -278,7 +278,8 @@ type Config struct {
 // Slack→GitHub identity (issue #870): state.MemoryUserStore /
 // state.PostgresUserStore (hub.Config.Users) satisfy it. A missing or
 // failed lookup is not an error here — the listener simply falls back to
-// no attribution.
+// no attribution. Genuine store errors are logged and the readonly gate
+// fails open with that log as the only trace (issue #882).
 type SlackUserResolver interface {
 	LookupBySlack(ctx context.Context, slackUserID string) (*state.User, error)
 }
@@ -550,16 +551,29 @@ func (l *Listener) githubLoginFor(userID string) (string, bool) {
 
 // storeUser resolves the sender's UserStore row via LookupBySlack
 // (issue #870 unified Slack→GitHub identity); nil when no store is
-// configured, the sender is absent, or the lookup errors — store-only
-// resolution is an augmentation, never a hard dependency.
+// configured or the sender is absent — store-only resolution is an
+// augmentation, never a hard dependency.
+//
+// Failure mode (issue #882, deliberate): a genuine store error (e.g. a
+// Postgres blip) fails OPEN with a log — the same treatment as the auth
+// middleware twin — so attribution falls back to no author and readonlyDeny
+// passes the sender through un-gated, but the fail-open decision leaves a
+// trace instead of being indistinguishable from a healthy empty lookup.
+// state.ErrUserNotFound is a normal absence, not an error worth logging.
 func (l *Listener) storeUser(ctx context.Context, userID string) *state.User {
 	if l.users == nil {
 		return nil
 	}
-	if u, err := l.users.LookupBySlack(ctx, userID); err == nil && u != nil {
-		return u
+	u, err := l.users.LookupBySlack(ctx, userID)
+	if err != nil {
+		if !errors.Is(err, state.ErrUserNotFound) {
+			// Fail-open with signal: this also means the readonly gate below
+			// is silently inert for the duration of the store outage.
+			l.logf("slackbot: storeUser %s: user store lookup failed (readonly gate and attribution degrade open): %v", userID, err)
+		}
+		return nil
 	}
-	return nil
+	return u
 }
 
 // authorLogin resolves the invoking member's GitHub login: the static
@@ -583,6 +597,13 @@ func (l *Listener) authorLogin(ctx context.Context, userID string) string {
 // UserStore knows carry a role — static-map-only senders have no hub role
 // row and pass unchanged (backward compatible with the pre-UserStore
 // behavior).
+//
+// Failure mode (issue #882, deliberate): the gate fails OPEN on a store
+// error (availability-first, matching the auth middleware's role
+// resolution), with storeUser logging the error so the ungated window is
+// observable. Fail-closed was considered and rejected: a transient store
+// blip would deny /plan and /audit to every sender, and the hub-side
+// readonly gate still applies to browser-originated creates.
 func (l *Listener) readonlyDeny(ctx context.Context, userID string) string {
 	if u := l.storeUser(ctx, userID); u != nil && u.Role == state.UserRoleReadOnly {
 		return "not authorized: your hub role is readonly"

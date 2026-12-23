@@ -2,6 +2,10 @@ package slackbot
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -10,12 +14,18 @@ import (
 
 // fakeUserStore is the Config.Users seam double (issue #870): it resolves
 // Slack member IDs like state.UserStore.LookupBySlack, with
-// state.ErrUserNotFound for unknown senders.
+// state.ErrUserNotFound for unknown senders. err (issue #882), when set,
+// simulates a genuine store failure (e.g. a Postgres blip) for every
+// lookup.
 type fakeUserStore struct {
 	users map[string]*state.User
+	err   error
 }
 
 func (f *fakeUserStore) LookupBySlack(_ context.Context, slackUserID string) (*state.User, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
 	if u, ok := f.users[slackUserID]; ok {
 		return u, nil
 	}
@@ -238,5 +248,83 @@ func TestPlanAuthorUnresolvableStaysEmpty(t *testing.T) {
 	creates, _ := d.snapshot()
 	if creates[0].Author != "" {
 		t.Fatalf("create author = %q, want empty (unresolved sender carries no attribution)", creates[0].Author)
+	}
+}
+
+// TestStoreUserStoreErrorLogsAndGatesOpen pins the issue #882 failure mode:
+// a genuine UserStore error in storeUser fails OPEN — readonlyDeny passes
+// the sender through (the /plan session is created, un-attributed) — and
+// the fail-open decision is logged, mirroring the auth middleware's role
+// resolution. state.ErrUserNotFound stays quiet: it is a normal absence,
+// not a degradation.
+func TestStoreUserStoreErrorLogsAndGatesOpen(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	lookupErr := errors.New("pg blip")
+
+	// 1) storeUser: store error → nil + one log line carrying the error.
+	errStore := &fakeUserStore{err: lookupErr}
+	l := &Listener{users: errStore, logf: logf}
+	if u := l.storeUser(context.Background(), "U9"); u != nil {
+		t.Fatalf("storeUser = %+v, want nil on store error", u)
+	}
+	if deny := l.readonlyDeny(context.Background(), "U9"); deny != "" {
+		t.Fatalf("readonlyDeny = %q, want empty (fail-open on store error)", deny)
+	}
+	mu.Lock()
+	sawErr := strings.Contains(strings.Join(logs, "\n"), lookupErr.Error())
+	mu.Unlock()
+	if !sawErr {
+		t.Fatalf("store error not logged: %v", logs)
+	}
+
+	// 2) state.ErrUserNotFound is a normal absence: no log spam.
+	mu.Lock()
+	logs = nil
+	mu.Unlock()
+	quiet := &fakeUserStore{} // empty map → ErrUserNotFound
+	l2 := &Listener{users: quiet, logf: logf}
+	if u := l2.storeUser(context.Background(), "U9"); u != nil {
+		t.Fatalf("storeUser = %+v, want nil for unknown sender", u)
+	}
+	mu.Lock()
+	stray := append([]string(nil), logs...)
+	mu.Unlock()
+	if len(stray) != 0 {
+		t.Fatalf("ErrUserNotFound logged (want quiet absence): %v", stray)
+	}
+
+	// 3) End-to-end: under a store error the readonly gate stays open and
+	// /plan still creates the session (availability-first, documented
+	// fail-open), un-attributed.
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-882"}
+	th := newMemThreads()
+	l3 := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U9", func(cfg *Config) {
+		cfg.Users = &fakeUserStore{err: lookupErr}
+		cfg.Logf = logf
+	})
+	payload := slashPayloadFor("U9", "/plan", "o/r do the thing", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l3, "slash_commands", "e-plan-storeerr-1", payload)
+	waitFor(t, "planner session creation under store error", func() bool {
+		creates, _ := d.snapshot()
+		return len(creates) == 1
+	})
+	creates, _ := d.snapshot()
+	if creates[0].Author != "" {
+		t.Fatalf("create author = %q, want empty (store degraded to un-attributed)", creates[0].Author)
+	}
+	mu.Lock()
+	sawE2E := strings.Contains(strings.Join(logs, "\n"), lookupErr.Error())
+	mu.Unlock()
+	if !sawE2E {
+		t.Fatalf("end-to-end store error not logged: %v", logs)
 	}
 }
