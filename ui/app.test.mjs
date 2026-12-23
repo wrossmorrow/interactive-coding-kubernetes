@@ -14950,6 +14950,71 @@ test("#settings users card: network-level failures fail soft with a status line"
   await waitFor(() => settingsTexts(view).some((x) => x.includes("hub unreachable")), { what: "action failure status line" });
 });
 
+test("#settings users card: overlapping reloads never stack duplicate DOM (regression #877)", async () => {
+  const usersSeed = [
+    { id: "u1", github_login: "bob", display_name: "Bob", role: "member" },
+    { id: "u2", github_login: "carol", display_name: "Carol", role: "member" },
+  ];
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: usersSeed },
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsByClass(view, "settings-users-table").length > 0, { what: "users table" });
+
+  // Two Edit role clicks fire back-to-back; each PATCH resolution kicks off
+  // its own reload(), and both reload GETs are parked in flight on separate
+  // gates. Releasing them newer-first (reload B renders, then stale reload A
+  // resolves) exercises the exact race: without the per-card sequence guard
+  // in renderAdminUsersCard, the stale resolution blows away the fresh card
+  // body and re-appends its own add form + user table — a stacked duplicate
+  // DOM tree when resolutions interleave before an append.
+  const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+  const gateNew = deferred(); // holds the newer reload's GET (kicks off second)
+  const gateOld = deferred(); // holds the stale reload's GET (kicks off first)
+  let getN = 0;
+  env.context.fetch = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    if (url === "/api/me") return { ok: true, json: async () => ({ user: "alice", role: "admin" }) };
+    if (url === "/api/admin/users" && method === "GET") {
+      getN++;
+      await (getN === 1 ? gateOld.promise : gateNew.promise);
+      return { ok: true, json: async () => ({ success: true, users: usersSeed }) };
+    }
+    if (/^\/api\/admin\/users\/[^/]+$/.test(url) && method === "PATCH") {
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const prompts = ["readonly", "admin"];
+  env.context.window.prompt = () => prompts.shift();
+
+  const editBtns = [];
+  settingsWalk(view, (n) => { if (n.tagName === "BUTTON" && n._text === "Edit role") editBtns.push(n); });
+  assert.equal(editBtns.length, 2, "both user rows render an Edit role control");
+  editBtns[0].click(); // reload A (stale, seq 1)
+  editBtns[1].click(); // reload B (fresh, seq 2)
+
+  // Both reloads are in flight; let the fresh one render first and capture
+  // the table node it produced.
+  await waitFor(() => getN === 2, { what: "both overlapping reload GETs" });
+  gateNew.resolve();
+  await waitFor(() => settingsByClass(view, "settings-users-table").length >= 1, { what: "fresh users table" });
+  const freshTable = settingsByClass(view, "settings-users-table")[0];
+  assert.ok(freshTable, "fresh users table renders");
+
+  // Now the stale reload resolves.
+  gateOld.resolve();
+  await new Promise((r) => setTimeout(r, 25)); // let the stale continuation drain
+
+  // The stale reload must bail on its sequence check: no duplicate tree, no
+  // cleared-and-rebuilt DOM — the fresh table node is untouched.
+  assert.equal(settingsByClass(view, "settings-users-table").length, 1, "exactly one users table after overlapping reloads");
+  assert.equal(settingsByClass(view, "settings-add-form").length, 1, "exactly one add form after overlapping reloads");
+  assert.equal(settingsByClass(view, "settings-users-table")[0], freshTable, "stale reload left the fresh DOM untouched");
+});
+
 test("#settings display prefs persist to localStorage (theme + transcript defaults)", async () => {
   const env = await bootApp({ hash: "#settings", meResponse: { user: "alice", role: "member" } });
   const view = env.element("#settings-view");

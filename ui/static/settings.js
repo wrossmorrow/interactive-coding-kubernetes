@@ -125,10 +125,18 @@ function renderAdminUsersCard(root) {
     return { ok: r.ok, status: r.status, body: j };
   }
 
+  // Staleness guard, mirroring renderSettings' settingsRenderSeq: two
+  // overlapping reloads (e.g. one action's reload in flight while a row
+  // action finishes) must not both append into host, or the card would
+  // stack duplicate add forms and user tables.
+  let usersSeq = 0;
+
   async function reload() {
+    const seq = ++usersSeq;
     host.textContent = "";
     status.textContent = "";
     const res = await api("GET", "/api/admin/users");
+    if (seq !== usersSeq) return; // a newer reload supersedes this one
     if (!res.ok) {
       status.textContent = res.status === 403 ? "admin access required" : "failed to load users";
       return;
@@ -158,6 +166,7 @@ function renderAdminUsersCard(root) {
       await reload();
     };
     form.append(login, name, roleSel, addBtn);
+    host.textContent = ""; // clear again so overlapping reloads can never stack DOM trees
     host.append(form);
 
     const table = el("table", "settings-users-table");
