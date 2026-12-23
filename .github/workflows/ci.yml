@@ -149,7 +149,7 @@ jobs:
           body_file="$(mktemp)"
           trap 'rm -f "$body_file"' EXIT
           {
-            printf 'Potential flaky Go test(s) passed on targeted retry in %s (`%s`)\n\n' "$REF_LABEL" "${HEAD_SHA:0:7}"
+            printf 'Potential flaky Go test(s) passed on targeted retry in %s (%s)\n\n' "$REF_LABEL" "\`${HEAD_SHA:0:7}\`"
             printf 'Run: %s\n\n' "$RUN_URL"
             printf '%s\n' "$FLAKY_SUMMARY"
           } > "$body_file"
