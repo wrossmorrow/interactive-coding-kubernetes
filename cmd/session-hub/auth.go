@@ -118,7 +118,10 @@ func parseUserList(raw string) []string {
 // config: UpsertBootstrapUsers never downgrades an existing admin and
 // leaves non-bootstrap users untouched. A seeding failure is a startup
 // warning, never fatal — the static allowlist keeps enforcing access
-// regardless, so a broken database must not lock the hub out entirely.
+// regardless, so a broken database must not lock the hub out entirely. A
+// wholesale batch failure (e.g. a config-vs-store Slack-identity collision
+// the seed cannot see) falls back to per-entry seeding so one bad entry
+// cannot drop the whole seed — including the adminUsers admin floor.
 func seedBootstrapUsers(userStore state.UserStore, adminUsers, allowedUsers []string, slackUserMapRaw string) {
 	if userStore == nil {
 		return
@@ -128,10 +131,46 @@ func seedBootstrapUsers(userStore state.UserStore, adminUsers, allowedUsers []st
 		return
 	}
 	if err := userStore.UpsertBootstrapUsers(context.Background(), seeds); err != nil {
-		log.Printf("WARNING: bootstrap user seeding failed (%d entries): %v", len(seeds), err)
+		log.Printf("WARNING: bootstrap user seeding batch failed (%d entries), retrying per-entry: %v", len(seeds), err)
+		seedBootstrapUsersBestEffort(userStore, seeds)
 		return
 	}
 	log.Printf("bootstrap user seeding complete (%d entries)", len(seeds))
+}
+
+// seedBootstrapUsersBestEffort is the per-entry fallback after a wholesale
+// UpsertBootstrapUsers batch failure (issue #870 review): each entry is
+// upserted on its own, and an entry that still fails while carrying a
+// Slack user id (e.g. the operator re-mapped a Slack id that the store
+// already holds on another row) is retried once with the SlackUserID
+// dropped, keeping the login+role leg — the admin floor the bootstrap
+// exists to guarantee — and skipping only the conflicting Slack
+// attachment.
+func seedBootstrapUsersBestEffort(userStore state.UserStore, seeds []state.User) {
+	const entryErrFmt = "WARNING: bootstrap seed entry %q failed: %v"
+	var seeded, slackDropped, failed int
+	for _, u := range seeds {
+		err := userStore.UpsertBootstrapUsers(context.Background(), []state.User{u})
+		if err == nil {
+			seeded++
+			continue
+		}
+		if u.SlackUserID == "" {
+			failed++
+			log.Printf(entryErrFmt, u.GitHubLogin, err)
+			continue
+		}
+		lean := u
+		lean.SlackUserID = ""
+		if err := userStore.UpsertBootstrapUsers(context.Background(), []state.User{lean}); err != nil {
+			failed++
+			log.Printf(entryErrFmt, lean.GitHubLogin, err)
+			continue
+		}
+		slackDropped++
+		log.Printf("WARNING: bootstrap seed entry %q seeded without slack user %q (identity conflict; existing store row dropped it)", lean.GitHubLogin, u.SlackUserID)
+	}
+	log.Printf("bootstrap user seeding complete (%d seeded, %d without slack id, %d failed of %d entries)", seeded, slackDropped, failed, len(seeds))
 }
 
 // buildBootstrapUsers assembles the idempotent startup seed for the hub
@@ -140,8 +179,10 @@ func seedBootstrapUsers(userStore state.UserStore, adminUsers, allowedUsers []st
 // (admins win over members; the store itself never downgrades an existing
 // admin) — and each login keeps at most one Slack user id, so a
 // pathological map (two Slack ids for one login) cannot make the whole
-// atomic seed batch fail on an identity conflict. Every entry is stamped
-// "bootstrap" for provenance.
+// atomic seed batch fail on an identity conflict. (A collision between a
+// seed entry's Slack id and a *different* store row is invisible here; it
+// is handled by seedBootstrapUsersBestEffort's per-entry fallback.)
+// Every entry is stamped "bootstrap" for provenance.
 func buildBootstrapUsers(adminUsers, allowedUsers []string, slackMap map[string]string) []state.User {
 	var seeds []state.User
 	byLogin := map[string]int{} // case-insensitive login → seed index

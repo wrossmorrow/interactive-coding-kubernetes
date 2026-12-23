@@ -252,8 +252,12 @@ type Config struct {
 	// Users augments the static UserMap for unified Slack→GitHub identity
 	// (issue #870): for a sender with no static mapping entry,
 	// Users.LookupBySlack is consulted for the resolved GitHub login, which
-	// is stamped onto /plan and /audit session creates' Author. Nil = the
-	// static UserMap alone (today's behavior).
+	// is stamped onto /plan and /audit session creates' Author and used by
+	// the repo-scope authCheck as its identity resolver; store-resolved
+	// readonly senders are also denied the session-creating commands here
+	// (the trusted internal dispatch path carries no browser identity, so
+	// the hub-side readonly gate is inert for them). Nil = the static
+	// UserMap alone (today's behavior).
 	Users SlackUserResolver
 	// SlackAPIBaseURL overrides the Slack Web API base (tests).
 	SlackAPIBaseURL string
@@ -544,19 +548,44 @@ func (l *Listener) githubLoginFor(userID string) (string, bool) {
 	return login, ok
 }
 
-// authorLogin resolves the invoking member's GitHub login for session
-// Author attribution (issue #870): the static Config.UserMap entry first,
-// then the optional Users store (LookupBySlack). "" when neither resolves
-// — the session then carries no author, exactly like an unmapped sender
-// today.
+// storeUser resolves the sender's UserStore row via LookupBySlack
+// (issue #870 unified Slack→GitHub identity); nil when no store is
+// configured, the sender is absent, or the lookup errors — store-only
+// resolution is an augmentation, never a hard dependency.
+func (l *Listener) storeUser(ctx context.Context, userID string) *state.User {
+	if l.users == nil {
+		return nil
+	}
+	if u, err := l.users.LookupBySlack(ctx, userID); err == nil && u != nil {
+		return u
+	}
+	return nil
+}
+
+// authorLogin resolves the invoking member's GitHub login: the static
+// Config.UserMap entry first, then the optional Users store
+// (LookupBySlack). "" when neither resolves — the session then carries no
+// author, exactly like an unmapped sender today.
 func (l *Listener) authorLogin(ctx context.Context, userID string) string {
 	if login, ok := l.githubLoginFor(userID); ok {
 		return login
 	}
-	if l.users != nil {
-		if u, err := l.users.LookupBySlack(ctx, userID); err == nil && u != nil {
-			return u.GitHubLogin
-		}
+	if u := l.storeUser(ctx, userID); u != nil {
+		return u.GitHubLogin
+	}
+	return ""
+}
+
+// readonlyDeny enforces the hub-level readonly role on the session-
+// creating Slack commands (issue #870): the trusted internal dispatch
+// path carries no browser identity, so the hub's readonly session gate is
+// inert here and the listener checks the role itself. Only senders the
+// UserStore knows carry a role — static-map-only senders have no hub role
+// row and pass unchanged (backward compatible with the pre-UserStore
+// behavior).
+func (l *Listener) readonlyDeny(ctx context.Context, userID string) string {
+	if u := l.storeUser(ctx, userID); u != nil && u.Role == state.UserRoleReadOnly {
+		return "not authorized: your hub role is readonly"
 	}
 	return ""
 }
@@ -564,16 +593,21 @@ func (l *Listener) authorLogin(ctx context.Context, userID string) string {
 // authCheck is the fail-closed per-user repo-scope gate (issue #584), run
 // after the allowlist gate and before any session creation, thread record,
 // or GitHub call. With no Authorizer configured (repo-scope enforcement
-// off) it always allows and reports no login. With enforcement on: an
-// unmapped sender is denied every command ("no GitHub login mapped"), and a
-// mapped sender must hold at least minPerm on repo or the reply is the
-// existence-hiding "not authorized for <repo>".
+// off) it always allows and reports no login. Identity resolution
+// (issue #870) uses the SAME resolver as session Author attribution — the
+// static Config.UserMap first, then the optional Users store
+// (LookupBySlack) — so a store-only sender is authorized against its
+// resolved GitHub login instead of being denied as unmapped while still
+// getting Author attribution. With enforcement on: an unresolved sender is
+// denied every command ("no GitHub login mapped"), and a resolved sender
+// must hold at least minPerm on repo or the reply is the existence-hiding
+// "not authorized for <repo>".
 func (l *Listener) authCheck(ctx context.Context, userID, repo string, minPerm hub.RepoPermission) (login, deny string) {
 	if l.authorizer == nil {
 		return "", ""
 	}
-	login, mapped := l.githubLoginFor(userID)
-	if !mapped {
+	login = l.authorLogin(ctx, userID)
+	if login == "" {
 		return "", "not authorized: no GitHub login mapped for your Slack user"
 	}
 	return login, l.checkRepoPermission(ctx, login, repo, minPerm)
@@ -895,6 +929,11 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 		l.replyEphemeral(ctx, sp, "usage: /plan <repo> <prompt> (repo as owner/name)")
 		return
 	}
+	if deny := l.readonlyDeny(ctx, sp.UserID); deny != "" {
+		l.logf("slackbot: /plan denied for user=%s: %s", sp.UserID, deny)
+		l.replyEphemeral(ctx, sp, deny)
+		return
+	}
 	if _, deny := l.authCheck(ctx, sp.UserID, repo, hub.PermRead); deny != "" {
 		l.logf("slackbot: /plan denied for repo %s: %s", repo, deny)
 		l.replyEphemeral(ctx, sp, deny)
@@ -1010,6 +1049,11 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 	}
 	if repo == "" || !validRepo(repo) {
 		l.replyEphemeral(ctx, sp, usage)
+		return
+	}
+	if deny := l.readonlyDeny(ctx, sp.UserID); deny != "" {
+		l.logf("slackbot: /audit denied for user=%s: %s", sp.UserID, deny)
+		l.replyEphemeral(ctx, sp, deny)
 		return
 	}
 	if _, deny := l.authCheck(ctx, sp.UserID, repo, hub.PermRead); deny != "" {

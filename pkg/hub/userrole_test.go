@@ -110,6 +110,52 @@ func TestSessionCreateRoleGate(t *testing.T) {
 	}
 }
 
+// TestSessionForkRoleGate verifies the issue #870 review fix: a fork
+// spawns a brand-new sandbox-backed session, so POST
+// /api/sessions/{id}/fork fails closed with 403 for a readonly caller
+// even though the session-write gate is repo scope — which is orthogonal
+// to hub role. Member behavior is unchanged.
+func TestSessionForkRoleGate(t *testing.T) {
+	t.Parallel()
+	srv, _ := newRoleTestServer(t)
+	h := srv.Routes()
+
+	// alice creates a repo-less session to fork (a repo-less fork of one's
+	// own session passes requireSessionWrite for the Author — exactly the
+	// bypass the role gate closes).
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, roleCreateRequest(t, "alice", `{"name":"fork-source"}`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var src sessions.Metadata
+	if err := json.Unmarshal(rec.Body.Bytes(), &src); err != nil {
+		t.Fatal(err)
+	}
+	srv.WaitProvisions()
+
+	fork := func(user string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := authRequest(t, http.MethodPost, "/api/sessions/"+src.SessionID+"/fork")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-User", user)
+		req.Body = io.NopCloser(strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// readonly: 403, no forked session.
+	if rec := fork("carol"); rec.Code != http.StatusForbidden {
+		t.Fatalf("fork as readonly status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// member: unchanged 201 behavior.
+	if rec := fork("bob"); rec.Code != http.StatusCreated {
+		t.Fatalf("fork as member status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	srv.WaitProvisions()
+}
+
 // TestSessionCreateWithoutUserStoreUnchanged pins the backward-compatible
 // contract (issue #870): with no UserStore configured (DirStore/dev mode),
 // the static allowlist behavior is unchanged — no role is resolved and no

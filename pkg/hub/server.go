@@ -71,7 +71,8 @@ type Config struct {
 	// hub-level UserRole (state.UserRole: admin/member/readonly — a hub
 	// identity role, distinct from the process --role flag all/web/
 	// ingestor) via LookupByGitHub, records throttled last-login
-	// timestamps, and handleCreateSession fails closed with 403 for
+	// timestamps, and the browser-facing session-creating surfaces
+	// (handleCreateSession, handleForkSession) fail closed with 403 for
 	// readonly callers. Nil (DirStore/dev mode) keeps the static
 	// allowlist behavior unchanged.
 	Users                   state.UserStore
@@ -1513,16 +1514,31 @@ func withInternalDispatchTrust(ctx context.Context) context.Context {
 	return context.WithValue(ctx, internalDispatchTrustedKey{}, true)
 }
 
+// readonlyCreateUser reports the readonly caller blocking a
+// browser-facing session-creating request (issue #870), or ok=false when
+// the caller may create. Shared by handleCreateSession and
+// handleForkSession so the "readonly users create no new sessions"
+// invariant lives at one choke point: repo scope is orthogonal to hub
+// role, so a readonly caller holding PermWrite (or forking their own
+// repo-less session) must not slip through the repo-scope gate. The
+// trusted internal dispatch path carries no browser identity (empty
+// Role) and is exempt — slackbot enforces the role on its own dispatch
+// path; an empty role (no UserStore, unknown user, "none" mode) also
+// passes through unchanged.
+func readonlyCreateUser(r *http.Request) (user string, blocked bool) {
+	if id, ok := IdentityFromContext(r.Context()); ok && id.Role == state.UserRoleReadOnly {
+		return id.User, true
+	}
+	return "", false
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	// Role gate (issue #870): when the configured UserStore resolves the
 	// caller as readonly, session creation fails closed with 403 — closing
 	// the repo-less interactive/analyst creation gap; member/admin behavior
-	// is unchanged. The trusted internal dispatch path (slackbot /plan,
-	// ingestor dispatch) carries no browser identity (its dispatcher
-	// enforced repo scope), so the gate is inert there; an empty role
-	// (no UserStore, unknown user, "none" mode) also passes through.
-	if id, ok := IdentityFromContext(r.Context()); ok && id.Role == state.UserRoleReadOnly {
-		log.Printf("auth: rejected %s %s (user=%q role=readonly, remote=%s)", r.Method, r.URL.Path, id.User, r.RemoteAddr)
+	// is unchanged. See readonlyCreateUser for the choke-point contract.
+	if user, blocked := readonlyCreateUser(r); blocked {
+		log.Printf("auth: rejected %s %s (user=%q role=readonly, remote=%s)", r.Method, r.URL.Path, user, r.RemoteAddr)
 		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "forbidden: readonly users cannot create sessions"})
 		return
 	}
@@ -2771,6 +2787,15 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		// --role=web (issue #520): a fork must spawn a sandbox; fail closed
 		// instead of nil-dereferencing before anything is persisted.
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session fork is unavailable on this replica (no spawner is wired for this role)"})
+		return
+	}
+	// Role gate (issue #870): a fork spawns a brand-new sandbox-backed
+	// session, so the readonly role blocks it just like POST /api/sessions
+	// (readonlyCreateUser) — the session-write gate above is repo scope,
+	// which is orthogonal to hub role.
+	if user, blocked := readonlyCreateUser(r); blocked {
+		log.Printf("auth: rejected %s %s (user=%q role=readonly, remote=%s)", r.Method, r.URL.Path, user, r.RemoteAddr)
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "forbidden: readonly users cannot create sessions"})
 		return
 	}
 	srcID := r.PathValue("id")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
@@ -102,6 +103,116 @@ func TestAuditAuthorFromUserStore(t *testing.T) {
 	creates, _ := d.snapshot()
 	if creates[0].Author != "dave" {
 		t.Fatalf("audit create author = %q, want dave (UserStore.LookupBySlack resolution)", creates[0].Author)
+	}
+}
+
+// TestPlanReadonlySenderDenied verifies the issue #870 review fix: the
+// trusted internal dispatch path carries no browser identity, so the
+// listener enforces the hub readonly role itself — a store-resolved
+// readonly sender is denied /plan before any session create (the
+// /audit twin shares readonlyDeny).
+func TestPlanReadonlySenderDenied(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-42"}
+	th := newMemThreads()
+	resolver := &fakeUserStore{users: map[string]*state.User{
+		"U9": {ID: "u-9", GitHubLogin: "carol", Role: state.UserRoleReadOnly},
+	}}
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U9", func(cfg *Config) {
+		cfg.Users = resolver
+	})
+	payload := slashPayloadFor("U9", "/plan", "o/r do the thing", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-plan-readonly-1", payload)
+	waitFor(t, "readonly denial", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		for _, e := range slack.ephem {
+			if e == "not authorized: your hub role is readonly" {
+				return true
+			}
+		}
+		return false
+	})
+	creates, _ := d.snapshot()
+	if len(creates) != 0 {
+		t.Fatalf("readonly sender created sessions: %v", creates)
+	}
+}
+
+// TestPlanAuthCheckResolvesStoreOnlySender pins the unified identity
+// resolution (issue #870 review fix): under repo-scope enforcement, a
+// sender mapped solely in the UserStore is authorized against the
+// resolved GitHub login (not denied as "no GitHub login mapped") — the
+// same resolver as session Author attribution.
+func TestPlanAuthCheckResolvesStoreOnlySender(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-42"}
+	th := newMemThreads()
+	resolver := &fakeUserStore{users: map[string]*state.User{
+		"U9": {ID: "u-9", GitHubLogin: "dave", Role: state.UserRoleMember},
+	}}
+	az := &fakeAuthorizer{perm: hub.PermWrite, ok: true}
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U9", func(cfg *Config) {
+		cfg.Users = resolver
+		cfg.Authorizer = az
+	})
+	payload := slashPayloadFor("U9", "/plan", "o/r do the thing", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-plan-storeonly-1", payload)
+	waitFor(t, "planner session creation", func() bool {
+		creates, _ := d.snapshot()
+		return len(creates) == 1
+	})
+	creates, _ := d.snapshot()
+	if creates[0].Author != "dave" {
+		t.Fatalf("create author = %q, want dave", creates[0].Author)
+	}
+	if got := az.snapshot(); len(got) == 0 || got[0] != "dave o/r" {
+		t.Fatalf("authorizer calls = %v, want a repo check against the resolved login dave", got)
+	}
+	for _, e := range slack.snapshot() {
+		if e.Text == unmappedDenyMsg {
+			t.Fatalf("store-only sender was denied as unmapped: %+v", e)
+		}
+	}
+}
+
+// TestPlanAuthCheckResolvesStoreOnlySenderDenied verifies the negative
+// leg: a store-only sender whose resolved login lacks repo permission is
+// denied by the repo check itself (existence-hiding message), not by the
+// static-map unmapped path.
+func TestPlanAuthCheckResolvesStoreOnlySenderDenied(t *testing.T) {
+	slack := &slackFake{}
+	srv := newFakeServer(t, slack)
+	d := &fakeDispatch{nextSession: "sess-42"}
+	th := newMemThreads()
+	resolver := &fakeUserStore{users: map[string]*state.User{
+		"U9": {ID: "u-9", GitHubLogin: "dave", Role: state.UserRoleMember},
+	}}
+	az := &fakeAuthorizer{ok: false}
+	l := newTestListenerCfg(t, srv.URL, "http://unused.invalid", d, th, &fakeTokens{token: "ghs"}, "U9", func(cfg *Config) {
+		cfg.Users = resolver
+		cfg.Authorizer = az
+	})
+	payload := slashPayloadFor("U9", "/plan", "o/r do the thing", "")
+	payload["response_url"] = srv.URL + "/ephemeral"
+	drive(t, l, "slash_commands", "e-plan-storeonly-2", payload)
+	waitFor(t, "repo denial", func() bool {
+		slack.mu.Lock()
+		defer slack.mu.Unlock()
+		for _, e := range slack.ephem {
+			if e == "not authorized for o/r" {
+				return true
+			}
+		}
+		return false
+	})
+	creates, _ := d.snapshot()
+	if len(creates) != 0 {
+		t.Fatalf("denied sender created sessions: %v", creates)
 	}
 }
 

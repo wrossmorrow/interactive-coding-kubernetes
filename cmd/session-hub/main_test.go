@@ -1108,6 +1108,39 @@ func TestBuildBootstrapUsers(t *testing.T) {
 	}
 }
 
+// TestSeedBootstrapUsersBatchConflictFallsBackPerEntry covers the
+// issue #870 review fix: a seed entry whose Slack user id is already
+// held by a *different* store row (e.g. the operator re-maps U2 from
+// bob to carol in --slack-user-map) fails the atomic batch wholesale;
+// the per-entry fallback must still seed the adminUsers admin floor and
+// the conflicting entry's login+role leg — dropping only the conflicting
+// Slack attachment — while leaving the pre-existing row untouched.
+func TestSeedBootstrapUsersBatchConflictFallsBackPerEntry(t *testing.T) {
+	t.Parallel()
+	var logMu sync.Mutex
+	var logBuf strings.Builder
+	old := log.Writer()
+	log.SetOutput(&errWriter{mu: &logMu, buf: &logBuf})
+	defer log.SetOutput(old)
+
+	users := state.NewMemoryUserStore()
+	if _, err := users.CreateUser(context.Background(), &state.User{GitHubLogin: "bob", Role: state.UserRoleMember, SlackUserID: "U2", AddedBy: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	// The batch [alice admin, carol member+U2] fails: U2 belongs to bob.
+	seedBootstrapUsers(users, []string{"alice"}, nil, "U2:carol")
+
+	if u, err := users.LookupByGitHub(context.Background(), "alice"); err != nil || u.Role != state.UserRoleAdmin {
+		t.Fatalf("alice = %+v, %v, want admin (the admin floor survives a batch conflict)", u, err)
+	}
+	if u, err := users.LookupByGitHub(context.Background(), "carol"); err != nil || u.Role != state.UserRoleMember || u.SlackUserID != "" {
+		t.Fatalf("carol = %+v, %v, want member seeded without the conflicting slack id", u, err)
+	}
+	if u, err := users.LookupBySlack(context.Background(), "U2"); err != nil || u.GitHubLogin != "bob" {
+		t.Fatalf("LookupBySlack(U2) = %+v, %v, want the pre-existing bob row untouched", u, err)
+	}
+}
+
 // TestSeedBootstrapUsersNilStoreIsNoop pins the DirStore/dev-mode contract
 // (issue #870): seeding is a no-op without a UserStore.
 func TestSeedBootstrapUsersNilStoreIsNoop(t *testing.T) {

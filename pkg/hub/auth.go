@@ -181,6 +181,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if u, err := s.users.LookupByGitHub(r.Context(), id.User); err == nil && u != nil {
 				id.Role = u.Role
 				s.touchUserLastLogin(r.Context(), u)
+			} else if err != nil && !errors.Is(err, state.ErrUserNotFound) {
+				// A store error (e.g. a Postgres blip) leaves the role empty,
+				// which lets the request through un-gated: log it so a silently
+				// disabled readonly gate is at least observable.
+				log.Printf("auth: resolve role for %q: %v", id.User, err)
 			}
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identityContextKey{}, id)))
