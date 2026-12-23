@@ -57,6 +57,12 @@ type Identity struct {
 	// the hub identity role (admin/member/readonly), distinct from the
 	// process --role flag (all/web/ingestor).
 	Role state.UserRole
+	// DisplayName and SlackUserID carry the UserStore profile of the
+	// resolved user (issue #871): populated from the same LookupByGitHub
+	// hit as Role, empty when no UserStore is wired or the caller is not a
+	// known user. Surfaced via GET /api/me; never a token or secret.
+	DisplayName string
+	SlackUserID string
 }
 
 // identityContextKey is the unexported context key for the Identity resolved by
@@ -180,6 +186,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if s.users != nil {
 			if u, err := s.users.LookupByGitHub(r.Context(), id.User); err == nil && u != nil {
 				id.Role = u.Role
+				id.DisplayName = u.DisplayName
+				id.SlackUserID = u.SlackUserID
 				s.touchUserLastLogin(r.Context(), u)
 			} else if err != nil && !errors.Is(err, state.ErrUserNotFound) {
 				// A store error (e.g. a Postgres blip) leaves the role empty,
@@ -220,10 +228,12 @@ func (s *Server) touchUserLastLogin(ctx context.Context, u *state.User) {
 	}
 }
 
-// handleMe serves GET /api/me: the authenticated principal plus the configured
-// logout URL and whether the caller may perform GitHub write actions. The
-// access token itself is never returned. In "none" mode it returns
-// { "authMode": "none", "canWriteGitHub": false }.
+// handleMe serves GET /api/me: the authenticated principal plus the
+// configured logout URL, whether the caller may perform GitHub write
+// actions, and (issue #871) the caller's hub role, display name, and linked
+// Slack user id resolved via the UserStore — empty when no UserStore is
+// wired or the caller is unknown. The access token itself is never returned.
+// In "none" mode it returns { "authMode": "none", "canWriteGitHub": false }.
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.auth.Mode != AuthModeProxyHeaders {
 		writeJSON(w, http.StatusOK, map[string]any{"authMode": "none", "canWriteGitHub": false})
@@ -233,6 +243,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":           id.User,
 		"email":          id.Email,
+		"displayName":    id.DisplayName,
+		"role":           string(id.Role),
+		"slackUserId":    id.SlackUserID,
 		"logoutUrl":      s.auth.LogoutURL,
 		"canWriteGitHub": id.AccessToken != "",
 	})

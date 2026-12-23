@@ -18,6 +18,7 @@
         <button id="view-sessions" type="button" class="view-btn" role="tab" title="Session list and transcript">sessions</button>
         <button id="view-metrics" type="button" class="view-btn" role="tab" title="Factory economics, right-sizing, and funnel">metrics</button>
         <button id="view-flow" type="button" class="view-btn" role="tab" title="Causal pipeline map: release history → in-flight work → Unreleased">flow</button>
+        <button id="view-settings" type="button" class="view-btn" role="tab" title="Profile, display prefs, and (for admins) user management">settings</button>
       </div>
       <!-- Narrow-viewport compact switcher (issue #333): shown below 640px
            in place of the overflowing pill row. CSS show/hide only; both
@@ -28,6 +29,7 @@
         <button id="view-menu-sessions" type="button" class="view-btn" role="menuitem" title="Session list and transcript">sessions</button>
         <button id="view-menu-metrics" type="button" class="view-btn" role="menuitem" title="Factory economics, right-sizing, and funnel">metrics</button>
         <button id="view-menu-flow" type="button" class="view-btn" role="menuitem" title="Causal pipeline map: release history → in-flight work → Unreleased">flow</button>
+        <button id="view-menu-settings" type="button" class="view-btn" role="menuitem" title="Profile, display prefs, and (for admins) user management">settings</button>
       </div>
     </div>
     <div class="tb-right">
@@ -130,6 +132,7 @@
     <div id="board" class="board" hidden></div>
     <div id="metrics" class="metrics" hidden></div>
     <div id="flow-view" class="flow-view" hidden></div>
+    <div id="settings-view" class="settings-view" hidden></div>
     <button id="jump" type="button" hidden>↓ new output</button>
 
     <section id="bottom">
@@ -325,6 +328,7 @@
 <script src="newsession.js"></script>
 <script src="audit.js"></script>
 <script src="cutrelease.js"></script>
+<script src="settings.js"></script>
 <script src="metrics.js"></script>
 </body>
 </html>

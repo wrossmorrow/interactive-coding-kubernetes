@@ -1162,3 +1162,25 @@ button.release-chip { cursor: pointer; background: transparent; font-family: inh
 .draft-deps { font-size: 12px; color: var(--dim); margin-top: 2px; }
 .draft-body { margin-top: 6px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
 .draft-body .md, .draft-body pre { overflow-x: auto; }
+
+/* ── #settings view (issue #871, Phase 2 PR 2.1): Profile & Display card
+   (personal prefs, localStorage-only) + admin-only Users table backed by
+   /api/admin/users. Layout mirrors the read-only .metrics/.flow-view panes. ── */
+.settings-view { flex: 1; overflow: auto; padding: 16px; min-width: 0; }
+.settings-title { margin: 0 0 12px; font-size: 16px; text-transform: lowercase; }
+.settings-card {
+  border: 1px solid var(--borderMuted); border-radius: 8px;
+  padding: 12px 14px; background: var(--bgElevated); margin-bottom: 14px; max-width: 900px;
+}
+.settings-card h3 { margin: 0 0 10px; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.settings-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 13px; }
+.settings-k { color: var(--dim); }
+.settings-prefs { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; font-size: 13px; }
+.settings-pref { display: inline-flex; align-items: center; gap: 6px; }
+.settings-users { overflow-x: auto; }
+.settings-users-status { min-height: 16px; font-size: 12px; margin-bottom: 6px; }
+.settings-add-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.settings-add-form input { width: 150px; }
+.settings-users-table { border-collapse: collapse; font-size: 13px; width: 100%; }
+.settings-users-table th, .settings-users-table td { border-bottom: 1px solid var(--borderMuted); padding: 5px 8px; text-align: left; }
+.settings-users-actions { white-space: nowrap; }

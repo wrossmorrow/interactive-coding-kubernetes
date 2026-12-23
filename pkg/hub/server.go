@@ -919,6 +919,10 @@ const (
 	// policyAdmin: cluster-wide admin surface; requireAdmin gate inside the
 	// handler (e.g. k8s events, unmapped egress-grant listing).
 	policyAdmin routePolicy = "admin"
+	// policyUserAdmin: hub user-registry management surface (issue #871);
+	// gated inside the handler by the Phase 1b context UserRole being admin
+	// (the UserStore role), not the static AuthAdminUsers list.
+	policyUserAdmin routePolicy = "user-admin"
 	// policyRepoRead: repo-scoped read surface; PermRead+ on the target
 	// repo(s), enforced in-handler (filters or existence-hiding 404s).
 	policyRepoRead routePolicy = "repo-read"
@@ -935,7 +939,7 @@ const (
 type RoutePolicyDeclaration struct {
 	Method  string
 	Pattern string
-	Policy  string // a routePolicy value: "public", "admin", "repo-read", "repo-write", "session-write"
+	Policy  string // a routePolicy value: "public", "admin", "user-admin", "repo-read", "repo-write", "session-write"
 }
 
 // RoutePolicyDeclarations returns the browser-facing route table recorded by
@@ -964,7 +968,7 @@ func (s *Server) RoutePolicyDeclarations() []RoutePolicyDeclaration {
 // every /api route carries an explicit authz decision (issue #604). It:
 //
 //   - rejects empty or unknown policies at startup (panic): a route must
-//     declare exactly one of the five routePolicy values;
+//     declare exactly one of the routePolicy values;
 //   - applies the registration-time session-write gate for policySessionWrite
 //     (s.guardSessionWrite), preserving today's wiring;
 //   - otherwise registers the handler as-is — the admin/repoRead/repoWrite
@@ -977,7 +981,7 @@ func (s *Server) RoutePolicyDeclarations() []RoutePolicyDeclaration {
 // the UI fallback carries no API authz.
 func (s *Server) registerRoute(pub *http.ServeMux, method, pattern string, policy routePolicy, h http.HandlerFunc) {
 	switch policy {
-	case policyPublic, policyAdmin, policyRepoRead, policyRepoWrite, policySessionWrite:
+	case policyPublic, policyAdmin, policyUserAdmin, policyRepoRead, policyRepoWrite, policySessionWrite:
 	default:
 		panic(fmt.Sprintf("hub: route %s %s declares unknown route policy %q", method, pattern, policy))
 	}
@@ -1066,6 +1070,14 @@ func (s *Server) publicHandler() http.Handler {
 	// Kubernetes event surface (issue #426): read-only per-namespace
 	// core/v1 events explaining slow/failed sandbox provisioning (admin-gated).
 	s.registerRoute(pub, "GET", "/api/k8s-events", policyAdmin, s.handleListK8sEvents)
+
+	// Hub user-registry admin API (issue #871, Phase 2 PR 2.1): runtime
+	// collaborator management, strictly gated on the context UserRole being
+	// admin (see requireUserAdmin); Helm auth flags remain bootstrap seeds.
+	s.registerRoute(pub, "GET", "/api/admin/users", policyUserAdmin, s.handleAdminListUsers)
+	s.registerRoute(pub, "POST", "/api/admin/users", policyUserAdmin, s.handleAdminCreateUser)
+	s.registerRoute(pub, "PATCH", "/api/admin/users/{id}", policyUserAdmin, s.handleAdminUpdateUser)
+	s.registerRoute(pub, "DELETE", "/api/admin/users/{id}", policyUserAdmin, s.handleAdminDeleteUser)
 
 	// Deployment record surface (issue #496): read-only post-release
 	// deployment records posted by CI via POST /internal/deployments;

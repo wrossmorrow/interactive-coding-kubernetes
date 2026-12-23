@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "fork.js", "sessionactions.js", "newsession.js", "audit.js", "cutrelease.js", "metrics.js"];
+const UI_SCRIPTS = ["app.js", "egress.js", "k8sevents.js", "board.js", "flow.js", "fork.js", "sessionactions.js", "newsession.js", "audit.js", "cutrelease.js", "settings.js", "metrics.js"];
 const readUI = (f) => readFileSync(path.join(__dirname, "static", f), "utf8");
 
 const baseMeta = {
@@ -163,7 +163,7 @@ class FakeElement {
   get innerHTML() { return ""; }
 }
 
-function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, boardResponse = null, boardStatus = 200, boardFailMsg = null, boardPageResolver = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
+function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = null, repoList = null, repoListStatus = 200, holdRepos = false, meResponse = undefined, adminUsersResponse = null, boardResponse = null, boardStatus = 200, boardFailMsg = null, boardPageResolver = null, storedView = null, hash = "", sessionsList = null, boardActionFail = null, boardActionFailMsg = "forbidden: github actions require proxy-headers auth", boardActionFailWhen = null, boardIssueWarning = null, metricsRecords = null, metricsStatus = 200, archivedMetricsSamples = null, archivedMetricsStatus = 200, holdMetrics = false, holdArchivedMetrics = false, thinkingLevels = null, cmdState = null, modelsResponse = null, refreshDebounceMs = 25,
   prDiffStatus = 200, prDiffBody = null, prActionFail = null, prActionFailMsg = "PR has merge conflicts", confirmAnswer = true,
   cancelStatus = 202, cancelErrorMsg = "github actions write scope missing", cancelLockMs = 5 * 60 * 1000, closedBoardResponse = null, cancelRefreshFail = false,
   workflowDispatchTarget = null, createStatus = null, provisionSlowMs = null, sessionStorage: sharedSessionStorage = null,
@@ -286,7 +286,7 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
     "#cr-workflow", "#cr-ref-wrap", "#cr-dry-run-wrap", "#cr-force-tag-wrap",
     "#view-menu", "#egress-modal", "#tb-egress",
     "#tb-events", "#k8s-events-modal", "#provision-events", "#deploy-modal",
-    "#drafts-panel", "#session-tabs",
+    "#drafts-panel", "#session-tabs", "#settings-view",
   ]) getEl(sel).hidden = true;
 
   const document = {
@@ -398,6 +398,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       return ok({ sessionId: meta.session_id, samples: archivedMetricsSamples || [] });
     }
     if (url === "/api/me") return ok(meResponse === undefined ? { authMode: "none" } : meResponse);
+    // Issue #871: admin Users API (GET list by default; mutations are
+    // stubbed per-test via env.context.fetch overrides).
+    if (url === "/api/admin/users") return ok(adminUsersResponse || { success: true, users: [] });
     // Issue #363/#367: EgressGrant escalation surface (GET list + approve/deny).
     // Issue #427: live Kubernetes events surface (GET /api/k8s-events with
     // type/namespace/object filters). Default null → enabled:false (LocalSpawner).
@@ -939,6 +942,7 @@ async function bootApp(opts) {
     else if (opts.hash.startsWith("#s/") && bootViewName !== "sessions") bootViewName = "sessions";
     // Issue #756: canonical view hashes (#factory?…/#flow?…/#metrics/#sessions)
     // name the boot view, mirroring bootView()'s hash-over-store precedence.
+    else if (hashView === "settings") bootViewName = "settings";
     else if (["factory", "flow", "metrics", "sessions"].includes(hashView)) bootViewName = hashView;
   }
   const title = (opts && opts.metaOverride && opts.metaOverride.session_name) || baseMeta.session_name;
@@ -949,6 +953,8 @@ async function bootApp(opts) {
       if (env.element("#view-metrics").classList.contains("active") && env.element("#metrics").hidden === false) return env;
     } else if (bootViewName === "flow") {
       if (env.element("#view-flow").classList.contains("active") && env.element("#flow-view").hidden === false) return env;
+    } else if (bootViewName === "settings") {
+      if (env.element("#view-settings").classList.contains("active") && env.element("#settings-view").hidden === false) return env;
     } else if (env.element("#tb-title").textContent === title) {
       return env;
     }
@@ -14753,4 +14759,174 @@ test("renderMarkdown paints a raw JSON verdict as a copyable json code block (is
   const prose = 'Set "verdict": {"ok": true} inline in the config.';
   env.context.renderMarkdown(target, prose);
   assert.equal(handedToMarked, prose, "prose with an inline {...} mention is untouched");
+});
+
+// ---------------------------------------------------------------- #settings view (issue #871, Phase 2 PR 2.1)
+
+// Walk a FakeElement subtree (querySelectorAll is [] in the fake DOM) and
+// collect nodes matching a predicate.
+function settingsWalk(root, fn) {
+  for (const c of root.children || []) {
+    if (c && typeof c === "object" && c.children) {
+      fn(c);
+      settingsWalk(c, fn);
+    }
+  }
+}
+function settingsByClass(root, cls) {
+  const out = [];
+  settingsWalk(root, (n) => { if (n.classList.contains(cls)) out.push(n); });
+  return out;
+}
+function settingsTexts(root) {
+  const out = [];
+  settingsWalk(root, (n) => { if (n._text) out.push(n._text); });
+  return out;
+}
+function settingsButton(root, text) {
+  let found = null;
+  settingsWalk(root, (n) => { if (!found && n.tagName === "BUTTON" && n._text === text) found = n; });
+  return found;
+}
+
+test("#settings hash boots the settings view with a whoami card from /api/me", async () => {
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", displayName: "Alice A", role: "admin", slackUserId: "U0ALICE" },
+    adminUsersResponse: { success: true, users: [] },
+  });
+  const view = env.element("#settings-view");
+  assert.equal(env.element("#view-settings").classList.contains("active"), true, "settings pill is active");
+  assert.equal(view.hidden, false, "#settings-view is shown");
+  assert.equal(env.element("#board").hidden, true, "board pane stays hidden in settings");
+  assert.equal(env.element("#view-sessions").classList.contains("active"), false, "sessions pill is not active");
+  const texts = settingsTexts(view);
+  for (const want of ["alice", "Alice A", "U0ALICE", "admin"]) {
+    assert.ok(texts.includes(want), `whoami card shows ${JSON.stringify(want)} (texts=${JSON.stringify(texts)})`);
+  }
+  // Admin role renders the Users card and reads the admin API.
+  assert.ok(settingsTexts(view).includes("Users"), "admin sees the Users card");
+  assert.ok(env.calls.some((c) => c.url === "/api/admin/users"), "GET /api/admin/users fired");
+});
+
+test("#settings hides the Users card from non-admins and unknown callers", async () => {
+  for (const me of [
+    { user: "bob", role: "member" },
+    { authMode: "none", canWriteGitHub: false },
+  ]) {
+    const env = await bootApp({ hash: "#settings", meResponse: me });
+    const view = env.element("#settings-view");
+    assert.ok(!settingsTexts(view).includes("Users"), `no Users card for ${JSON.stringify(me)}`);
+    assert.ok(!env.calls.some((c) => c.url === "/api/admin/users"), "no admin API call for non-admin");
+    assert.ok(settingsTexts(view).includes("Profile & Display"), "Profile & Display card renders for everyone");
+  }
+});
+
+test("#settings users card: inline Add, Edit Role, and Remove drive /api/admin/users", async () => {
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [
+      { id: "u1", github_login: "bob", display_name: "Bob", role: "member", added_at: "2025-01-01T00:00:00Z", last_login_at: null },
+    ] },
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsByClass(view, "settings-users-table").length > 0, { what: "users table" });
+
+  const mutations = [];
+  let users = [
+    { id: "u1", github_login: "bob", display_name: "Bob", role: "member", added_at: "2025-01-01T00:00:00Z" },
+  ];
+  env.context.fetch = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    mutations.push({ method, url, body });
+    if (url === "/api/me") return { ok: true, json: async () => ({ user: "alice", role: "admin" }) };
+    if (url === "/api/admin/users" && method === "GET") return { ok: true, json: async () => ({ success: true, users }) };
+    if (url === "/api/admin/users" && method === "POST") {
+      users.push({ id: "u2", github_login: body.github_login, display_name: body.display_name, role: body.role });
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    const m = /^\/api\/admin\/users\/([^/]+)$/.exec(url);
+    if (m && method === "PATCH") {
+      const u = users.find((x) => x.id === m[1]);
+      if (u && body.role) u.role = body.role;
+      return { ok: true, json: async () => ({ success: true, user: u }) };
+    }
+    if (m && method === "DELETE") {
+      users = users.filter((x) => x.id !== m[1]);
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  // Re-render the card against the mutable store (leaving + re-entering the view).
+  env.element("#view-sessions").click();
+  await drainMicrotasks();
+  env.element("#view-settings").click();
+  await waitFor(() => settingsTexts(view).includes("Bob"), { what: "users re-render" });
+
+  // Add: fill the inline form and submit.
+  let loginInput = null;
+  settingsWalk(view, (n) => { if (n.placeholder === "github login") loginInput = n; });
+  assert.ok(loginInput, "add form has a github-login input");
+  let nameInput = null;
+  settingsWalk(view, (n) => { if (n.placeholder === "display name") nameInput = n; });
+  loginInput.value = "erin";
+  nameInput.value = "Erin";
+  let roleSelect = null;
+  settingsWalk(view, (n) => { if (n.tagName === "SELECT" && n.children.some((c) => c._text === "member")) roleSelect = n; });
+  assert.ok(roleSelect, "role select renders");
+  roleSelect.value = "member";
+  const addBtn = settingsButton(view, "Add user");
+  assert.ok(addBtn, "Add user button renders");
+  addBtn.click();
+  await waitFor(() => settingsTexts(view).includes("erin"), { what: "added user row" });
+  const add = mutations.find((m) => m.method === "POST");
+  assert.deepEqual(add && add.body, { github_login: "erin", display_name: "Erin", role: "member" });
+
+  // Edit role via the row's prompt-driven control.
+  env.context.window.prompt = () => "readonly";
+  const editBtns = [];
+  settingsWalk(view, (n) => { if (n.tagName === "BUTTON" && n._text === "Edit role") editBtns.push(n); });
+  assert.equal(editBtns.length, 2, "each user row has an Edit role control");
+  editBtns[0].click();
+  await waitFor(() => mutations.some((m) => m.method === "PATCH"), { what: "role PATCH" });
+  assert.deepEqual(mutations.find((m) => m.method === "PATCH").body, { role: "readonly" });
+
+  // Remove (confirm stub defaults to true).
+  const removeBtns = [];
+  settingsWalk(view, (n) => { if (n.tagName === "BUTTON" && n._text === "Remove") removeBtns.push(n); });
+  removeBtns[0].click();
+  await waitFor(() => mutations.some((m) => m.method === "DELETE"), { what: "DELETE" });
+  assert.equal(mutations.find((m) => m.method === "DELETE").url, "/api/admin/users/u1");
+});
+
+test("#settings display prefs persist to localStorage (theme + transcript defaults)", async () => {
+  const env = await bootApp({ hash: "#settings", meResponse: { user: "alice", role: "member" } });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsByClass(view, "settings-prefs").length > 0, { what: "prefs block" });
+
+  // Theme select: pinning light stores the choice and sets data-theme.
+  let themeSel = null;
+  settingsWalk(view, (n) => { if (n.tagName === "SELECT" && themeSel == null) themeSel = n; });
+  assert.ok(themeSel, "theme select renders");
+  themeSel.value = "light";
+  themeSel.onchange({ target: themeSel });
+  assert.equal(env.storage.get("piworkbench.theme"), '"light"', "theme choice persisted");
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light", "data-theme pinned");
+  // Back to auto: the stored choice and the attribute are both removed.
+  themeSel.value = "auto";
+  themeSel.onchange({ target: themeSel });
+  assert.equal(env.storage.get("piworkbench.theme"), undefined, "auto clears the stored theme");
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), null, "auto unpins data-theme");
+
+  // Transcript defaults: checkboxes mirror the footer store keys.
+  const boxes = [];
+  settingsWalk(view, (n) => { if (n.type === "checkbox") boxes.push(n); });
+  assert.equal(boxes.length, 2, "show-thinking + expand-tools checkboxes render");
+  boxes[0].checked = true;
+  boxes[0].onchange({ target: boxes[0] });
+  assert.equal(env.storage.get("piworkbench.show-thinking"), "true", "show-thinking persisted");
+  assert.ok(env.document.body.classList.contains("show-thinking"), "body class follows the toggle");
 });
