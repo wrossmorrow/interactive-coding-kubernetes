@@ -10,8 +10,10 @@ package hub
 // split-topology-safe path (active → prompt, paused → resume-then-prompt,
 // closed → fork), the watch is at-most-once per (repo, tag), the closed
 // path must not consume the wave wrap-up's WaveWrapUpAt guard, a permanently
-// failing store read still terminates at the timeout bound, a rolled_back
-// deployment record fast-fails, and the settle verdict is pinned to the cut:
+// failing store read still terminates at the timeout bound, a single
+// failing source still fast-fails on the surviving source's FAILED
+// observation but never settles prematurely, a rolled_back deployment
+// record fast-fails, and the settle verdict is pinned to the cut:
 // a stale pre-cut deployment record and an other-tag deployment record must
 // not supply the observation that settles this (repo, tag) watch (a false
 // SETTLED would mask the zero-workflow miss).
@@ -768,4 +770,83 @@ func TestReleaseWatchPostCutDeploymentCorroboratesSettle(t *testing.T) {
 	if !strings.Contains(p, releaseWatchOutcomeSettled) {
 		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
 	}
+}
+
+// failingDeploymentStore fails every deployment-record query, simulating a
+// DeploymentStore outage for the process lifetime.
+type failingDeploymentStore struct {
+	state.DeploymentStore
+}
+
+func (failingDeploymentStore) List(ctx context.Context, repo string) ([]state.DeploymentRecordDoc, error) {
+	return nil, errors.New("deployment store unavailable")
+}
+
+// TestReleaseWatchPartialSourceFailureVerdicts pins the partial-read
+// contract of watchRelease (issue #858 review): when one observation source
+// errors, the healthy source's observations are not discarded — an
+// unambiguous FAILED fast-fail still delivers promptly, while SETTLED stays
+// gated on a clean read (a DeploymentStore outage cannot zero out
+// RepoRecords and bypass the tag-scoped corroboration) and instead the watch
+// reaches its timeout bound with TIMEOUT.
+func TestReleaseWatchPartialSourceFailureVerdicts(t *testing.T) {
+	t.Run("failing job store keeps the failed deployment fast-fail", func(t *testing.T) {
+		t.Parallel()
+		srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+		// Windows an hour out: with a clean read only the FAILED
+		// fast-fail could deliver, and the surviving (deployment)
+		// source supplies it despite the failing JobStore.
+		srv.releaseWatchTiming = releaseWatchTiming{
+			grace:   time.Hour,
+			quiet:   time.Hour,
+			timeout: time.Hour,
+			poll:    time.Millisecond,
+		}
+		srv.jobs = failingJobStore{}
+		updatedAt := releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339)
+		seedDeploymentRecords(t, srv, DeploymentRecord{
+			Repo:        releaseWatchRepo,
+			Tag:         releaseWatchTag,
+			Environment: "production",
+			Status:      DeploymentStatusRolledBack,
+			UpdatedAt:   updatedAt,
+		})
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want 1 (a FAILED fast-fail must not wait for grace or a clean read)", n)
+		}
+		if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeFailed) {
+			t.Fatalf("partial-failure prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeFailed, p)
+		}
+	})
+
+	t.Run("failing deployment store does not settle on the succeeded ledger row", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+		srv.releaseWatchTiming = releaseWatchTiming{
+			grace:   time.Millisecond,
+			quiet:   time.Millisecond,
+			timeout: 50 * time.Millisecond,
+			poll:    time.Millisecond,
+		}
+		srv.deployments = failingDeploymentStore{}
+		seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want exactly 1 TIMEOUT at the budget", n)
+		}
+		p := daemon.lastPrompt()
+		if strings.Contains(p, releaseWatchOutcomeSettled) {
+			t.Fatalf("a failing DeploymentStore must not yield a premature SETTLED (empty scope bypasses corroboration):\n%s", p)
+		}
+		if !strings.Contains(p, releaseWatchOutcomeTimeout) {
+			t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+		}
+	})
 }

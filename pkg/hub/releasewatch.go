@@ -46,11 +46,13 @@ package hub
 // hub restart forgets delivered watches. That is deliberate — the hook stays
 // thin (no sessions-schema change, no store migration) and the worst case is
 // one extra verification turn after a restart. Every step is best-effort: a
-// store read failure is logged and the next tick retries, and nothing here
-// blocks the release handler or the webhook path.
+// store read failure is logged and the next tick retries (a surviving
+// observation's unambiguous FAILED fast-fail still delivers promptly), and
+// nothing here blocks the release handler or the webhook path.
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -290,7 +292,11 @@ func (s *Server) armReleaseWatch(repo, tag, sessionID string, armedAt time.Time)
 }
 
 // watchRelease polls one armed watch until it delivers or the timeout window
-// expires (the timeout bounds the loop, so no goroutine outlives it).
+// expires (the timeout bounds the loop, so no goroutine outlives it). Under a
+// partial read (one source failing) only the unambiguous FAILED fast-fail is
+// honored: SETTLED stays gated on a clean read, so a DeploymentStore outage
+// (empty scope) cannot zero out RepoRecords and bypass the tag-scoped
+// corroboration.
 func (s *Server) watchRelease(w *releaseWatch) {
 	ctx := context.Background()
 	for {
@@ -308,12 +314,17 @@ func (s *Server) watchRelease(w *releaseWatch) {
 			// provably terminates even when every read keeps
 			// failing.
 			log.Printf("release watch: observe %s@%s: %v", w.repo, w.tag, err)
-			if !time.Now().Before(w.cutAt.Add(w.timing.timeout)) {
-				s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout)
-				return
-			}
-		} else if decision := releaseWatchDecide(w, obs, scope, time.Now()); decision.Done {
+		}
+		decision := releaseWatchDecide(w, obs, scope, time.Now())
+		if decision.Done && (err == nil || decision.Outcome == releaseWatchOutcomeFailed) {
 			s.deliverReleaseWatch(ctx, w, decision.Outcome)
+			return
+		}
+		if err != nil && !time.Now().Before(w.cutAt.Add(w.timing.timeout)) {
+			// Past the timeout budget with reads still failing, the
+			// watch delivers TIMEOUT — never a verdict that would
+			// depend on the failed read's completeness.
+			s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout)
 			return
 		}
 		time.Sleep(w.timing.poll)
@@ -326,16 +337,19 @@ func (s *Server) watchRelease(w *releaseWatch) {
 // DeploymentStore record for the tag updated at/after the cut. The cut pin on
 // the deployment source keeps a stale pre-cut record — e.g. a verified row a
 // previous incarnation of a deleted, re-cut release left behind for the same
-// tag — from settling this watch on arbitrarily old evidence. Both sources are
-// fail-open: a failing read is logged and contributes nothing.
+// tag — from settling this watch on arbitrarily old evidence. Both sources
+// fail open: a failing read contributes nothing and is combined with the
+// other's via errors.Join (so neither error is silently lost); the surviving
+// source's observations still reach the verdict step, including an
+// unambiguous failed one (the caller keeps SETTLED gated on a clean read).
 func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]releaseWatchObservation, releaseWatchScope, error) {
 	var obs []releaseWatchObservation
 	scope := releaseWatchScope{}
-	var firstErr error
+	var errs []error
 	if s.jobs != nil {
 		jobs, err := s.jobs.ListJobsByRepoKinds(ctx, w.repo, releaseWatchKinds, w.cutAt, releaseWatchJobLimit)
 		if err != nil {
-			firstErr = fmt.Errorf("list jobs: %w", err)
+			errs = append(errs, fmt.Errorf("list jobs: %w", err))
 		}
 		for _, j := range jobs {
 			label := strings.TrimSpace(string(j.Kind))
@@ -356,9 +370,7 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 	if s.deployments != nil {
 		records, err := s.listDeploymentRecords(ctx, w.repo)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("list deployments: %w", err)
-			}
+			errs = append(errs, fmt.Errorf("list deployments: %w", err))
 		}
 		for _, rec := range records {
 			// Any record at all (any tag) marks the repo as
@@ -389,7 +401,7 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			})
 		}
 	}
-	return obs, scope, firstErr
+	return obs, scope, errors.Join(errs...)
 }
 
 // deliverReleaseWatch hands one verdict to the audit session through the
