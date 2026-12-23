@@ -21,5 +21,8 @@
     "pkg/hub/spawner.go",
     "go.mod",
     "go.sum"
-  ]
+  ],
+  "excludeTestsInChangedLines": true,
+  "ignoreCommentsInChangedLines": true,
+  "automergeOnMaintainerApproval": true
 }
