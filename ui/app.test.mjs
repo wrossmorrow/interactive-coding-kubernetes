@@ -2997,6 +2997,87 @@ test("factory board cards derive a cost chip from settings rates (issue #872)", 
   assert.ok(statsText.includes("$10.5 LLM"), `LLM split on the chip, got: ${statsText}`);
 });
 
+test("costRatesReady retries after a failed fetch and ignores superseded responses (issue #878 review)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+
+  // (1) A transient failure must not stick: the settled-null promise is
+  // dropped so later callers (SSE-triggered reloads, view switches) retry.
+  let calls = 0;
+  c.fetch = async () => { calls += 1; throw new Error("network blip"); };
+  assert.equal(await vm.runInContext("costRatesReady()", c), null, "failed fetch resolves null (fail closed)");
+  assert.equal(calls, 1);
+  assert.equal(vm.runInContext("costRatesPromise", c), null, "failure drops the cached promise");
+  const rates = { models: { default: { input: 3, output: 15 } }, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  c.fetch = async () => { calls += 1; return { ok: true, json: async () => ({ success: true, cost_rates: rates }) }; };
+  const got = await vm.runInContext("costRatesReady()", c);
+  assert.equal(calls, 2, "the next call retries the fetch after the transient failure");
+  assert.equal(got, rates, "the retry resolves the fresh rate table");
+  await vm.runInContext("costRatesReady()", c);
+  assert.equal(calls, 2, "a settled success stays cached (no refetch on every reload)");
+
+  // (2) A forced re-fetch (settings save) resolves before a still-in-flight
+  // boot fetch; the late boot response must not clobber the fresh cache.
+  vm.runInContext("costRatesPromise = null; costRatesCache = null;", c);
+  const resolvers = [];
+  c.fetch = () => new Promise((resolve) => resolvers.push(resolve));
+  const bootP = vm.runInContext("costRatesReady()", c);
+  const forcedP = vm.runInContext("costRatesReady(true)", c);
+  assert.equal(resolvers.length, 2, "the forced re-fetch issues its own request");
+  const fresh = { models: { default: { input: 9 } }, compute: { cpuPerHour: 1, gbPerHour: 1 } };
+  resolvers[1]({ ok: true, json: async () => ({ success: true, cost_rates: fresh }) });
+  assert.equal(await forcedP, fresh, "the forced re-fetch resolves with fresh rates");
+  resolvers[0]({ ok: true, json: async () => ({ success: true, cost_rates: rates }) });
+  assert.equal(await bootP, fresh, "the superseded boot fetch yields the fresh cache, not the stale table");
+  assert.equal(vm.runInContext("costRatesCache", c), fresh, "the late boot response did not overwrite the fresh cache");
+});
+
+test("estimateSessionCost returns null for telemetry-less sessions (issue #878 review)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+  c.COST_TEST_RATES = { models: { default: { input: 3, output: 15 } }, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  const r = JSON.parse(vm.runInContext(`JSON.stringify({
+    nullTelemetry: estimateSessionCost(null, null, "m", COST_TEST_RATES),
+    emptyMaps: estimateSessionCost({}, {}, "m", COST_TEST_RATES),
+    tokensOnly: estimateSessionCost({ input: 1000000, output: 500000 }, null, "m", COST_TEST_RATES),
+    rsOnly: estimateSessionCost(null, { cpu_sec: 3600 }, "m", COST_TEST_RATES),
+    noRates: estimateSessionCost({ input: 1 }, null, "m", null),
+  })`, c));
+  assert.equal(r.nullTelemetry, null, "no tokens + no resource_summary → null");
+  assert.equal(r.emptyMaps, null, "empty maps carry no telemetry → null");
+  assert.ok(r.tokensOnly && r.tokensOnly.total > 0, "tokens-only sessions still cost");
+  assert.ok(r.rsOnly && r.rsOnly.compute > 0, "resource-summary-only sessions still cost");
+  assert.equal(r.noRates, null, "fail closed when rates are unavailable");
+});
+
+test("factory board omits the cost chip for telemetry-less cards (issue #878 review)", async () => {
+  const bareCard = {
+    ...boardLiveCard,
+    issue_number: 24,
+    issue: { ...boardLiveCard.issue, number: 24 },
+    sessions: [
+      { session_id: "sess_bare", session_name: "bare", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z" },
+    ],
+  };
+  const env = await bootApp({
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [bareCard] },
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { default: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } },
+        compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+      },
+    },
+  });
+  env.element("#view-factory").click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const cardEl = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const statsText = textTree(findChildrenByClass(cardEl, "board-stats")[0]);
+  assert.ok(!statsText.includes("cost ~"), `no all-zero cost chip for a telemetry-less card, got: ${statsText}`);
+});
+
 // ── task status chips (issue #734) ──
 
 // One open-issue card with a planner session + a linked session; the tests
@@ -11381,6 +11462,45 @@ test("metrics Estimated cost panel derives LLM $/Compute $ from settings rates (
   assert.ok(text.includes("LLM $"), `LLM rollup line, got: ${text}`);
   assert.ok(text.includes("Compute $"), `compute rollup line, got: ${text}`);
   assert.ok(text.includes("#settings rates"), "panel attributes the rates to #settings");
+});
+
+test("metrics Estimated cost panel sorts card rows by numeric total, not formatted text (issue #878 review)", async () => {
+  // $9.50 vs $12.30: lexicographic sort of the formatted strings would put
+  // "$9.50" above "$12.3" (digit-boundary inversion); the numeric sort must
+  // rank the $12.30 card first.
+  const costCard = (num, tokens) => ({
+    ...boardLiveCard,
+    issue_number: num,
+    issue: { ...boardLiveCard.issue, number: num },
+    sessions: [
+      { session_id: `sess_${num}`, session_name: `w${num}`, session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", tokens },
+    ],
+  });
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: {
+      generated_at: "2025-01-04T00:00:00Z",
+      github_configured: true,
+      cards: [
+        costCard(101, { input: 1000000, output: 433334 }), // 1M×$3/1M + 433334×$15/1M ≈ $9.50
+        costCard(202, { input: 4100000, output: 0 }),      // 4.1M×$3/1M = $12.30
+      ],
+    },
+    costRatesResponse: {
+      success: true,
+      cost_rates: {
+        models: { default: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } },
+        compute: { cpuPerHour: 0, gbPerHour: 0 },
+      },
+    },
+  });
+  await waitFor(() => textTree(env.element("#metrics")).includes("Estimated cost"), { what: "estimated cost panel" });
+  const text = textTree(env.element("#metrics"));
+  const iBig = text.indexOf("owner/repo#202");
+  const iSmall = text.indexOf("owner/repo#101");
+  assert.ok(iBig >= 0 && iSmall >= 0, `both cost rows render, got: ${text}`);
+  assert.ok(iBig < iSmall, `highest-cost row first ($12.30 before $9.50), got: ${text}`);
 });
 
 test("metrics view window + repo filters re-aggregate in place and persist", async () => {

@@ -259,11 +259,15 @@ function renderMetricsCostPanel(sessions, board) {
     const e = cardCostEstimate(c, rates);
     if (!e || (!e.llm && !e.compute)) continue;
     const num = (c.issue_number || c.pr_number) || "?";
-    rows.push([`${c.repo || "(repo)"}#${num}`, fmtCost(e.llm), fmtCost(e.compute), fmtCost(e.total)]);
+    // Keep numeric totals in the rows and format only at render time: the
+    // sort must be numeric on the total, not lexicographic on "$9.50"-style
+    // formatted text (digit-boundary inversions).
+    rows.push([`${c.repo || "(repo)"}#${num}`, e.llm, e.compute, e.total]);
   }
-  rows.sort((a, b) => String(b[3]).localeCompare(String(a[3])));
+  rows.sort((a, b) => b[3] - a[3]);
   if (rows.length) {
-    panel.append(metricsTable(["task/card", "LLM $", "Compute $", "Total"], rows));
+    panel.append(metricsTable(["task/card", "LLM $", "Compute $", "Total"],
+      rows.map((r) => [r[0], fmtCost(r[1]), fmtCost(r[2]), fmtCost(r[3])])));
   }
   return panel;
 }

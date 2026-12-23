@@ -1049,19 +1049,25 @@ let costRatesPromise = null;
 // costRatesReady resolves the rate table (null on any failure — rollups
 // fail closed by rendering no cost). force re-fetches (the settings editor
 // calls it after a save so the Factory/Flow/Metrics chips pick up new rates).
+// A failed fetch drops the cached promise so later calls retry (a transient
+// boot failure must not hide cost chips for the page lifetime), and cache
+// writes are guarded against supersession (a slower in-flight fetch — e.g. a
+// boot fetch overtaken by a forced re-fetch — must not clobber fresher rates).
 function costRatesReady(force = false) {
   if (force || !costRatesPromise) {
     costRatesCache = null;
-    costRatesPromise = fetch("/api/settings/cost-rates")
+    const p = fetch("/api/settings/cost-rates")
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => {
+        if (costRatesPromise !== p) return costRatesCache;
         costRatesCache = j && j.success && j.cost_rates ? j.cost_rates : null;
         return costRatesCache;
       })
       .catch(() => {
-        costRatesCache = null;
+        if (costRatesPromise === p) { costRatesCache = null; costRatesPromise = null; }
         return null;
       });
+    costRatesPromise = p;
   }
   return costRatesPromise;
 }
@@ -1082,13 +1088,17 @@ function sessionModelId(s) {
 
 // estimateSessionCost derives one session's LLM $ and Compute $ from its
 // tokens map, ResourceSummary, model id, and the rate table. Returns
-// { llm, compute, total } or null when rates are unavailable.
+// { llm, compute, total } or null when rates are unavailable or the session
+// carries no costable telemetry at all (no tokens map and no
+// resource_summary) — telemetry-less sessions contribute no chip instead of
+// an all-zero "cost ~$0.00" rollup.
 function estimateSessionCost(tokens, rs, modelId, rates) {
   if (!rates || !rates.compute) return null;
+  const t = tokens || {};
+  if (!Object.keys(t).length && !(rs && Object.keys(rs).length)) return null;
   const mr = costRatesFor(rates, modelId);
   let llm = 0;
   if (mr) {
-    const t = tokens || {};
     llm = ((Number(t.input) || 0) * (Number(mr.input) || 0)
       + (Number(t.output) || 0) * (Number(mr.output) || 0)
       + (Number(t.cacheRead) || 0) * (Number(mr.cacheRead) || 0)
