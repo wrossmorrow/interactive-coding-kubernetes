@@ -1485,3 +1485,69 @@ func TestUnparsedFilesPreservedAcrossWriteThrough(t *testing.T) {
 		t.Fatalf("repaired files section not persisted: %+v", env.Files)
 	}
 }
+
+// TestUpsertPRCacheMergedEnvNoStaleFilesClobber pins the #906 review
+// follow-up: in upsertPRCacheErr the preserved raw files capture must be
+// cleared whenever fresh parsed in-memory files supersede it. When this
+// replica holds fresh parsed files, a stale unparsedFiles retention exists
+// for the key, AND the peer's stored watermark is ahead of ours (forcing the
+// mergedEnv path inside the store mutate callback), the freshly marshaled
+// files section must survive — the stale unreadable raw blob must not
+// clobber it (there may be no later write-through to repair a terminal
+// merged PR's row).
+func TestUpsertPRCacheMergedEnvNoStaleFilesClobber(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+	key := "o/r#52"
+
+	// Seed the shared row with a watermark (opened+merged) ahead of ours so
+	// the mergedEnv path runs on the write-through.
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			Data: []byte(repairedVersionFilesRow),
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	w.mu.Lock()
+	w.prNotified[key] = prNotifyMark{Opened: true} // behind the peer's mark
+	w.filesData[key] = []PullFileDetail{{Filename: "fresh.go", Additions: 3}}
+	w.unparsedFiles[key] = json.RawMessage("[42]") // stale retention
+	w.mu.Unlock()
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var data []byte
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			data = r.Data
+		}
+	}
+	if data == nil {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	env, ok, failed := decodePREnvelopeDetailed(data)
+	if !ok || len(failed) != 0 {
+		t.Fatalf("merged-env write-through clobbered fresh files with the stale raw section: ok=%v failed=%v", ok, failed)
+	}
+	if len(env.Files) != 1 || env.Files[0].Filename != "fresh.go" {
+		t.Fatalf("fresh files section lost from stored row: %+v", env.Files)
+	}
+	// The retention must have been pruned by the parsed apply.
+	w.mu.Lock()
+	if _, still := w.unparsedFiles[key]; still {
+		w.mu.Unlock()
+		t.Fatal("fresh parsed files did not prune the retention")
+	}
+	w.mu.Unlock()
+}

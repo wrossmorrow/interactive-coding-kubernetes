@@ -1156,6 +1156,10 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	preservedFiles, hasPreserved := w.unparsedFiles[key]
 	if len(env.Files) > 0 {
 		delete(w.unparsedFiles, key)
+		// Clear preservedFiles too: the mutate callback below uses it
+		// unguarded in the mergedEnv path, and stale retained raw must not
+		// clobber freshly marshaled files there.
+		preservedFiles = nil
 		hasPreserved = false
 	}
 	if hasPreserved {
