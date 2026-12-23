@@ -230,6 +230,12 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 	// fail-open on metadata link errors (logged, never blocks the 201).
 	if req.SessionID != "" {
 		s.linkIssueToSession(r.Context(), req.SessionID, created.Number, req.Repo)
+		// NOTE: no clearWaveWrapUpStamp here. The lazy Task row minted below
+		// is deliberately UNLINKED (no PlannerSessionID, issue #768), so it
+		// never joins ListTasks(plannerID): the wave task list is unchanged
+		// and still all-terminal, and clearing WaveWrapUpAt would only
+		// disarm the at-most-once guard, letting a later re-entry (e.g. the
+		// audit HOLD turn-end gate) re-fire the wrap-up for the same wave.
 	}
 
 	// Lazy Task row (issue #768): a board-created issue never passes the

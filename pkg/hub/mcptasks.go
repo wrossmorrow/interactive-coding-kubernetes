@@ -175,6 +175,14 @@ func (s *Server) mcpCreateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 	if err := s.tasks.CreateTask(ctx, t); err != nil {
 		return mcpErrorResult("create draft: " + err.Error())
 	}
+	// A new draft opens a genuinely new wave (issue #865): clear the
+	// previous wave's WaveWrapUpAt stamp so the wrap-up re-fires when this
+	// wave completes. Fail-open, and only after the create succeeded — a
+	// failed create must not clear the stamp. The helper runs its Update on
+	// a request-detached, bounded ctx (issue #865 review), so this
+	// request-scoped ctx being canceled mid-call cannot strand the stale
+	// stamp.
+	s.clearWaveWrapUpStamp(ctx, sessionID)
 	if len(deps) > 0 {
 		// SetDependenciesChecked commits the existence check, cycle walk, and
 		// dependency replace as one atomic store-level unit (safe across

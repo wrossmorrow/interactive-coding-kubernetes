@@ -281,6 +281,12 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 			return nil, fmt.Errorf("task %s has no title; fix the task and retry", t.ID)
 		}
 	}
+	// NOTE: no unconditional clearWaveWrapUpStamp here (issue #865 review):
+	// an all-reused batch (every selected task already submitted) and a batch
+	// that fails before creating anything add no new wave, and clearing the
+	// guard there would let a later re-entry re-fire the wrap-up for the
+	// already-wrapped wave. The clear runs only in the newly-created branch
+	// below, where a genuinely new issue (hence a new wave) actually exists.
 	repo := strings.TrimSpace(meta.Repo)
 	tok, err := s.githubAppTokenProvider.Token(ctx)
 	if err != nil {
@@ -444,6 +450,18 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 		// transition).
 		s.recordSubmittedDraft(ctx, sessionID, title, created.Number, created.HTMLURL, false, false)
 		s.setTaskSubmission(ctx, task.ID, &state.TaskExternalRef{Provider: taskSubmitExternalProvider, Number: created.Number, URL: created.HTMLURL}, state.TaskStatusSubmitted)
+		// A newly created issue opens a genuinely new wave (issue #865):
+		// clear the previous wave's WaveWrapUpAt stamp so the wrap-up
+		// re-fires when this wave completes. The new task is now non-terminal,
+		// so a later submission failure leaving the wave incomplete simply
+		// defers the wrap-up; only this created branch clears — reused and
+		// pre-failed batches never touch the guard. The clear is idempotent,
+		// so a multi-task batch clearing it once per create is a no-op after
+		// the first. The helper runs its Update on a request-detached, bounded
+		// ctx (issue #865 review), so this route ctx being canceled on client
+		// disconnect cannot strand the wave-1 stamp. The caller holds
+		// submitSessionMutex(sessionID).
+		s.clearWaveWrapUpStamp(ctx, sessionID)
 		ledger[key] = sessions.SubmittedDraft{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		sub := PlannerDraftSubmission{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		status := state.TaskStatusSubmitted
