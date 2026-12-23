@@ -106,7 +106,9 @@ package hub
 // still re-armed structurally (issue #867): the stamp Update fns treat a
 // stamp that predates the wave's newest tasks as stale (waveStampIsStale)
 // and stamp afresh, so a failed clear can never silently suppress the
-// next wave's wrap-up. The stamp Update fn (live-state and closed-fork alike) re-verifies
+// next wave's wrap-up. The stamp is written at RFC3339Nano resolution so the
+// staleness comparison never under-resolves Task.CreatedAt (nanosecond
+// precision) within the stamp's own second. The stamp Update fn (live-state and closed-fork alike) re-verifies
 // waveComplete under the guard (a late draft landing between the snapshot
 // and the stamp refuses the stamp instead of forfeiting the new wave's
 // wrap-up). The field
@@ -186,7 +188,10 @@ func waveComplete(tasks []state.Task) bool {
 // guarantee is preserved: duplicate completion signals within one wave see
 // only tasks that predate the stamp and still skip. An empty stamp is never
 // stale; an unparseable one is (a corrupt stamp must not suppress the
-// wrap-up); tasks with a zero CreatedAt never mark a stamp stale.
+// wrap-up); tasks with a zero CreatedAt never mark a stamp stale. Stamps
+// are written at RFC3339Nano resolution (time.Parse(time.RFC3339, ...) also
+// accepts the fractional seconds), so a task created within the stamp's own
+// wall-clock second compares correctly and is not spuriously post-stamp.
 func waveStampIsStale(stamp string, tasks []state.Task) bool {
 	if strings.TrimSpace(stamp) == "" {
 		return false
@@ -486,7 +491,10 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 			waveReopened = true
 			return nil, nil
 		}
-		stampAt = time.Now().UTC().Format(time.RFC3339)
+		// RFC3339Nano, not RFC3339: second resolution would floor the stamp
+		// and make same-second tasks look post-stamp to waveStampIsStale,
+		// re-arming a duplicate wrap-up within the stamp's own second.
+		stampAt = time.Now().UTC().Format(time.RFC3339Nano)
 		existing.WaveWrapUpAt = stampAt
 		return existing, nil
 	})
@@ -659,7 +667,10 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 			waveReopened = true
 			return nil, nil
 		}
-		stampAt = time.Now().UTC().Format(time.RFC3339)
+		// RFC3339Nano, not RFC3339: second resolution would floor the stamp
+		// and make same-second tasks look post-stamp to waveStampIsStale,
+		// re-arming a duplicate wrap-up within the stamp's own second.
+		stampAt = time.Now().UTC().Format(time.RFC3339Nano)
 		existing.WaveWrapUpAt = stampAt
 		return existing, nil
 	})

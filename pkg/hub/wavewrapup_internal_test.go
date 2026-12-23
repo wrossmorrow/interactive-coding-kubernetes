@@ -1049,9 +1049,9 @@ func TestWaveWrapNewWaveReArmsAfterDraft(t *testing.T) {
 	if draftID == "" {
 		t.Fatal("no draft task found after create_draft")
 	}
-	// Wait past the first stamp's second so the re-stamped value is
-	// observably fresh (WaveWrapUpAt is RFC3339, second resolution).
-	time.Sleep(1100 * time.Millisecond)
+	// The Wave 2 draft's CreatedAt is the current time and the re-stamp
+	// lands after it, so the fresh RFC3339Nano stamp is observably newer
+	// than stamp1 without any sleep.
 	abandonArgs, err := json.Marshal(map[string]any{"task_id": draftID})
 	if err != nil {
 		t.Fatal(err)
@@ -1428,6 +1428,12 @@ func TestWaveWrapStampStaleTable(t *testing.T) {
 		{"zero CreatedAt never stale", stamp, []state.Task{zero}, false},
 		{"one task postdates stamp", stamp, []state.Task{before, after}, true},
 		{"unparseable stamp is stale", "not-a-timestamp", []state.Task{before}, true},
+		// Fractional-second (RFC3339Nano) stamps: a task created in the
+		// stamp's own second BEFORE the stamp must not look post-stamp
+		// (the same-second duplicate-skip guarantee), while one created
+		// after the fractional stamp still is stale.
+		{"task pre-stamp within stamp second (fractional)", "2026-01-01T12:00:00.900000000Z", []state.Task{{CreatedAt: time.Date(2026, 1, 1, 12, 0, 0, 400000000, time.UTC)}}, false},
+		{"task post-stamp within stamp second (fractional)", "2026-01-01T12:00:00.900000000Z", []state.Task{{CreatedAt: time.Date(2026, 1, 1, 12, 0, 0, 950000000, time.UTC)}}, true},
 	}
 	for _, c := range cases {
 		if got := waveStampIsStale(c.stamp, c.tasks); got != c.want {
@@ -1436,9 +1442,37 @@ func TestWaveWrapStampStaleTable(t *testing.T) {
 	}
 }
 
+// TestWaveStampNanoRoundTripSameSecond pins the stamp-resolution fix for the
+// same-second duplicate-skip hole: a stamp written at RFC3339Nano resolution
+// must round-trip through time.Parse(time.RFC3339, ...) without flooring, so
+// a task created within the stamp's own wall-clock second BEFORE the stamp
+// is not spuriously post-stamp (which would re-arm and re-deliver a duplicate
+// wrap-up). At RFC3339 second resolution the -500ms task below floors AFTER
+// the truncated stamp and the guard fails open.
+func TestWaveStampNanoRoundTripSameSecond(t *testing.T) {
+	t.Parallel()
+	stampTime := time.Date(2026, 1, 1, 12, 0, 0, 700_000_000, time.UTC)
+	stamp := stampTime.Format(time.RFC3339Nano)
+	parsed, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		t.Fatalf("time.Parse(RFC3339, %q) failed: %v", stamp, err)
+	}
+	if !parsed.Equal(stampTime) {
+		t.Fatalf("round-trip %q parsed to %v, want %v (stamp lost sub-second resolution)", stamp, parsed, stampTime)
+	}
+	pre := state.Task{CreatedAt: stampTime.Add(-500 * time.Millisecond)}
+	if waveStampIsStale(stamp, []state.Task{pre}) {
+		t.Errorf("waveStampIsStale(%q, task 500ms pre-stamp, same second) = true, want false", stamp)
+	}
+	post := state.Task{CreatedAt: stampTime.Add(500 * time.Millisecond)}
+	if !waveStampIsStale(stamp, []state.Task{post}) {
+		t.Errorf("waveStampIsStale(%q, task 500ms post-stamp) = false, want true", stamp)
+	}
+}
+
 // seedWaveTaskAfter stamps a wave-2 task committed at `createdAt` (pinned
-// so the test can place it after an RFC3339-second-resolution stamp) with
-// an ExternalRef on issue `number` of o/r.
+// so the test can place it after a wave stamp) with an ExternalRef on issue
+// `number` of o/r.
 func seedWaveTaskAfter(t *testing.T, tasks *state.MemoryTaskStore, id string, number int, createdAt time.Time) {
 	t.Helper()
 	if err := tasks.CreateTask(context.Background(), &state.Task{
@@ -1495,9 +1529,10 @@ func TestWaveWrapStaleStampSelfHealsAfterFailedClear(t *testing.T) {
 		t.Fatalf("WaveWrapUpAt = %q, want the stale stamp %q still set", m.WaveWrapUpAt, stamp1)
 	}
 
-	// Completing Wave 2 must still fire the wrap-up. Wait past the first
-	// stamp's second so the re-stamped value is observably fresh (RFC3339,
-	// second resolution).
+	// Completing Wave 2 must still fire the wrap-up. The seeded Wave 2 task
+	// carries a deliberately future CreatedAt (stamp+1s), so wait past it:
+	// the re-stamp must land after the wave's newest task, or the fresh stamp
+	// would itself read as stale on the duplicate-signal check below.
 	time.Sleep(1100 * time.Millisecond)
 	srv.markTaskDoneForIssue(ctx, "o/r", 2, "completed")
 	waitWaveWrapUps(t, srv)
@@ -1550,7 +1585,9 @@ func TestWaveWrapClosedForkStaleStampSelfHealsAfterFailedClear(t *testing.T) {
 	}
 	seedWaveTaskAfter(t, tasks, "task-shc-2", 2, stampTime.Add(time.Second))
 
-	// Completing Wave 2 must fork and deliver again (self-heal).
+	// Completing Wave 2 must fork and deliver again (self-heal). Wait past
+	// the seeded Wave 2 task's future CreatedAt (stamp+1s) so the re-stamp
+	// lands after the wave's newest task.
 	time.Sleep(1100 * time.Millisecond)
 	srv.markTaskDoneForIssue(ctx, "o/r", 2, "completed")
 	waitWaveWrapUps(t, srv)
