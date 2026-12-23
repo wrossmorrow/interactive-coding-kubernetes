@@ -660,18 +660,31 @@ func (n *Notifier) canonicalRootKey(ctx context.Context, sessionID string) strin
 	}
 	if ch, ts, _, ok, err := n.threads.Lookup(ctx, sessionID); err == nil && ok && ts != "" {
 		if key := threadRootKey(ch, ts); key != sessionID {
-			n.summaries.mergeKey(sessionID, key)
-			if prev, drifted := n.summaries.recordCanonical(sessionID, key); drifted {
-				// The mapping's (ch, ts) flipped since this session's
-				// last canonical key (external re-root): migrate the
-				// bucket accumulated under the old key instead of
-				// orphaning it.
-				n.summaries.mergeKey(prev, key)
-			}
+			n.foldCanonicalBucket(sessionID, key)
 			return key
 		}
 	}
 	return sessionID
+}
+
+// foldCanonicalBucket is the shared fold path for canonicalization (issues
+// #893/#894): it migrates a session's bucket state onto its canonical
+// (ch, ts) key — the raw per-session bucket (if any) folds in first, and a
+// previously recorded canonical key whose mapping since re-rooted (the
+// stale-thread re-Put with a fresh ts) migrates instead of orphaning its
+// accumulated bullets. Both canonicalRootKey (the event path) and
+// updateRoot's raw-key guard must go through this single helper: a fold
+// that skipped recordCanonical would leave the session's canonical key
+// unrecorded, so the next re-root would see prev == "", miss the drift, and
+// strand the folded bucket under the dead ts.
+func (n *Notifier) foldCanonicalBucket(sessionID, canonical string) {
+	n.summaries.mergeKey(sessionID, canonical)
+	if prev, drifted := n.summaries.recordCanonical(sessionID, canonical); drifted {
+		// The mapping's (ch, ts) flipped since this session's last
+		// canonical key (external re-root): migrate the bucket accumulated
+		// under the old key instead of orphaning it.
+		n.summaries.mergeKey(prev, canonical)
+	}
 }
 
 // applyRootEvent parses one event and applies it to the rootSummary
@@ -859,8 +872,12 @@ func (n *Notifier) updateRoot(ctx context.Context, key string) {
 			// A stale-thread re-root cannot strand a canonical key here:
 			// deliver's recovery migrates every live row off the dead
 			// (ch, ts) in the ThreadStore, so this Lookup-derived key is
-			// always the live root.
-			n.summaries.mergeKey(key, canonical)
+			// always the live root. The fold shares canonicalRootKey's
+			// helper so the guard also RECORDS the canonical key
+			// (issue #894 review): without the registration a later
+			// re-root would see prev == "" and orphan the folded bucket
+			// under the dead ts.
+			n.foldCanonicalBucket(key, canonical)
 			key = canonical
 			if text, changed = n.summaries.render(key); !changed {
 				return

@@ -1514,8 +1514,14 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// pr_merged for the same PR find it directly (and a restart with
 			// a Postgres-backed store keeps it); a miss falls through to
 			// today's behavior — the PR roots under its own key.
-			if _, ts, ac, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
+			// The aliased channel rides along too (review on #894): a
+			// stale rejection of this first threaded post records it as
+			// deadThreadCh, and migrateThreadSiblings early-returns on an
+			// empty channel — dropping it would strand every sibling row
+			// of the aliased thread on the dead root.
+			if ch, ts, ac, aok := n.aliasIssueThread(ctx, key, ev, f); aok {
 				threaded = true
+				threadChannel = ch
 				threadTS = ts
 				creator = ac
 			}

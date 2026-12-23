@@ -1525,6 +1525,52 @@ func TestPREventIssueAliasThreadsIntoPlannerThread(t *testing.T) {
 	}
 }
 
+// TestAliasThreadStaleRerootMigratesSiblings: an aliased pr_opened (issue
+// #553 alias hit) whose FIRST post into the planner thread is rejected as a
+// stale thread must still carry the aliased CHANNEL into the re-root's
+// sibling migration (review on #894): deliver used to discard the alias's
+// channel, leaving threadChannel empty, and migrateThreadSiblings
+// early-returns on an empty dead channel — stranding every sibling row of
+// the aliased thread (fork siblings, the issue: alias row) on the dead root.
+func TestAliasThreadStaleRerootMigratesSiblings(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	// Response sequence: the threaded attempt hits the stale mapping, then
+	// the re-root lands on the default ok response (ts 100.0002).
+	stub, srv := newSlackStub(t, `{"ok":false,"error":"msg_ts_not_found"}`)
+	store := newMemoryThreadStore(time.Hour, time.Now)
+	ctx0 := context.Background()
+	// The issue's planner-thread alias row, plus a fork sibling still
+	// mapped onto the same (now dead) thread.
+	for _, k := range []string{"issue:o/r#7", "s-sib"} {
+		if err := store.Put(ctx0, k, "C1", "222.0001", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := newTestNotifier(t, evtLog, srv.URL, "pr_opened", func(c *Config) {
+		c.ThreadStore = store
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_opened", Repo: "o/r",
+		Payload: prLifecyclePayloadHead(42, "Fix", "bot/issue-7")})
+	stub.waitForPosts(t, 2) // stale threaded attempt + single re-root
+	if ts, ok := stub.threadTSOf(t, 0); !ok || ts != "222.0001" {
+		t.Fatalf("threaded attempt thread_ts = (%q, %v), want (\"222.0001\", true) — the seeded issue thread", ts, ok)
+	}
+	if _, ok := stub.threadTSOf(t, 1); ok {
+		t.Fatal("re-root post must not carry the stale thread_ts")
+	}
+	// The re-root migrated every sibling row off the dead thread onto the
+	// fresh root: the PR key (via recordThread) and the fork sibling +
+	// issue: alias row (via migrateThreadSiblings, which needs the aliased
+	// channel deliver recorded as the dead thread's channel).
+	for _, k := range []string{"pr:o/r#42", "issue:o/r#7", "s-sib"} {
+		waitForMapping(t, store, k, "C1", tsAt(2))
+	}
+}
+
 // TestPREventWithoutIssueAliasRootsNormally: a pr_opened with no derivable
 // issue (non-issue head branch, or empty head) behaves exactly like before
 // issue #553: it roots under its own pr:<repo>#<N> key.

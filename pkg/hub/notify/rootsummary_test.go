@@ -1822,3 +1822,70 @@ func TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot(t *testing.T) {
 		t.Errorf("keys = %v, want the single live re-rooted canonical key", keys)
 	}
 }
+
+// TestRootSummaryRawKeyGuardedBucketSurvivesStaleReroot pins the shared fold
+// path (review on #894): updateRoot's raw-key guard must record the canonical
+// key exactly like canonicalRootKey does. Without the registration, a bucket
+// the guard folded (the path a transient upstream lookup error leaves behind)
+// keeps no remembered canonical key, so a later stale-thread re-root sees
+// prev == "" and cannot detect the drift — the folded bucket stays orphaned
+// under the dead ts and the re-rooted root restarts empty.
+func TestRootSummaryRawKeyGuardedBucketSurvivesStaleReroot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx := context.Background()
+
+	// The first bullet lands while the session has no thread mapping:
+	// canonicalRootKey falls back to the raw session id, and the bucket
+	// seeds there.
+	if key := n.applyRootEvent(ctx, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)}); key != "pl-1" {
+		t.Fatalf("applyRootEvent key = %q, want the raw session id (unmapped fallback)", key)
+	}
+	if text, _ := n.summaries.render("pl-1"); text == "" {
+		t.Fatal("the unmapped fallback must seed the bucket under the raw session id")
+	}
+
+	// The mapping appears, but the bucket stayed under the raw key (the
+	// transient upstream lookup error the guard exists for): updateRoot's
+	// raw-key guard folds it into the canonical thread: key AND records the
+	// canonical key for future drift detection.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	n.updateRoot(ctx, "pl-1")
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(1)) {
+		t.Fatalf("after the guard fold, keys = %v, want the single canonical key", keys)
+	}
+
+	// Stale-thread re-root: the mapping flips to a fresh ts. Because the
+	// guard recorded the canonical key, canonicalRootKey detects the drift
+	// and migrates the folded bucket onto the re-rooted root instead of
+	// orphaning it under the dead ts.
+	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+	key := n.applyRootEvent(ctx, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(6, "Sixth", "pl-1", false, false)})
+	if key != threadRootKey("C1", tsAt(9)) {
+		t.Fatalf("applyRootEvent key = %q, want the re-rooted canonical key", key)
+	}
+	n.updateRoot(ctx, key)
+
+	// The migrated body keeps the guard-folded bullet and pushes onto the
+	// re-rooted root's ts, never the dead one.
+	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#6>")
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("re-rooted summary %q missing %q", text, want)
+		}
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single re-rooted canonical key (dead-ts bucket must not survive)", keys)
+	}
+}
