@@ -172,6 +172,16 @@ func (s *Server) mcpCreateDraft(ctx context.Context, tok *MCPToken, rawArgs json
 		Status:           state.TaskStatusDraft,
 		PlannerSessionID: sessionID,
 	}
+	// Attribution (issue #873): stamp the planner session's Author — the
+	// resolved GitHub login the session's creation path recorded (browser
+	// sessions carry the proxy-headers principal; Slack /plan sessions carry
+	// the static-map/LookupBySlack-resolved login) — onto the task, so
+	// browser-created drafts and Slack-initiated submissions share one
+	// attribution field. Fail-open: an unreadable session or empty Author
+	// leaves the "" sentinel (legacy-row convention), never fails the draft.
+	if meta, err := s.state.Get(ctx, sessionID); err == nil && meta != nil {
+		t.CreatedBy = strings.TrimSpace(meta.Author)
+	}
 	if err := s.tasks.CreateTask(ctx, t); err != nil {
 		return mcpErrorResult("create draft: " + err.Error())
 	}

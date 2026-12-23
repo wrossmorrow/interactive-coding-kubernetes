@@ -266,6 +266,9 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 			Body:   req.Body,
 			URL:    created.HTMLURL,
 			Status: autoTaskStatusForMode(mode),
+			// Attribution (issue #873): the browser principal who filed the
+			// issue becomes the task's created_by.
+			CreatedBy: id.User,
 		}); ok && req.SessionID != "" {
 			s.stampTaskIDForSession(r.Context(), req.SessionID, id)
 		}

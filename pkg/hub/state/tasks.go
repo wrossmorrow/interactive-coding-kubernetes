@@ -67,7 +67,17 @@ type Task struct {
 	// Task rows the legacy backfill (pkg/hub/taskbackfill.go, issue #742)
 	// created from session/board-cache linkage. ListTasks("") enumerates
 	// exactly those rows.
-	PlannerSessionID  string           `json:"planner_session_id"`
+	PlannerSessionID string `json:"planner_session_id"`
+	// CreatedBy is the GitHub login of the human whose creation path minted
+	// the task (issue #873, Users & Settings Phase 4): browser task APIs
+	// stamp the proxy-headers principal, Slack-initiated submissions stamp
+	// the LookupBySlack/static-map-resolved login — the same resolved identity
+	// the session Author carries — so browser-created tasks and Slack task
+	// submissions share one attribution field. The empty string is a
+	// sentinel for no resolvable creator (legacy rows pre-#873 — no backfill
+	// runs — and drafts whose creation path resolved no user), mirroring the
+	// PlannerSessionID sentinel.
+	CreatedBy         string           `json:"created_by"`
 	ExternalDependsOn []string         `json:"external_depends_on"` // "Depends on: <title>" lines lifted out of the body
 	ExternalRef       *TaskExternalRef `json:"external_ref,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`
@@ -631,15 +641,15 @@ func (s *PostgresTaskStore) Close() error {
 
 // taskSelectCols is the shared column list of every task read.
 const taskSelectCols = `id, repo, title, body, status, planner_session_id,
-	external_depends_on, external_ref, created_at, updated_at`
+	created_by, external_depends_on, external_ref, created_at, updated_at`
 
 // taskRow is one scanned tasks row: the shared decode target of every
 // task read (plain, joined, and UPDATE ... RETURNING queries all project
 // the same columns in the same order).
 type taskRow struct {
-	id, repo, title, body, status, plannerSessionID string
-	dependsOn, externalRef                          []byte
-	createdAt, updatedAt                            time.Time
+	id, repo, title, body, status, plannerSessionID, createdBy string
+	dependsOn, externalRef                                     []byte
+	createdAt, updatedAt                                       time.Time
 }
 
 // scanTaskDest returns the scan destinations for one row, in
@@ -649,7 +659,7 @@ type taskRow struct {
 //	err := row.Scan(scanTaskDest(&r)...)
 func scanTaskDest(r *taskRow) []any {
 	return []any{&r.id, &r.repo, &r.title, &r.body, &r.status, &r.plannerSessionID,
-		&r.dependsOn, &r.externalRef, &r.createdAt, &r.updatedAt}
+		&r.createdBy, &r.dependsOn, &r.externalRef, &r.createdAt, &r.updatedAt}
 }
 
 // task assembles the scanned row into a Task: the JSONB columns decode
@@ -662,6 +672,7 @@ func (r *taskRow) task() (*Task, error) {
 		Body:             r.body,
 		Status:           TaskStatus(r.status),
 		PlannerSessionID: r.plannerSessionID,
+		CreatedBy:        r.createdBy,
 		CreatedAt:        r.createdAt,
 		UpdatedAt:        r.updatedAt,
 	}
@@ -708,11 +719,11 @@ func (s *PostgresTaskStore) GetTask(ctx context.Context, id string) (*Task, erro
 // create path of UpdateTask: it never overwrites an existing id (a
 // duplicate id is a primary-key error, matching MemoryTaskStore).
 const taskInsertSQL = `INSERT INTO tasks (` + taskSelectCols + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
 
 // taskRowArgs projects t onto the insert parameter list. The update
-// statement (taskUpdateSQL) uses the first 8 args only (updated_at is
-// stamped by the store, never by the caller).
+// statement (taskUpdateSQL) uses the first 9 args only (created_at and
+// updated_at are stamped by the store, never by the caller).
 func taskRowArgs(t *Task) ([]any, error) {
 	dependsOn, err := json.Marshal(t.ExternalDependsOn)
 	if err != nil {
@@ -731,7 +742,7 @@ func taskRowArgs(t *Task) ([]any, error) {
 	}
 	return []any{
 		t.ID, t.Repo, t.Title, t.Body, string(t.Status), t.PlannerSessionID,
-		dependsOn, externalRef, t.CreatedAt, t.UpdatedAt,
+		t.CreatedBy, dependsOn, externalRef, t.CreatedAt, t.UpdatedAt,
 	}, nil
 }
 
@@ -779,7 +790,7 @@ func (s *PostgresTaskStore) CreateTask(ctx context.Context, t *Task) error {
 // statement so a re-run is a no-op for ids already present and an existing
 // row is never overwritten (the backfillInsertSQL discipline for sessions).
 const taskInsertIfAbsentSQL = `INSERT INTO tasks (` + taskSelectCols + `)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (id) DO NOTHING`
 
 // CreateTaskIfAbsent implements TaskStore: stamps id/timestamps like
@@ -809,7 +820,7 @@ func (s *PostgresTaskStore) CreateTaskIfAbsent(ctx context.Context, t *Task) (bo
 // clause hands back the committed row.
 const taskUpdateSQL = `UPDATE tasks SET
 	repo = $2, title = $3, body = $4, status = $5, planner_session_id = $6,
-	external_depends_on = $7, external_ref = $8, updated_at = now()
+	created_by = $7, external_depends_on = $8, external_ref = $9, updated_at = now()
 WHERE id = $1
 RETURNING ` + taskSelectCols
 
@@ -877,7 +888,7 @@ func (s *PostgresTaskStore) UpdateTask(ctx context.Context, id string, fn func(*
 		result, err = scanTaskRow(tx.QueryRow(ctx, getTaskSQL, id))
 	} else {
 		// Rewrite the existing row; updated_at is stamped by the store.
-		result, err = scanTaskRow(tx.QueryRow(ctx, taskUpdateSQL, args[:8]...))
+		result, err = scanTaskRow(tx.QueryRow(ctx, taskUpdateSQL, args[:9]...))
 	}
 	if err != nil {
 		return nil, err

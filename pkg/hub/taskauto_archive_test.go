@@ -62,6 +62,11 @@ func TestBoardCreateIssueAutoCreatesTask(t *testing.T) {
 			if task.Title != tc.body["title"] || task.ExternalRef.URL != "https://github.com/owner/name/issues/42" {
 				t.Fatalf("task = %+v, want the created issue's title and URL", task)
 			}
+			// Attribution (issue #873): the browser principal who filed the
+			// issue (X-Forwarded-User: alice above) becomes created_by.
+			if task.CreatedBy != "alice" {
+				t.Fatalf("task CreatedBy = %q, want %q", task.CreatedBy, "alice")
+			}
 		})
 	}
 }

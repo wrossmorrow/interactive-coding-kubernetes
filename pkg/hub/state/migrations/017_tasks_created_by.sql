@@ -1,0 +1,13 @@
+-- 017_tasks_created_by.sql — creator column for tasks (issue #873,
+-- Users & Settings Phase 4). Browser sessions stamp sessions.Metadata.Author
+-- and Slack threads stamp notify_threads.created_by (012_notify_threads_
+-- created_by.sql), but Task rows carried no creator field, so
+-- browser-created tasks and Slack-initiated submissions could not share one
+-- attribution story. The '' default is the no-resolvable-creator sentinel —
+-- legacy rows (no backfill) and drafts whose creation path resolved no user
+-- keep "" — mirroring the Task.PlannerSessionID "" sentinel convention.
+-- NOT NULL DEFAULT '' follows the users table (015) convention rather than
+-- 012's nullable column: attribution is best-effort everywhere, so there is
+-- nothing to distinguish NULL from "" for. DDL is IF NOT EXISTS per the
+-- 001/002 convention (idempotent if applied twice).
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';

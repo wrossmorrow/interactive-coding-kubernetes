@@ -68,6 +68,12 @@ type autoTaskSpec struct {
 	PlannerSessionID string // the authoring planner session, "" for no planner origin
 	Status           state.TaskStatus
 	PRNumber         int // recorded on ExternalRef when the pair is PR-keyed or the PR is known
+	// CreatedBy is the GitHub login of the human whose creation path mints
+	// the row (issue #873): the browser principal for board issue creates,
+	// the session Author (which the Slack path resolves via
+	// LookupBySlack/static map) for transcript submissions. "" when no
+	// creator resolves — the Task.CreatedBy sentinel.
+	CreatedBy string
 }
 
 // autoTaskStatusForMode maps a submission mode ("" create-only, solve,
@@ -136,6 +142,7 @@ func (s *Server) ensureTaskForPair(ctx context.Context, repo string, number int,
 		Body:             spec.Body,
 		Status:           spec.Status,
 		PlannerSessionID: spec.PlannerSessionID,
+		CreatedBy:        spec.CreatedBy,
 		ExternalRef:      ref,
 		CreatedAt:        now,
 		UpdatedAt:        now,

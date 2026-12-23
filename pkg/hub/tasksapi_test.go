@@ -82,6 +82,50 @@ func TestHandleGetSessionTasksRoute(t *testing.T) {
 	}
 }
 
+// TestHandleGetSessionTasksExposesCreatedBy: the session task list
+// embeds state.Task, so the created_by attribution field (issue #873)
+// rides along in the wire payload under its snake_case tag.
+func TestHandleGetSessionTasksExposesCreatedBy(t *testing.T) {
+	t.Parallel()
+	srv, store, tasks := newTaskSubmitServer(t, nil)
+	seedTaskSession(t, store, "sess-tasks-attr")
+	if err := tasks.CreateTask(context.Background(), &state.Task{
+		ID:               "t-attr",
+		Repo:             "o/r",
+		Title:            "Attributed task",
+		Body:             "body",
+		Status:           state.TaskStatusDraft,
+		PlannerSessionID: "sess-tasks-attr",
+		CreatedBy:        "octocat",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+	resp, err := http.Get(ts.URL + "/api/sessions/sess-tasks-attr/tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET tasks status = %d, want 200", resp.StatusCode)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var tasksOut []map[string]any
+	if err := json.Unmarshal(raw["tasks"], &tasksOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(tasksOut) != 1 {
+		t.Fatalf("tasks = %+v, want 1 row", tasksOut)
+	}
+	if got := tasksOut[0]["created_by"]; got != "octocat" {
+		t.Errorf("created_by = %v, want %q", got, "octocat")
+	}
+}
+
 // TestHandleGetSessionTasksIncludesNonAbandonedDeps verifies that
 // GET /api/sessions/{id}/tasks includes depends_on_task_ids for native
 // dependencies and omits abandoned ones.
@@ -409,6 +453,9 @@ func TestResolveTasksByIDAndNumber(t *testing.T) {
 		Body:   "body must not leak",
 		Status: state.TaskStatusSubmitted,
 		// PlannerSessionID "" is the legacy-backfill no-planner sentinel.
+		// CreatedBy attributes the row (issue #873): the resolve projection
+		// exposes it so the board/UI can render task creators.
+		CreatedBy: "octocat",
 		ExternalRef: &state.TaskExternalRef{
 			Provider: taskSubmitExternalProvider,
 			Number:   42,
@@ -426,7 +473,7 @@ func TestResolveTasksByIDAndNumber(t *testing.T) {
 	}
 	got := payload.Tasks[0]
 	if got.ID != "t-resolve-1" || got.Repo != "o/r" || got.Status != state.TaskStatusSubmitted ||
-		got.Title != "Backfilled task" || got.PlannerSessionID != "" ||
+		got.Title != "Backfilled task" || got.PlannerSessionID != "" || got.CreatedBy != "octocat" ||
 		got.ExternalRef == nil || got.ExternalRef.Number != 42 {
 		t.Errorf("by id: summary = %+v", got)
 	}

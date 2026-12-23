@@ -648,3 +648,48 @@ func TestArchiveMintsDoneForTerminalPairsViaTaskWatcher(t *testing.T) {
 		})
 	}
 }
+
+// Issue #873 (Users & Settings Phase 4): the legacy transcript fallback's
+// lazy mint stamps the session's Author onto the Task's CreatedBy — the
+// resolved creator the session's creation path recorded (browser sessions
+// carry the proxy-headers principal; Slack /plan sessions carry the
+// static-map/LookupBySlack-resolved login). An author-less session keeps
+// the "" sentinel.
+func TestSubmitPlannerDraftsLegacyMintStampsCreatedBy(t *testing.T) {
+	t.Parallel()
+	const draftText = "Here is the draft:\n\nTitle: Bare draft\n## Problem\nBody text.\n"
+	ctx := context.Background()
+	gh := &draftFakeGH{t: t, comments: map[int][]string{}, labels: map[int][]string{}}
+	srv, store, tasks := newTaskAutoServer(t, gh.handler())
+	seedPlannerDraftSession(t, store, "sess-authored", draftText)
+	// Stamp the resolved creator onto the session (both creation paths do
+	// this at session-create time: issue #870).
+	raw, err := store.Get(ctx, sessions.MetadataKey("sess-authored"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Author = "octocat"
+	updated, _ := json.Marshal(m)
+	if err := store.Put(ctx, sessions.MetadataKey("sess-authored"), updated, sessions.JSONContentType); err != nil {
+		t.Fatal(err)
+	}
+
+	subs, err := srv.SubmitPlannerDrafts(ctx, "sess-authored", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 {
+		t.Fatalf("subs = %+v, want 1", subs)
+	}
+	task, err := tasks.LookupByIssueRef(ctx, "o/r", taskSubmitExternalProvider, subs[0].IssueNumber)
+	if err != nil {
+		t.Fatalf("no task row for the legacy transcript issue: %v", err)
+	}
+	if task.CreatedBy != "octocat" {
+		t.Fatalf("task CreatedBy = %q, want %q", task.CreatedBy, "octocat")
+	}
+}
