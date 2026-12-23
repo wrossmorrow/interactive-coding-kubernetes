@@ -1253,3 +1253,93 @@ func TestNotifyMarkMaxWiseMerge(t *testing.T) {
 		t.Fatalf("legacy envelope watermark = %+v, want zero", legacy.Notified)
 	}
 }
+
+// mixedVersionFilesRow is a PRCacheRecord.Data envelope whose files section
+// was written by a peer in a shape this binary's cachedPullFiles decoder
+// cannot parse (mixed-version rollout drift, issue #903): a plain whole-
+// envelope json.Unmarshal fails on it, but every other section is intact.
+const mixedVersionFilesRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[42],` +
+	`"reviews":[{"id":7,"state":"approved","user":{"login":"rev"}}],` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true,` +
+	`"notified":{"opened":true,"merged":true}}`
+
+// TestEnvelopeMixedVersionFilesSectionRecovery pins issue #903: an envelope
+// row whose files section arrives in an unreadable shape must not cost the
+// record's whole hydration. The per-section fallback recovers the Pull
+// payload, reviews, checks/runs hydration, and notification watermarks,
+// dropping only the files section.
+func TestEnvelopeMixedVersionFilesSectionRecovery(t *testing.T) {
+	t.Parallel()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(state.NewMemoryBoardCacheStore()))
+	snap := &state.BoardCacheSnapshot{PRs: []state.PRCacheRecord{{
+		Repo: "o/r", Forge: boardCacheForge, Number: 52, Data: []byte(mixedVersionFilesRow),
+	}}}
+	if !w.applyBoardSnapshotLocked(snap) {
+		t.Fatal("recovered envelope reported no change; expected hydration")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if pr := w.prData["o/r#52"]; pr == nil || pr.HeadSHA != "abc123" || !pr.Merged {
+		t.Errorf("pull payload not recovered: %+v", pr)
+	}
+	if len(w.filesData["o/r#52"]) != 0 {
+		t.Errorf("unreadable files section must be dropped, got %+v", w.filesData["o/r#52"])
+	}
+	if rv := w.reviewsData["o/r#52"]; len(rv) != 1 || rv[0].ID != 7 {
+		t.Errorf("reviews not recovered: %+v", rv)
+	}
+	if ck := w.checksData["o/r#abc123"]; len(ck) != 1 || ck[0].Name != "ci" {
+		t.Errorf("checks not recovered: %+v", ck)
+	}
+	if rn := w.runsData["o/r#deadbeef"]; len(rn) != 1 || rn[0].Path != ".github/workflows/ci.yml" {
+		t.Errorf("runs not recovered: %+v", rn)
+	}
+	if !w.runsFetched["o/r#deadbeef"] {
+		t.Error("runs_known not recovered from unreadable-files envelope")
+	}
+	if m := w.prNotified["o/r#52"]; !m.Opened || !m.Merged {
+		t.Errorf("notification watermarks not recovered: %+v", m)
+	}
+}
+
+// TestDecodePREnvelopeShapes covers the decode helper's shape matrix: the
+// new []PullFileDetail shape, the legacy []string shape, a mixed-version
+// unreadable files shape (per-section recovery), and a fully undecodable
+// payload (false).
+func TestDecodePREnvelopeShapes(t *testing.T) {
+	t.Parallel()
+
+	env, ok := decodePREnvelope([]byte(`{"pull":{"number":1},"files":[{"filename":"a.go","additions":3,"deletions":1}]}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 1 {
+		t.Fatalf("new-shape envelope decode failed: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if len(env.Files) != 1 || env.Files[0].Filename != "a.go" || env.Files[0].Additions != 3 {
+		t.Fatalf("new-shape files decode = %+v", env.Files)
+	}
+
+	env, ok = decodePREnvelope([]byte(`{"pull":{"number":2},"files":["a.go","b.go"]}`))
+	if !ok || len(env.Files) != 2 || env.Files[0].Filename != "a.go" || !env.Files[0].NoCounts {
+		t.Fatalf("legacy []string envelope decode = ok=%v files=%+v", ok, env.Files)
+	}
+
+	env, ok = decodePREnvelope([]byte(`{"pull":{"number":3,"head_sha":"s1"},"files":[42],"notified":{"ready":true}}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 3 {
+		t.Fatalf("unreadable files section must recover the pull: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if len(env.Files) != 0 {
+		t.Fatalf("unreadable files section must decode empty, got %+v", env.Files)
+	}
+	if !env.Notified.Ready {
+		t.Fatalf("unreadable files section must not cost the watermark: %+v", env.Notified)
+	}
+
+	if _, ok := decodePREnvelope([]byte(`"not-an-envelope"`)); ok {
+		t.Fatal("non-object payload must report no decodable envelope")
+	}
+}

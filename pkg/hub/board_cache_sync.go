@@ -84,8 +84,55 @@ type prCacheEnvelope struct {
 // versions hold plain []string path lists. Decoding tolerates both shapes:
 // a legacy []string payload decodes to filename-only records flagged
 // NoCounts, so line comparisons fall back to the raw PR sums. The raw patch
-// text is never part of either shape.
+// text is never part of either shape. A files section in some OTHER shape
+// (mixed-version rollout drift, future schema) is tolerated too: the
+// whole-envelope decode fails, but decodePREnvelope's per-section fallback
+// keeps every other section of the record (issue #903).
 type cachedPullFiles []PullFileDetail
+
+// decodePREnvelope decodes a PRCacheRecord.Data envelope with a
+// per-section fallback (issue #903). The fast path is a plain whole-envelope
+// decode; when any section's persisted shape does not fit this binary's
+// types — e.g. a mixed-version rollout where a newer or older peer wrote a
+// files section this decoder cannot parse — it re-decodes section by
+// section, so one unreadable section drops only itself instead of the
+// record's whole hydration (Pull payload, reviews, checks/runs, and
+// notification watermarks still recover). The second return reports whether
+// the payload was an envelope at all: a completely undecodable record
+// returns false. Note: replicas running a PRE-#900 binary decode with the
+// plain whole-envelope path only (no fallback exists there); such readers
+// fail open during the rollout window and self-heal once the rollout
+// completes and the row is rewritten by a current-version replica.
+func decodePREnvelope(b []byte) (prCacheEnvelope, bool) {
+	var env prCacheEnvelope
+	if json.Unmarshal(b, &env) == nil {
+		return env, true
+	}
+	var sections map[string]json.RawMessage
+	if json.Unmarshal(b, &sections) != nil {
+		return prCacheEnvelope{}, false
+	}
+	var out prCacheEnvelope
+	decodeEnvelopeSection(sections, "pull", &out.Pull)
+	decodeEnvelopeSection(sections, "files", &out.Files)
+	decodeEnvelopeSection(sections, "reviews", &out.Reviews)
+	decodeEnvelopeSection(sections, "checks", &out.Checks)
+	decodeEnvelopeSection(sections, "runs", &out.Runs)
+	decodeEnvelopeSection(sections, "runs_known", &out.RunsKnown)
+	decodeEnvelopeSection(sections, "notified", &out.Notified)
+	return out, true
+}
+
+// decodeEnvelopeSection decodes one section's raw value into dst, swallowing
+// decode errors: an unreadable section keeps its zero value and never costs
+// its sibling sections.
+func decodeEnvelopeSection(sections map[string]json.RawMessage, key string, dst any) {
+	raw, ok := sections[key]
+	if !ok {
+		return
+	}
+	_ = json.Unmarshal(raw, dst)
+}
 
 func (c *cachedPullFiles) UnmarshalJSON(b []byte) error {
 	var details []PullFileDetail
@@ -434,7 +481,7 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 		var env prCacheEnvelope
 		var haveEnv bool
 		if len(rec.Data) > 0 {
-			haveEnv = json.Unmarshal(rec.Data, &env) == nil
+			env, haveEnv = decodePREnvelope(rec.Data)
 		}
 		// Notification-watermark merge (issue #518): a store row merges into the
 		// in-memory marks MAX-WISE, so a stale or older peer envelope with
@@ -1078,8 +1125,8 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		w.mu.Unlock()
 		merged := current
 		if existing != nil && len(existing.Data) > 0 {
-			var seen prCacheEnvelope
-			if json.Unmarshal(existing.Data, &seen) == nil {
+			seen, ok := decodePREnvelope(existing.Data)
+			if ok {
 				if seen.Notified != (prNotifyMark{}) {
 					storedMark = seen.Notified
 				}
