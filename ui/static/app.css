@@ -252,9 +252,9 @@ button, input, select { font: inherit; color: inherit; }
 .badge.egress-denied { color: var(--warning); border-color: var(--warning); font-weight: 600; }
 /* Issue #363: pending EgressGrant escalation cross-link + panel rows. */
 .badge.egress-request { color: var(--accent); border-color: var(--accent); font-weight: 600; cursor: pointer; }
-/* Issue #367: header egress-requests control with pending highlight. */
+/* Issue #367: egress-requests control with pending highlight (issue #879: lives as a #tb-menu item now). */
 #tb-egress.has-pending { color: var(--warning); border-color: var(--warning); font-weight: 600; }
-/* Issue #427: topbar Kubernetes-events chip with warning highlight. */
+/* Issue #427: Kubernetes-events control with warning highlight (issue #879: lives as a #tb-menu item now). */
 #tb-events.has-warnings { color: var(--warning); border-color: var(--warning); font-weight: 600; }
 /* Issue #427: Kubernetes events modal (standard opaque panel styling, like #egress-modal). */
 #k8s-events-modal {
@@ -334,12 +334,29 @@ button, input, select { font: inherit; color: inherit; }
 .tb-left { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; }
 .tb-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tb-actions { display: flex; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
-.tb-right { display: flex; align-items: center; gap: 12px; flex: none; min-width: 0; }
-.tb-auth { display: flex; align-items: center; gap: 8px; flex: none; }
-.tb-auth[hidden] { display: none; }
-.tb-auth #auth-user { font-size: 12px; white-space: nowrap; }
-.tb-auth #auth-logout { color: var(--accent); text-decoration: none; font-size: 12px; white-space: nowrap; }
-.tb-auth #auth-logout:hover { text-decoration: underline; }
+.tb-right { position: relative; display: flex; align-items: center; gap: 12px; flex: none; min-width: 0; }
+/* Issue #879: consolidated top-right utility/account dropdown. The trigger
+   reuses the .chip idiom; the dropdown anchors under it like #view-menu but
+   is available at every viewport width, with a max-width cap so it never
+   overflows mobile screens. */
+.tb-menu-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 180px; }
+#tb-menu-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-menu-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warning); flex: none; }
+.tb-menu-dot[hidden] { display: none; }
+.tb-menu {
+  position: absolute; top: 100%; right: 0; z-index: 30;
+  margin-top: 6px; display: flex; flex-direction: column; gap: 4px;
+  min-width: 148px; max-width: min(260px, calc(100vw - 24px));
+  background: var(--bgElevated); border: 1px solid var(--border);
+  border-radius: 10px; padding: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.tb-menu[hidden] { display: none; }
+.tb-menu > .view-btn, .tb-menu > .chip { width: 100%; text-align: left; }
+.tb-menu-user { font-size: 12px; color: var(--muted); padding: 4px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tb-menu-user[hidden] { display: none; }
+#auth-logout { display: block; color: var(--accent); text-decoration: none; font-size: 12px; white-space: nowrap; padding: 4px 6px; }
+#auth-logout[hidden] { display: none; }
+#auth-logout:hover { text-decoration: underline; }
 
 #busy-banner {
   flex: none; display: flex; align-items: center; gap: 10px;
