@@ -65,7 +65,16 @@ type Config struct {
 	// all times, zero GitHub collaborator API calls — admins are fully
 	// trusted principals, not just a rate-limit fallback; issue #721).
 	// Consulted only when Authorizer enforces scope (issue #583).
-	AuthAdminUsers          []string
+	AuthAdminUsers []string
+	// Users is the optional hub-known user registry (issue #870, Phase 1
+	// PR 1.2). When set, the auth middleware resolves each request's
+	// hub-level UserRole (state.UserRole: admin/member/readonly — a hub
+	// identity role, distinct from the process --role flag all/web/
+	// ingestor) via LookupByGitHub, records throttled last-login
+	// timestamps, and handleCreateSession fails closed with 403 for
+	// readonly callers. Nil (DirStore/dev mode) keeps the static
+	// allowlist behavior unchanged.
+	Users                   state.UserStore
 	PublicURL               string        // public base URL the hub is served at behind a reverse proxy (e.g. https://agents.example.com); empty = local/dev behavior
 	StreamKeepaliveInterval time.Duration // interval for SSE keepalive comments on active streams (zero = default 25s)
 	GitHubAPIBaseURL        string        // GitHub REST API base URL for user-attributed board actions (default https://api.github.com)
@@ -254,6 +263,13 @@ type Server struct {
 	allowedHosts             map[string]bool
 	tokens                   *TokenManager
 	auth                     AuthConfig
+
+	// users is the optional hub-known user registry (issue #870); nil keeps
+	// the static allowlist behavior. loginTouch throttles the middleware's
+	// TouchLastLogin writes per user id (see touchUserLastLogin in auth.go).
+	users        state.UserStore
+	loginTouch   map[string]time.Time
+	loginTouchMu sync.Mutex
 
 	// Repo-scope enforcement (issue #583): authorizer + admin allowlist +
 	// the precomputed enforcement flag (false for nil/AllowAllAuthorizer,
@@ -565,6 +581,8 @@ func NewServer(cfg Config) *Server {
 	srv := &Server{
 		store:                    cfg.Store,
 		auth:                     normalizeAuthConfig(cfg.Auth),
+		users:                    cfg.Users,
+		loginTouch:               map[string]time.Time{},
 		spawner:                  cfg.Spawner,
 		catalog:                  cfg.Catalog,
 		uiFS:                     cfg.UIFS,
@@ -1496,6 +1514,18 @@ func withInternalDispatchTrust(ctx context.Context) context.Context {
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	// Role gate (issue #870): when the configured UserStore resolves the
+	// caller as readonly, session creation fails closed with 403 — closing
+	// the repo-less interactive/analyst creation gap; member/admin behavior
+	// is unchanged. The trusted internal dispatch path (slackbot /plan,
+	// ingestor dispatch) carries no browser identity (its dispatcher
+	// enforced repo scope), so the gate is inert there; an empty role
+	// (no UserStore, unknown user, "none" mode) also passes through.
+	if id, ok := IdentityFromContext(r.Context()); ok && id.Role == state.UserRoleReadOnly {
+		log.Printf("auth: rejected %s %s (user=%q role=readonly, remote=%s)", r.Method, r.URL.Path, id.User, r.RemoteAddr)
+		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "forbidden: readonly users cannot create sessions"})
+		return
+	}
 	if s.spawner == nil {
 		// Server-level fail-closed contract (issue #520): a server built without
 		// a Spawner (e.g. --role=ingestor, or a web deployment that failed to
@@ -1525,6 +1555,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		// it on POST /api/sessions and suppress the notifier's planner root
 		// for its own session.
 		Origin string `json:"origin"`
+		// Author is the GitHub login of the human who invoked a Slack
+		// session create (issue #870: slackbot /plan and /audit resolve it
+		// from the static user map or UserStore.LookupBySlack). Like Origin,
+		// it is honored only on the trusted internal dispatch path; a
+		// browser-supplied author is dropped.
+		Author string `json:"author"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "bad request: " + err.Error()})
@@ -1552,9 +1588,22 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	// trusted internal dispatch path (Slack /plan, ingestor dispatch)
 	// carries no per-user identity — the dispatcher enforced repo scope —
 	// so it is exempt; browser requests always carry proxy-headers identity.
-	if trusted, _ := r.Context().Value(internalDispatchTrustedKey{}).(bool); !trusted {
+	trusted, _ := r.Context().Value(internalDispatchTrustedKey{}).(bool)
+	if !trusted {
 		if !s.requireRepoWrite(w, r, req.Repo) {
 			return
+		}
+	}
+	// Author attribution (issue #870): browser creates stamp the proxy-
+	// headers principal; the trusted internal dispatch path may carry the
+	// invoking Slack member's resolved GitHub login (slackbot resolves it
+	// from the static user map or UserStore.LookupBySlack). Like Origin,
+	// req.Author is honored only under the dispatch trust marker: a
+	// browser-supplied author on POST /api/sessions is dropped.
+	author := ActorFromContext(r.Context())
+	if trusted {
+		if a := strings.TrimSpace(req.Author); a != "" {
+			author = a
 		}
 	}
 	if req.Toolchain == "" {
@@ -1600,7 +1649,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		WakePolicy:             wakePolicy,
 		MaxWakeupsPerHumanTurn: sessions.DefaultMaxWakeupsPerHumanTurn,
 		ModelConfig:            map[string]any{"provider": req.Provider, "modelId": req.Model},
-		Author:                 ActorFromContext(r.Context()),
+		Author:                 author,
 		StartedAt:              now,
 		UpdatedAt:              now,
 		Running:                false,

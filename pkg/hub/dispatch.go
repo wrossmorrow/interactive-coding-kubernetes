@@ -535,6 +535,14 @@ type DispatchCreateRequest struct {
 	// deterministically — their slackbot thread record is written after the
 	// event is published, so the mapping's presence is a racy skip signal.
 	Origin string `json:"origin,omitempty"`
+	// Author attributes the created session to the GitHub login of the
+	// human who invoked it (issue #870): the slackbot /plan and /audit
+	// paths resolve it from the static user map or UserStore.LookupBySlack
+	// so Slack-initiated sessions carry the same author identity as browser
+	// creates. handleCreateSession honors it only on the trusted internal
+	// dispatch path (like Origin); a browser-supplied author on
+	// POST /api/sessions is dropped.
+	Author string `json:"author,omitempty"`
 }
 
 // DispatchOriginSlack is the DispatchCreateRequest.Origin marker the slackbot

@@ -8,9 +8,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -106,6 +108,73 @@ func parseUserList(raw string) []string {
 		}
 	}
 	return users
+}
+
+// seedBootstrapUsers idempotently seeds the hub UserStore from the static
+// operator configuration at startup (issue #870, Phase 1 PR 1.2):
+// auth.adminUsers as admin, auth.allowedUsers as member, and the
+// --slack-user-map entries as users carrying both identities
+// (SlackUserID+GitHubLogin). The seed is a bootstrap floor, not ongoing
+// config: UpsertBootstrapUsers never downgrades an existing admin and
+// leaves non-bootstrap users untouched. A seeding failure is a startup
+// warning, never fatal — the static allowlist keeps enforcing access
+// regardless, so a broken database must not lock the hub out entirely.
+func seedBootstrapUsers(userStore state.UserStore, adminUsers, allowedUsers []string, slackUserMapRaw string) {
+	if userStore == nil {
+		return
+	}
+	seeds := buildBootstrapUsers(adminUsers, allowedUsers, parseSlackUserMap(slackUserMapRaw))
+	if len(seeds) == 0 {
+		return
+	}
+	if err := userStore.UpsertBootstrapUsers(context.Background(), seeds); err != nil {
+		log.Printf("WARNING: bootstrap user seeding failed (%d entries): %v", len(seeds), err)
+		return
+	}
+	log.Printf("bootstrap user seeding complete (%d entries)", len(seeds))
+}
+
+// buildBootstrapUsers assembles the idempotent startup seed for the hub
+// UserStore (issue #870). Logins are deduplicated case-insensitively with
+// a fixed precedence — adminUsers, then allowedUsers, then the Slack map
+// (admins win over members; the store itself never downgrades an existing
+// admin) — and each login keeps at most one Slack user id, so a
+// pathological map (two Slack ids for one login) cannot make the whole
+// atomic seed batch fail on an identity conflict. Every entry is stamped
+// "bootstrap" for provenance.
+func buildBootstrapUsers(adminUsers, allowedUsers []string, slackMap map[string]string) []state.User {
+	var seeds []state.User
+	byLogin := map[string]int{} // case-insensitive login → seed index
+	add := func(login string, role state.UserRole, slackID string) {
+		if login = strings.TrimSpace(login); login == "" {
+			return
+		}
+		if i, ok := byLogin[strings.ToLower(login)]; ok {
+			if strings.TrimSpace(slackID) != "" && seeds[i].SlackUserID == "" {
+				seeds[i].SlackUserID = slackID
+			}
+			return
+		}
+		byLogin[strings.ToLower(login)] = len(seeds)
+		seeds = append(seeds, state.User{GitHubLogin: login, Role: role, SlackUserID: strings.TrimSpace(slackID), AddedBy: "bootstrap"})
+	}
+	for _, u := range adminUsers {
+		add(u, state.UserRoleAdmin, "")
+	}
+	for _, u := range allowedUsers {
+		add(u, state.UserRoleMember, "")
+	}
+	// Deterministic seed order across restarts for the Slack entries (Go
+	// map iteration is randomized).
+	slackIDs := make([]string, 0, len(slackMap))
+	for uid := range slackMap {
+		slackIDs = append(slackIDs, uid)
+	}
+	sort.Strings(slackIDs)
+	for _, uid := range slackIDs {
+		add(slackMap[uid], state.UserRoleMember, uid)
+	}
+	return seeds
 }
 
 // resolveRepoCacheTTL maps the --repo-cache-ttl flag value to the

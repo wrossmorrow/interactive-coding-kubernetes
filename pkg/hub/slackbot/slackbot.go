@@ -44,6 +44,7 @@ import (
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/notify"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
@@ -248,6 +249,12 @@ type Config struct {
 	// semver-aware value the board reports; issue #578). Nil or a
 	// ("", false) result leaves /audit on HEAD-scope naming.
 	LatestTag func(repo string) (string, bool)
+	// Users augments the static UserMap for unified Slack→GitHub identity
+	// (issue #870): for a sender with no static mapping entry,
+	// Users.LookupBySlack is consulted for the resolved GitHub login, which
+	// is stamped onto /plan and /audit session creates' Author. Nil = the
+	// static UserMap alone (today's behavior).
+	Users SlackUserResolver
 	// SlackAPIBaseURL overrides the Slack Web API base (tests).
 	SlackAPIBaseURL string
 	// GitHubAPIBaseURL overrides the GitHub API base (tests).
@@ -263,6 +270,15 @@ type Config struct {
 	Logf func(format string, args ...any)
 }
 
+// SlackUserResolver is the hub user-store resolution seam for unified
+// Slack→GitHub identity (issue #870): state.MemoryUserStore /
+// state.PostgresUserStore (hub.Config.Users) satisfy it. A missing or
+// failed lookup is not an error here — the listener simply falls back to
+// no attribution.
+type SlackUserResolver interface {
+	LookupBySlack(ctx context.Context, slackUserID string) (*state.User, error)
+}
+
 // Listener is the inbound Slack command handler. Start launches the single
 // socket-mode goroutine; all command handling happens either on that
 // goroutine (fast acks) or on short-lived per-command goroutines.
@@ -272,6 +288,7 @@ type Listener struct {
 	channel    string
 	allowed    map[string]bool
 	userMap    map[string]string
+	users      SlackUserResolver
 	authorizer hub.RepoAuthorizer
 	// sessionRepo resolves a session's repo from its id (thread-reply gate).
 	sessionRepo func(ctx context.Context, sessionID string) (string, bool)
@@ -475,6 +492,7 @@ func New(cfg Config) (*Listener, error) {
 		channel:            channel,
 		allowed:            allowed,
 		userMap:            userMap,
+		users:              cfg.Users,
 		authorizer:         cfg.Authorizer,
 		sessionRepo:        cfg.SessionRepo,
 		auditReleaseTarget: cfg.AuditReleaseTarget,
@@ -524,6 +542,23 @@ func (l *Listener) Start(ctx context.Context) {
 func (l *Listener) githubLoginFor(userID string) (string, bool) {
 	login, ok := l.userMap[userID]
 	return login, ok
+}
+
+// authorLogin resolves the invoking member's GitHub login for session
+// Author attribution (issue #870): the static Config.UserMap entry first,
+// then the optional Users store (LookupBySlack). "" when neither resolves
+// — the session then carries no author, exactly like an unmapped sender
+// today.
+func (l *Listener) authorLogin(ctx context.Context, userID string) string {
+	if login, ok := l.githubLoginFor(userID); ok {
+		return login
+	}
+	if l.users != nil {
+		if u, err := l.users.LookupBySlack(ctx, userID); err == nil && u != nil {
+			return u.GitHubLogin
+		}
+	}
+	return ""
 }
 
 // authCheck is the fail-closed per-user repo-scope gate (issue #584), run
@@ -885,7 +920,7 @@ func (l *Listener) runPlan(ctx context.Context, sp slashPayload, args string) {
 		return
 	}
 	name := "Slack /plan: " + promptLine
-	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack})
+	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack, Author: l.authorLogin(ctx, sp.UserID)})
 	if err != nil {
 		l.logf("slackbot: /plan session create failed for %s: %v", repo, err)
 		l.replyEphemeral(ctx, sp, "could not create planner session: "+err.Error())
@@ -1008,7 +1043,7 @@ func (l *Listener) runAudit(ctx context.Context, sp slashPayload, args string) {
 	if guidance != "" {
 		prompt += "\n\nAdditional guidance: " + guidance
 	}
-	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack})
+	meta, err := l.dispatch.CreateSession(ctx, hub.DispatchCreateRequest{Name: name, Repo: repo, Kind: "planner", Origin: hub.DispatchOriginSlack, Author: l.authorLogin(ctx, sp.UserID)})
 	if err != nil {
 		l.logf("slackbot: /audit session create failed for %s: %v", repo, err)
 		l.replyEphemeral(ctx, sp, "could not create audit session: "+err.Error())

@@ -4,9 +4,13 @@
 // GitHub login (unique case-insensitively) and the Slack user id (unique)
 // with the hub-level UserRole. This file lays down the model, the
 // MemoryUserStore, and the PostgresUserStore with full behavioral parity.
-// Storage only: the auth middleware, bootstrap seeding from
-// auth.adminUsers/auth.allowedUsers, and the readonly session-creation
-// gate land in PR 1.2; no hub behavior changes while the store is unused.
+// The runtime consumers landed in Phase 1 PR 1.2 (issue #870): the auth
+// middleware resolves roles and records last-login via the store, cmd/session-hub
+// seeds it idempotently from auth.adminUsers/auth.allowedUsers and the
+// static --slack-user-map, the Slack listener augments its static user map
+// with LookupBySlack, and POST /api/sessions fails closed for readonly
+// callers. The store remains nil in DirStore/dev mode, which keeps the
+// static allowlist behavior unchanged.
 package state
 
 import (

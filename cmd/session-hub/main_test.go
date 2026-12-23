@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -1018,4 +1019,110 @@ func TestSlackLLMTokenNeverQuoted(t *testing.T) {
 	if strings.Contains(logged, "sk-super-secret-token") {
 		t.Fatalf("degradation log quotes the LLM token: %q", logged)
 	}
+}
+
+// TestParseSlackUserMap covers the issue #870 bootstrap-seeding parse of
+// the static --slack-user-map value: valid pairs map Slack member IDs to
+// GitHub logins; malformed entries (missing colon, empty side) are skipped
+// with a warning instead of failing startup (seeding is best-effort; the
+// listener parses the same value strictly at its own layer).
+func TestParseSlackUserMap(t *testing.T) {
+	t.Parallel()
+	var logMu sync.Mutex
+	var logBuf strings.Builder
+	old := log.Writer()
+	log.SetOutput(&errWriter{mu: &logMu, buf: &logBuf})
+	defer log.SetOutput(old)
+
+	got := parseSlackUserMap("U1:alice, U2:bob ,bogus,U4:, :eve")
+	if len(got) != 2 || got["U1"] != "alice" || got["U2"] != "bob" {
+		t.Fatalf("parseSlackUserMap = %v, want {U1:alice U2:bob}", got)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	for _, want := range []string{"bogus", "U4:", ":eve"} {
+		if !strings.Contains(logBuf.String(), want) {
+			t.Fatalf("missing malformed-entry warning for %q in %q", want, logBuf.String())
+		}
+	}
+}
+
+// TestBuildBootstrapUsers covers the issue #870 seed assembly: admins are
+// seeded as admin, allowedUsers as member (admins win on case-insensitive
+// dedup), and Slack map entries carry both identities — with at most one
+// Slack id per login and a deterministic seed order.
+func TestBuildBootstrapUsers(t *testing.T) {
+	t.Parallel()
+	seeds := buildBootstrapUsers(
+		[]string{" Alice "},
+		[]string{"bob", "alice"},
+		map[string]string{"U2": "dave", "U1": "carol", "U3": "dave"},
+	)
+	if len(seeds) != 4 {
+		t.Fatalf("seeds = %+v, want 4 entries (alice admin, bob member, carol, dave)", seeds)
+	}
+	// Order: admins first, then allowed, then the Slack entries by uid.
+	if seeds[0].GitHubLogin != "Alice" || seeds[0].Role != state.UserRoleAdmin || seeds[0].AddedBy != "bootstrap" {
+		t.Fatalf("seed[0] = %+v, want Alice as admin stamped bootstrap", seeds[0])
+	}
+	if seeds[1].GitHubLogin != "bob" || seeds[1].Role != state.UserRoleMember {
+		t.Fatalf("seed[1] = %+v, want bob as member", seeds[1])
+	}
+	if seeds[2].GitHubLogin != "carol" || seeds[2].SlackUserID != "U1" || seeds[2].Role != state.UserRoleMember {
+		t.Fatalf("seed[2] = %+v, want carol member with U1", seeds[2])
+	}
+	// Two Slack ids for one login: the first (by uid) wins, the duplicate
+	// is dropped so the atomic seed batch cannot fail on an identity conflict.
+	if seeds[3].GitHubLogin != "dave" || seeds[3].SlackUserID != "U2" {
+		t.Fatalf("seed[3] = %+v, want dave with U2 only", seeds[3])
+	}
+
+	// The seed must be accepted by the store twice (idempotent) and resolve
+	// by both identities case-insensitively.
+	users := state.NewMemoryUserStore()
+	for range 2 {
+		if err := users.UpsertBootstrapUsers(context.Background(), seeds); err != nil {
+			t.Fatalf("UpsertBootstrapUsers: %v", err)
+		}
+	}
+	listed, err := users.ListUsers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 4 {
+		t.Fatalf("ListUsers = %d, want 4 (seeding is idempotent)", len(listed))
+	}
+	if u, err := users.LookupByGitHub(context.Background(), "ALICE"); err != nil || u.Role != state.UserRoleAdmin {
+		t.Fatalf("LookupByGitHub(ALICE) = %+v, %v, want admin", u, err)
+	}
+	if u, err := users.LookupBySlack(context.Background(), "U2"); err != nil || u.GitHubLogin != "dave" {
+		t.Fatalf("LookupBySlack(U2) = %+v, %v, want dave", u, err)
+	}
+
+	// An existing admin is never downgraded by a repeated member-role seed.
+	if err := users.UpsertBootstrapUsers(context.Background(), []state.User{{GitHubLogin: "alice", Role: state.UserRoleMember, AddedBy: "bootstrap"}}); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := users.LookupByGitHub(context.Background(), "alice"); u.Role != state.UserRoleAdmin {
+		t.Fatalf("alice role = %q after member re-seed, want admin (no downgrade)", u.Role)
+	}
+}
+
+// TestSeedBootstrapUsersNilStoreIsNoop pins the DirStore/dev-mode contract
+// (issue #870): seeding is a no-op without a UserStore.
+func TestSeedBootstrapUsersNilStoreIsNoop(t *testing.T) {
+	t.Parallel()
+	seedBootstrapUsers(nil, []string{"alice"}, []string{"bob"}, "U1:carol")
+}
+
+// errWriter is a log.Writer double for asserting warning output.
+type errWriter struct {
+	mu  *sync.Mutex
+	buf *strings.Builder
+}
+
+func (w *errWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
