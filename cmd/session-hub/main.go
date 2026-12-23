@@ -89,6 +89,7 @@ func main() {
 		boardInterval            = flag.Int("board-interval", 30, "PR board poll interval in seconds (0 disables polling)")
 		tasksAutoUnblock         = flag.Bool("tasks-auto-unblock", envBool("TASKS_AUTO_UNBLOCK", false), "opt-in hub-native auto-unblock of queued tasks (issue #733): when a task's linked GitHub issue closes as completed (state_reason == completed, matching the chain workflow's gate), queued dependents whose non-abandoned dependencies are all done get /solve posted on their issue and flip queued → solving (CAS-guarded, idempotent across webhook + poll, inline-retried on transient GitHub failures). false (default) = unchanged behavior: the external chain workflow (.github/workflows/agent-chain-issues.yml) remains the only dispatcher of queued-solve tasks")
 		tasksWaveWrapUp          = flag.Bool("tasks-wave-wrap-up", envBool("SESSION_PLANNER_WAVE_WRAPUP", false), "opt-in planner wave wrap-up (issue #778): when every task a planner session authored reaches a terminal state (done/abandoned) with at least one done, the hub delivers a wrap-up prompt to the planner session — resumed first when paused, routed through an in-process fork when closed (issue #780) — to verify the wave merged, triage [INFO] findings into draft-only follow-ups, and post a concise close-out (at-most-once guarded by the hub-owned WaveWrapUpAt stamp); a HOLD-verdict pre-release audit session participates too, re-engaged with an audit close-out prompt that re-runs the release-readiness check and ends with a fresh READY/HOLD verdict line (issue #779). false (default) = unchanged behavior")
+		releaseWatch             = flag.Bool("release-watch", envBool("SESSION_RELEASE_WATCH", false), "opt-in post-release verification watch (issue #850): when a release is cut from a pre-release audit session (Slack !release or the Hub UI Cut Release with a session_id), the hub arms a watcher over the JobStore release/deploy ledger rows and the DeploymentStore records for that tag and wakes the audit session on settle (all observations terminal + quiet window), on fast-fail (a failed/cancelled job or failed deployment record), or on timeout (~25m with nothing terminal — a ghost-wedged run or a silent zero-workflow miss) to compare what .github/workflows/ says should have run against what get_release_status reports and answer with one RELEASE VERIFIED / RELEASE FAILED / RELEASE INCOMPLETE verdict line (at-most-once per (repo, tag) watch). false (default) = unchanged behavior: no watcher, no new GitHub calls")
 		githubToken              = flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "optional static GitHub token for PR wake-up polling")
 		githubAppID              = flag.String("github-app-id", os.Getenv("GITHUB_APP_ID"), "GitHub App ID for PR wake-up polling (preferred over static token)")
 		githubInstallID          = flag.String("github-app-installation-id", os.Getenv("GITHUB_APP_INSTALLATION_ID"), "GitHub App installation ID for PR wake-up polling")
@@ -497,6 +498,7 @@ func main() {
 		Jobs:                     jobStore,
 		TasksAutoUnblock:         *tasksAutoUnblock,
 		TasksWaveWrapUp:          *tasksWaveWrapUp,
+		ReleaseWatch:             *releaseWatch,
 		DeploymentIngestToken:    *deploymentIngestToken,
 		InternalDispatchToken:    *internalDispatchToken,
 		WebInternalURL:           webInternalURLTrimmed,
@@ -535,6 +537,9 @@ func main() {
 	}
 	if *tasksWaveWrapUp {
 		log.Printf("planner wave wrap-up enabled: all-tasks-terminal done transitions deliver a wrap-up prompt to the authoring planner session, resumed when paused (--tasks-wave-wrap-up)")
+	}
+	if *releaseWatch {
+		log.Printf("release watch enabled: a release cut from an audit session arms a settle/fast-fail/timeout watcher that wakes the audit session to verify the release artifacts (--release-watch)")
 	}
 	if ingestorURLEndpoint != "" {
 		log.Printf("webhook proxy enabled (POST /webhooks/github -> %s)", ingestorURLEndpoint)

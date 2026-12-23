@@ -176,6 +176,14 @@ type Config struct {
 	// and post a concise close-out (at-most-once guarded by the hub-owned
 	// WaveWrapUpAt stamp). False (default) = unchanged behavior.
 	TasksWaveWrapUp bool
+	// ReleaseWatch enables the post-release verification watch (issue
+	// #850, --release-watch / SESSION_RELEASE_WATCH): when a release is cut
+	// from a pre-release audit session, the hub arms a watcher over the
+	// JobStore ledger and DeploymentStore records for the tag and wakes the
+	// audit session on settle/fast-fail/timeout to verify the release
+	// artifacts actually landed (at-most-once per (repo, tag) watch).
+	// False (default) = unchanged behavior.
+	ReleaseWatch bool
 	// InternalDispatchToken is the dedicated bearer secret accepted on the
 	// internal dispatch endpoints POST /internal/sessions and
 	// POST /internal/sessions/{id}/prompt (issue #532): the ingestor tier
@@ -305,6 +313,22 @@ type Server struct {
 	// (maybeWaveWrapUp detaches them from the webhook/poll request).
 	// Non-observational: production code never reads it; tests wait on it.
 	waveWrapUpWG sync.WaitGroup
+
+	// releaseWatch is the issue #850 flag (cfg.ReleaseWatch): a release cut
+	// from an audit session arms a watcher over the release/deploy ledger
+	// rows and deployment records for the tag (pkg/hub/releasewatch.go).
+	// False = unchanged behavior.
+	releaseWatch bool
+
+	// releaseWatchTiming holds the watch windows (grace/quiet/timeout/
+	// poll); zero fields fall back to the defaults. Tests shrink them.
+	releaseWatchTiming releaseWatchTiming
+
+	// releaseWatchMu guards releaseWatches (the armed (repo, tag) → watch
+	// registry, whose per-watch flag makes delivery at-most-once).
+	releaseWatchMu sync.Mutex
+	releaseWatches map[string]*releaseWatch
+	releaseWatchWG sync.WaitGroup
 
 	// unblockPostBackoffs are the pauses between the inline /solve post
 	// attempts of dispatchUnblockedTask (issue #743 review): the hook
@@ -553,6 +577,7 @@ func NewServer(cfg Config) *Server {
 		jobs:                     cfg.Jobs,
 		tasksAutoUnblock:         cfg.TasksAutoUnblock,
 		tasksWaveWrapUp:          cfg.TasksWaveWrapUp,
+		releaseWatch:             cfg.ReleaseWatch,
 		waveWrapUpWaitTimeout:    defaultWaveWrapUpWaitTimeout,
 		waveWrapUpRetryEvery:     defaultWaveWrapUpRetryEvery,
 		unblockPostBackoffs:      defaultTaskUnblockPostBackoffs,

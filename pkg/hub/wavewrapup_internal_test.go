@@ -724,7 +724,7 @@ func TestWaveWrapPauseDuringDeliveryResumesAndDelivers(t *testing.T) {
 	}
 	sp.Stop(ctx, "sess-wave")
 
-	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt)
+	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt, waveWrapUpForkPromptSuffix("sess-wave"))
 	if n := daemon.promptCount(); n != 1 {
 		t.Fatalf("daemon prompts = %d, want 1 (pause-during-delivery must resume-then-deliver)", n)
 	}
@@ -767,7 +767,7 @@ func TestWaveWrapCloseDuringDeliveryForksAndDelivers(t *testing.T) {
 	}
 	sp.Stop(ctx, "sess-wave")
 
-	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt)
+	srv.deliverWaveWrapUp(ctx, "sess-wave", snapshot, prompt, waveWrapUpForkPromptSuffix("sess-wave"))
 	if n := sp.spawnCount(); n != 1 {
 		t.Fatalf("spawner spawns = %d, want 1 (close-during-delivery must fork, not forfeit the wrap-up)", n)
 	}
@@ -818,7 +818,9 @@ func TestWaveWrapForkClosedDuringDeliveryDoesNotRefork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv.deliverWaveWrapUp(ctx, "sess-fork", &fork, "wrap up the wave")
+	// The fork delivery carries no further suffix (already baked into the
+	// prompt; a fork is never re-forked).
+	srv.deliverWaveWrapUp(ctx, "sess-fork", &fork, "wrap up the wave", "")
 	if n := sp.spawnCount(); n != 0 {
 		t.Fatalf("spawner spawns = %d, want 0 (a fork is never re-forked)", n)
 	}

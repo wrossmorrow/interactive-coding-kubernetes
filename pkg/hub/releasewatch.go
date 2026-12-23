@@ -1,0 +1,550 @@
+package hub
+
+// Release watch (issue #850): a release cut from a pre-release audit session
+// (Slack `!release`, Hub UI "Cut Release") fires the release_created hub
+// event and then nobody looks back — the tag-triggered release/containers/
+// chart pipelines and the release-notes drafting run asynchronously, and a
+// ghost-wedged run, a missed webhook, or a failed job goes unnoticed until
+// the operator opens GitHub. The hub already owns the facts that close that
+// loop — the JobStore execution ledger (fed by workflow_run webhooks) and the
+// DeploymentStore post-release records — so this hook arms a per-release
+// watcher when the flag is on (cfg.ReleaseWatch, --release-watch /
+// SESSION_RELEASE_WATCH, default off = zero behavior change):
+//
+//   - grace (~60s): no "settled" verdict before GitHub has had a chance to
+//     fire the tag-triggered workflow_run webhooks;
+//   - fast-fail: the first observed release/deploy job in failed or
+//     cancelled (or a failed/rolled-back deployment record) delivers
+//     immediately — grace never blocks a fast-fail once an observation
+//     exists;
+//   - settled: at least one release/deploy observation, all terminal, and
+//     no new/updated observation for the quiet window (so a chained
+//     workflow's later rows are not raced). The settle is also corroborated
+//     with the tag-scoped deployment source: when the repo posts
+//     deployment records, at least one record for this tag must have been
+//     updated at/after the cut, so a second release in the same repo (or a
+//     deploy of another tag) cannot supply the observation that settles
+//     this tag's watch — a zero-workflow miss still lands TIMEOUT. A repo
+//     that posts no deployment records at all has no tag-scoped corroboration
+//     available (jobs carry no tag), so its settles fall back to the
+//     ledger-only rule — the documented v1 limitation;
+//   - timeout (~25m) with nothing terminal: delivers anyway, which is what
+//     catches both a ghost-wedged run and a silent zero-workflow miss.
+//
+// Delivery reuses the state-aware, split-topology-safe path of the planner
+// wave wrap-up (pkg/hub/wavewrapup.go): active → prompt, paused → resume
+// once then prompt, closed → fork and prompt the fork through the shared
+// closed-fork core — with the watch's own in-memory guard, so it never
+// consumes the wave wrap-up's WaveWrapUpAt stamp. The prompt (BuildRelease
+// VerifyPrompt) tells the audit session to work out what SHOULD have run for
+// the tag from .github/workflows/, pull what actually ran through the
+// read-only get_release_status MCP tool (issue #849), and answer with one
+// verdict line — RELEASE VERIFIED / RELEASE FAILED / RELEASE INCOMPLETE —
+// drafting a fix only for an actionable code/workflow bug.
+//
+// At-most-once (v1) is the in-memory delivered flag per watch: a hub restart
+// forgets delivered watches. Each armed watch owns its registry entry only
+// while its goroutine runs — watchRelease prunes the entry on exit, so a
+// re-cut of the same tag after the watch completed (or gave up) arms a fresh
+// watch instead of being silently ignored forever. That is deliberate — the hook stays
+// thin (no sessions-schema change, no store migration) and the worst case is
+// one extra verification turn after a restart. Every step is best-effort: a
+// store read failure is logged and the next tick retries (a surviving
+// observation's unambiguous FAILED fast-fail still delivers promptly), and
+// nothing here blocks the release handler or the webhook path.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// The default release-watch windows and observation bound.
+const (
+	defaultReleaseWatchGrace   = 60 * time.Second
+	defaultReleaseWatchQuiet   = 60 * time.Second
+	defaultReleaseWatchTimeout = 25 * time.Minute
+	defaultReleaseWatchPoll    = 5 * time.Second
+	// releaseWatchJobLimit caps one observation scan of the ledger.
+	releaseWatchJobLimit = 50
+	// releaseWatchReadTimeout bounds every hub-side store read the watcher
+	// makes (ledger scan, deployment list, metadata load at delivery): a
+	// stalled Postgres/GCS/HTTP read must not wedge the watcher goroutine
+	// past its timeout budget (issue #858 review). Reads are additionally
+	// capped at the watch's remaining timeout budget, with a small floor so
+	// a nearly-expired budget still leaves the read a fighting chance.
+	releaseWatchReadTimeout = 30 * time.Second
+	// releaseWatchReadTimeoutFloor is the smallest read bound the remaining-
+	// budget cap may squeeze a read down to.
+	releaseWatchReadTimeoutFloor = 250 * time.Millisecond
+)
+
+// releaseWatchKinds are the ledger kinds an observation counts: the release
+// pipeline plus post-release deploys. CI rows are deliberately excluded — a
+// tag cut's check runs are not release-artifact evidence and would hold
+// every release in "not yet settled". Note the ledger scan is scoped
+// repo+kind+since only (ledger jobs carry no tag), which is why settles are
+// corroborated with the tag-filtered deployment source (releaseWatchScope).
+var releaseWatchKinds = []state.JobKind{state.JobKindRelease, state.JobKindDeploy}
+
+// The three hub-side outcomes the release watch can reach. The value is the
+// verdict hint embedded in the delivered prompt (the audit session's own
+// RELEASE VERIFIED / FAILED / INCOMPLETE line stays authoritative).
+const (
+	releaseWatchOutcomeSettled = "SETTLED"
+	releaseWatchOutcomeFailed  = "FAILED"
+	releaseWatchOutcomeTimeout = "TIMEOUT"
+)
+
+// releaseWatchTiming holds the watch windows. Zero fields fall back to the
+// defaults (releaseWatchTiming.withDefaults); tests shrink them.
+type releaseWatchTiming struct {
+	grace   time.Duration
+	quiet   time.Duration
+	timeout time.Duration
+	poll    time.Duration
+}
+
+// withDefaults returns t with every non-positive field replaced by its
+// default.
+func (t releaseWatchTiming) withDefaults() releaseWatchTiming {
+	if t.grace <= 0 {
+		t.grace = defaultReleaseWatchGrace
+	}
+	if t.quiet <= 0 {
+		t.quiet = defaultReleaseWatchQuiet
+	}
+	if t.timeout <= 0 {
+		t.timeout = defaultReleaseWatchTimeout
+	}
+	if t.poll <= 0 {
+		t.poll = defaultReleaseWatchPoll
+	}
+	return t
+}
+
+// releaseWatchObservation is one hub-side fact about the cut: a ledger job
+// row or a deployment record. terminal reports that the fact will not change
+// any more, failed reports a hard failure (a failed/cancelled job, or a
+// failed/rolled-back deployment record).
+type releaseWatchObservation struct {
+	Label     string
+	Terminal  bool
+	Failed    bool
+	UpdatedAt time.Time
+}
+
+// releaseWatch is one armed (repo, tag) → audit-session watch.
+type releaseWatch struct {
+	repo      string
+	tag       string
+	sessionID string
+	// cutAt is the arming time: the `since` cutoff for the ledger scan and
+	// the anchor for the grace/timeout windows.
+	cutAt    time.Time
+	timing   releaseWatchTiming
+	deliverd bool
+}
+
+// releaseWatchScope pins what the two observation sources say about this
+// (repo, tag) cut. The ledger scan is repo+kind+since only (jobs carry no
+// tag), so a settle on ledger evidence alone could be attributed to a second
+// release cut in the same repo inside the window, or a chart/container deploy
+// of another tag. DeploymentStore records are tag-keyed and are counted here
+// for the corroborating source:
+//
+//   - TagRecords counts the watched tag's deployment records updated at/after
+//     the cut — the per-tag evidence this watch can actually attribute.
+//   - RepoRecords counts every deployment record the repo posts (any tag):
+//     a non-zero count means the repo is deploy-tracking, so settles demand
+//     tag-scoped corroboration instead of trusting the untagged ledger rows.
+//
+// A repo that posts no deployment records at all has no tag-scoped evidence
+// to corroborate with, so its watch falls back to the ledger-only settle rule
+// (the documented v1 limitation).
+type releaseWatchScope struct {
+	TagRecords  int
+	RepoRecords int
+}
+
+// corroboratesSettle reports whether the settle verdict may stand on the
+// current observations.
+func (sc releaseWatchScope) corroboratesSettle() bool {
+	if sc.RepoRecords == 0 {
+		return true
+	}
+	return sc.TagRecords > 0
+}
+
+// releaseWatchDecision is the watcher's verdict for one poll.
+type releaseWatchDecision struct {
+	Done    bool
+	Outcome string
+}
+
+// releaseWatchDecide is the pure verdict step of one poll, so the window
+// arithmetic is testable without a clock:
+//
+//   - any failed observation delivers FAILED immediately (grace does not
+//     block a fast-fail once an observation exists);
+//   - with at least one observation, past grace, every observation terminal,
+//     nothing updated within the quiet window, and the settle corroborated by
+//     the tag-scoped deployment source (releaseWatchScope), the release settles;
+//   - past the timeout, deliver TIMEOUT (nothing terminal, an uncorroborated
+//     settle candidate, or a chain that keeps producing rows past the budget).
+func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, scope releaseWatchScope, now time.Time) releaseWatchDecision {
+	for _, o := range obs {
+		if o.Failed {
+			return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeFailed}
+		}
+	}
+	if len(obs) == 0 {
+		if !now.Before(w.cutAt.Add(w.timing.timeout)) {
+			return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeTimeout}
+		}
+		return releaseWatchDecision{}
+	}
+	if now.Before(w.cutAt.Add(w.timing.grace)) {
+		return releaseWatchDecision{}
+	}
+	var latest time.Time
+	terminal := true
+	for _, o := range obs {
+		if !o.Terminal {
+			terminal = false
+		}
+		if o.UpdatedAt.After(latest) {
+			latest = o.UpdatedAt
+		}
+	}
+	if terminal && scope.corroboratesSettle() && !now.Before(latest.Add(w.timing.quiet)) {
+		return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeSettled}
+	}
+	if !now.Before(w.cutAt.Add(w.timing.timeout)) {
+		return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeTimeout}
+	}
+	return releaseWatchDecision{}
+}
+
+// BuildReleaseVerifyPrompt constructs the release-watch verification prompt
+// (issue #850), delivered to the audit session a release was cut from once
+// the hub-side watch reaches a verdict: it works out what SHOULD have run
+// for the tag from .github/workflows/, pulls what actually ran through the
+// read-only get_release_status MCP tool (issue #849), compares the two, and
+// answers with one concise verdict line — drafting a fix only for an
+// actionable code/workflow bug.
+func BuildReleaseVerifyPrompt(repo, tag, outcome, cutTime string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "A release was cut from this audit session and the hub's release watch reached its hub-side verdict: `%s` (cut at %s). Verify the release actually landed end to end. This is read-only: inspect and report; do not modify files, commit, push, or open PRs.\n\n", outcome, cutTime)
+	b.WriteString("Instructions:\n")
+	b.WriteString("1. Inspect `.github/workflows/` in this repo to determine what SHOULD have run for this tag: the tag-triggered release, container, and chart pipelines plus release-notes drafting — match them by their `on:` triggers, not by filename alone.\n")
+	fmt.Fprintf(&b, "2. Call the `get_release_status` MCP tool with repo %q, tag %q, and since %q, and collect every release/deploy job and deployment record it reports.\n", repo, tag, cutTime)
+	b.WriteString("3. Compare expected against actual: every workflow that should have run for the tag needs a terminal succeeded job, and any post-release deployment record needs a verified status. Call out missing (never-fired), failed, cancelled, or still-running work explicitly.\n")
+	b.WriteString("4. Draft a follow-up with `create_draft` ONLY when the gap is an actionable code or workflow bug (a broken workflow definition, a failing pipeline, a bad tag/commit). Drafts are for human review ONLY — do NOT submit them yourself, and do NOT draft for a timing gap or an environment outage.\n")
+	b.WriteString("5. Start your final message with exactly one concise verdict line: `RELEASE VERIFIED` when everything expected ran and settled successfully, `RELEASE FAILED` when observed work failed, or `RELEASE INCOMPLETE` when expected work is missing or unfinished.\n")
+	return b.String()
+}
+
+// releaseWatchForkPromptSuffix is appended to the prompt when it is delivered
+// to a fork (the closed-session path, mirroring waveWrapUpForkPromptSuffix):
+// the fork inherits the transcript but not the hub-owned linkage, so it is
+// pointed back at the original audit session.
+func releaseWatchForkPromptSuffix(sourceID string) string {
+	return fmt.Sprintf("\n\nNote: this session is a fork of the closed audit session %s, which is where the release was cut from; call `get_release_status` with the repo and tag above and report against %q.", sourceID, sourceID)
+}
+
+// armReleaseWatch arms a release watch for (repo, tag) on the audit session
+// the cut came from (issue #850). Called from publishReleaseCreated after the
+// release_created event publishes, so it covers both origin paths (the Slack
+// !release command and the Hub UI's Cut Release with a session_id). A no-op
+// with the flag off (cfg.ReleaseWatch), an empty session id, or an empty
+// repo/tag, and a second arming of the same (repo, tag) is ignored WHILE that
+// watch is still running (not yet delivered): once a watch has claimed its
+// delivery, a re-cut of the same tag arms a fresh watch immediately —
+// watchRelease prunes the registry entry when its goroutine exits, and the
+// pointer-checked prune refuses to delete the freshly armed entry. The
+// per-watch delivered flag (w.deliverd) remains the at-most-once guard for
+// each arming.
+func (s *Server) armReleaseWatch(repo, tag, sessionID string, armedAt time.Time) {
+	if s == nil || !s.releaseWatch {
+		return
+	}
+	repo = strings.TrimSpace(repo)
+	tag = strings.TrimSpace(tag)
+	sessionID = strings.TrimSpace(sessionID)
+	if repo == "" || tag == "" || sessionID == "" {
+		return
+	}
+	key := repo + "@" + tag
+	s.releaseWatchMu.Lock()
+	if s.releaseWatches == nil {
+		s.releaseWatches = map[string]*releaseWatch{}
+	}
+	// Dedup only while the existing watch is still running (undelivered).
+	// Once w.deliverd is claimed but the goroutine is still finishing its
+	// synchronous delivery, a re-cut of the same tag arms afresh instead of
+	// being silently dropped: the finished watch's pointer-checked prune
+	// will not delete the new entry.
+	if existing, ok := s.releaseWatches[key]; ok && !existing.deliverd {
+		s.releaseWatchMu.Unlock()
+		log.Printf("release watch: %s is already armed; ignoring the duplicate arming", key)
+		return
+	}
+	w := &releaseWatch{
+		repo:      repo,
+		tag:       tag,
+		sessionID: sessionID,
+		cutAt:     armedAt,
+		timing:    s.releaseWatchTiming.withDefaults(),
+	}
+	s.releaseWatches[key] = w
+	s.releaseWatchMu.Unlock()
+	log.Printf("release watch: armed watch for %s from audit session %s", key, sessionID)
+	s.releaseWatchWG.Add(1)
+	go func() {
+		defer s.releaseWatchWG.Done()
+		s.watchRelease(w)
+	}()
+}
+
+// watchRelease polls one armed watch until it delivers or the timeout window
+// expires (the timeout bounds the loop, and every store read runs under a
+// bounded context — releaseWatchReadContext — so a stalled read cannot wedge
+// the goroutine past the budget). On exit the watch prunes its registry entry
+// (only its own, pointer-checked under releaseWatchMu), so the map does not
+// leak finished watches and a re-cut of the same tag arms a fresh watch. Under a
+// partial read (one source failing) only the unambiguous FAILED fast-fail is
+// honored: SETTLED stays gated on a clean read, so a DeploymentStore outage
+// (empty scope) cannot zero out RepoRecords and bypass the tag-scoped
+// corroboration. A failed delivery (e.g. a transient metadata store read
+// failure at the verdict tick) must not consume the verdict: the loop keeps
+// polling and re-attempts while the timeout budget remains, and only gives up
+// once the budget has expired, so a permanently missing/unreadable session
+// cannot spin the goroutine forever.
+func (s *Server) watchRelease(w *releaseWatch) {
+	key := w.repo + "@" + w.tag
+	// Prune this watch's registry entry when the goroutine exits: only if
+	// the entry is still this very watch (a re-cut may already have armed a
+	// fresh one), so in-flight dedup and per-watch at-most-once delivery
+	// survive while finished watches stop pinning memory and silently
+	// blocking the next arming of the same (repo, tag).
+	defer func() {
+		s.releaseWatchMu.Lock()
+		if s.releaseWatches[key] == w {
+			delete(s.releaseWatches, key)
+		}
+		s.releaseWatchMu.Unlock()
+	}()
+	ctx := context.Background()
+	for {
+		s.releaseWatchMu.Lock()
+		delivered := w.deliverd
+		s.releaseWatchMu.Unlock()
+		if delivered {
+			return
+		}
+		rctx, cancel := releaseWatchReadContext(ctx, w)
+		obs, scope, err := s.releaseWatchObserve(rctx, w)
+		cancel()
+		if err != nil {
+			// A store read failure must not wedge the watch: the next
+			// tick retries the same windows, and past the timeout
+			// budget the watch still delivers TIMEOUT, so the loop
+			// provably terminates even when every read keeps
+			// failing.
+			log.Printf("release watch: observe %s@%s: %v", w.repo, w.tag, err)
+		}
+		expired := !time.Now().Before(w.cutAt.Add(w.timing.timeout))
+		decision := releaseWatchDecide(w, obs, scope, time.Now())
+		if decision.Done && (err == nil || decision.Outcome == releaseWatchOutcomeFailed) {
+			if s.deliverReleaseWatch(ctx, w, decision.Outcome) {
+				return
+			}
+			// The delivery failed (the verdict was not consumed): keep
+			// retrying on the next tick while budget remains; past the
+			// timeout budget, give up so a permanently missing or
+			// unreadable session cannot keep the goroutine looping.
+			if expired {
+				log.Printf("release watch: %s verdict for %s@%s undelivered past the timeout budget; giving up", decision.Outcome, w.repo, w.tag)
+				return
+			}
+			time.Sleep(w.timing.poll)
+			continue
+		}
+		if err != nil && expired {
+			// Past the timeout budget with reads still failing, the
+			// watch delivers TIMEOUT — never a verdict that would
+			// depend on the failed read's completeness. Same give-up
+			// log parity as the sibling delivery-failure branch above.
+			if !s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout) {
+				log.Printf("release watch: TIMEOUT verdict for %s@%s undelivered past the timeout budget; giving up", w.repo, w.tag)
+			}
+			return
+		}
+		time.Sleep(w.timing.poll)
+	}
+}
+
+// releaseWatchReadContext bounds one hub-side store read (issue #858
+// review): at-most releaseWatchReadTimeout, and never past the watch's
+// remaining timeout budget unless the remainder falls below
+// releaseWatchReadTimeoutFloor. Without it a stalled store read or a hung
+// dispatch could pin the watcher goroutine (and releaseWatchWG) indefinitely.
+func releaseWatchReadContext(ctx context.Context, w *releaseWatch) (context.Context, context.CancelFunc) {
+	limit := releaseWatchReadTimeout
+	if remaining := time.Until(w.cutAt.Add(w.timing.timeout)); remaining < limit {
+		if remaining < releaseWatchReadTimeoutFloor {
+			limit = releaseWatchReadTimeoutFloor
+		} else {
+			limit = remaining
+		}
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
+// releaseWatchObserve collects the hub-side facts for one watch: the release/
+// deploy ledger rows created since the cut (kind-scoped through the store
+// query, so busy-repo rows never starve the release rows) plus every
+// DeploymentStore record for the tag updated at/after the cut. The cut pin on
+// the deployment source keeps a stale pre-cut record — e.g. a verified row a
+// previous incarnation of a deleted, re-cut release left behind for the same
+// tag — from settling this watch on arbitrarily old evidence. Both sources
+// fail open: a failing read contributes nothing and is combined with the
+// other's via errors.Join (so neither error is silently lost); the surviving
+// source's observations still reach the verdict step, including an
+// unambiguous failed one (the caller keeps SETTLED gated on a clean read).
+func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]releaseWatchObservation, releaseWatchScope, error) {
+	var obs []releaseWatchObservation
+	scope := releaseWatchScope{}
+	var errs []error
+	if s.jobs != nil {
+		jobs, err := s.jobs.ListJobsByRepoKinds(ctx, w.repo, releaseWatchKinds, w.cutAt, releaseWatchJobLimit)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list jobs: %w", err))
+		}
+		for _, j := range jobs {
+			label := strings.TrimSpace(string(j.Kind))
+			if j.ExternalRef != nil && strings.TrimSpace(j.ExternalRef.Workflow) != "" {
+				label += "/" + strings.TrimSpace(j.ExternalRef.Workflow)
+			}
+			if j.Status != "" {
+				label += "=" + string(j.Status)
+			}
+			obs = append(obs, releaseWatchObservation{
+				Label:     label,
+				Terminal:  jobStatusIsTerminal(j.Status),
+				Failed:    j.Status == state.JobStatusFailed || j.Status == state.JobStatusCancelled,
+				UpdatedAt: j.UpdatedAt,
+			})
+		}
+	}
+	if s.deployments != nil {
+		records, err := s.listDeploymentRecords(ctx, w.repo)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list deployments: %w", err))
+		}
+		for _, rec := range records {
+			// Any record at all (any tag) marks the repo as
+			// deploy-tracking: settles then require tag-scoped
+			// corroboration instead of untagged ledger rows.
+			scope.RepoRecords++
+			if rec.Tag != w.tag {
+				continue
+			}
+			updatedAt, perr := time.Parse(time.RFC3339, rec.UpdatedAt)
+			if perr != nil {
+				continue
+			}
+			// Pin the record to the cut (parity with the ledger's
+			// since cutoff): a pre-cut row from a previous incarnation
+			// of the release is not evidence about this cut.
+			if updatedAt.Before(w.cutAt) {
+				continue
+			}
+			scope.TagRecords++
+			obs = append(obs, releaseWatchObservation{
+				Label:    "deploy/" + rec.Environment + "=" + rec.Status,
+				Terminal: rec.Status != DeploymentStatusDeploying,
+				// rolled_back is the deploy system explicitly signaling
+				// failure: it fast-fails like any failed record.
+				Failed:    rec.Status == DeploymentStatusFailed || rec.Status == DeploymentStatusRolledBack,
+				UpdatedAt: updatedAt,
+			})
+		}
+	}
+	return obs, scope, errors.Join(errs...)
+}
+
+// deliverReleaseWatch hands one verdict to the audit session through the
+// wave wrap-up's state-aware delivery path (active → prompt, paused →
+// resume-then-prompt, closed → fork the closed session and prompt the fork),
+// and reports whether it delivered. The in-memory flag makes it at-most-once
+// per arming: a duplicate settle signal (or a second watcher path) finds the
+// flag set and delivers nothing. A failed metadata read must not consume the
+// flag (issue #858 review): the metadata load runs BEFORE the claim under a
+// bounded read context (releaseWatchReadContext), so a transient store failure
+// leaves the watch un-delivered for the caller to retry on the next poll, and
+// the flag is claimed only immediately before the dispatch. The live dispatch
+// runs under a waveWrapUpWaitTimeout-bounded context, matching
+// maybeWaveWrapUp and forkClosedAndDeliver — a hung dispatch cannot wedge the
+// watcher past the budget. The closed path goes through the shared closed-
+// fork core with a no-op guard, so the wave wrap-up's WaveWrapUpAt stamp is
+// never consumed by a release watch.
+func (s *Server) deliverReleaseWatch(ctx context.Context, w *releaseWatch, outcome string) bool {
+	s.releaseWatchMu.Lock()
+	if w.deliverd {
+		s.releaseWatchMu.Unlock()
+		return false
+	}
+	s.releaseWatchMu.Unlock()
+	mctx, cancel := releaseWatchReadContext(ctx, w)
+	meta, err := s.loadMetadata(mctx, w.sessionID)
+	cancel()
+	if err != nil {
+		log.Printf("release watch: load audit session %s for %s@%s: %v (verification undelivered; will retry)", w.sessionID, w.repo, w.tag, err)
+		return false
+	}
+	if meta == nil {
+		log.Printf("release watch: audit session %s for %s@%s not found (verification undelivered)", w.sessionID, w.repo, w.tag)
+		return false
+	}
+	// Claim the at-most-once flag only now that delivery is certain to be
+	// attempted: a failed load above leaves it clear for a retry.
+	s.releaseWatchMu.Lock()
+	if w.deliverd {
+		s.releaseWatchMu.Unlock()
+		return false
+	}
+	w.deliverd = true
+	s.releaseWatchMu.Unlock()
+	prompt := BuildReleaseVerifyPrompt(w.repo, w.tag, outcome, w.cutAt.UTC().Format(time.RFC3339))
+	log.Printf("release watch: %s verdict %s for %s@%s; waking audit session %s", w.repo, outcome, w.repo, w.tag, w.sessionID)
+	if meta.Status == sessions.StatusClosed {
+		// Closed is terminal for direct delivery: route through the shared
+		// closed-fork core (issue #780 mechanism, issue #850 reuse) with a
+		// no-op guard — the in-memory flag above is this hook's own
+		// at-most-once, and the wave wrap-up stamp must stay untouched.
+		s.forkClosedAndDeliver(ctx, &s.releaseWatchWG, "release watch", w.sessionID, prompt, releaseWatchForkPromptSuffix(w.sessionID), func(context.Context) (bool, error) {
+			return true, nil
+		})
+		return true
+	}
+	// Bound the dispatch like the other delivery paths (maybeWaveWrapUp and
+	// forkClosedAndDeliver both wrap with waveWrapUpWaitTimeout): a hung
+	// daemon-wait must not wedge the watcher goroutine past the budget.
+	wctx, cancel := context.WithTimeout(context.Background(), s.waveWrapUpWaitTimeout)
+	defer cancel()
+	// Thread the watch's own fork suffix: if the audit session closes
+	// between this snapshot and the dispatch, the close-during-delivery
+	// recovery forks it and the fork must get releaseWatchForkPromptSuffix
+	// (pointing get_release_status at this repo/tag), not the planner-
+	// specific wave wrap-up suffix (issue #858 review).
+	s.deliverWaveWrapUp(wctx, w.sessionID, meta, prompt, releaseWatchForkPromptSuffix(w.sessionID))
+	return true
+}
