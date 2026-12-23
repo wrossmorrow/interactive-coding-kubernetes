@@ -206,7 +206,7 @@ func TestSweepStatsPaginatedFetchCountsEachResponseOnce(t *testing.T) {
 // repopulates caches deterministically without etag bookkeeping.
 type pruneFakeFetcher struct {
 	pulls   map[string]*PullInfo
-	files   map[string][]string
+	files   map[string][]PullFileDetail
 	reviews map[string][]PullReview
 	issues  map[string]*IssueInfo
 	checks  map[string][]CheckRunInfo
@@ -217,7 +217,7 @@ type pruneFakeFetcher struct {
 func newPruneFakeFetcher() *pruneFakeFetcher {
 	return &pruneFakeFetcher{
 		pulls:   map[string]*PullInfo{},
-		files:   map[string][]string{},
+		files:   map[string][]PullFileDetail{},
 		reviews: map[string][]PullReview{},
 		issues:  map[string]*IssueInfo{},
 		checks:  map[string][]CheckRunInfo{},
@@ -229,7 +229,7 @@ func newPruneFakeFetcher() *pruneFakeFetcher {
 func (f *pruneFakeFetcher) FetchPull(_ context.Context, repo string, pr int, _ string) (*PullInfo, string, bool, error) {
 	return f.pulls[fmt.Sprintf("%s#%d", repo, pr)], "pull-etag", false, nil
 }
-func (f *pruneFakeFetcher) FetchPullFiles(_ context.Context, repo string, pr int, _ string) ([]string, string, bool, error) {
+func (f *pruneFakeFetcher) FetchPullFiles(_ context.Context, repo string, pr int, _ string) ([]PullFileDetail, string, bool, error) {
 	return f.files[fmt.Sprintf("%s#%d", repo, pr)], "files-etag", false, nil
 }
 func (f *pruneFakeFetcher) FetchReviews(_ context.Context, repo string, pr int, _ string) ([]PullReview, string, bool, error) {
@@ -347,8 +347,8 @@ func TestPollOncePrunesVanishedCardEntries(t *testing.T) {
 	fetcher.pulls["o/r#53"] = &PullInfo{Number: 53, State: "open", Base: "main", HeadSHA: "h2"}
 	fetcher.issues["o/r#200"] = &IssueInfo{Number: 200, State: "open"}
 	fetcher.issues["o/r#201"] = &IssueInfo{Number: 201, State: "open"}
-	fetcher.files["o/r#52"] = []string{"a.go"}
-	fetcher.files["o/r#53"] = []string{"b.go"}
+	fetcher.files["o/r#52"] = []PullFileDetail{{Filename: "a.go"}}
+	fetcher.files["o/r#53"] = []PullFileDetail{{Filename: "b.go"}}
 	fetcher.reviews["o/r#52"] = []PullReview{{State: "APPROVED"}}
 	fetcher.reviews["o/r#53"] = []PullReview{{State: "CHANGES_REQUESTED"}}
 	fetcher.checks["o/r#h1"] = []CheckRunInfo{{Name: "build", Status: "completed", Conclusion: "success"}}

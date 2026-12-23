@@ -406,7 +406,7 @@ func TestBoardRouteWithWatcherMergedCard(t *testing.T) {
 	}
 	fetcher := newFakeBoardFetcher()
 	fetcher.pulls["o/r#52"] = &hub.PullInfo{Number: 52, Title: "Add chart", State: "merged", Merged: true, MergedAt: mergedTime, MergeCommitSHA: "msha", Base: "main", HeadSHA: "hsha", ChangedFiles: 12, Additions: 300, Deletions: 60}
-	fetcher.files["o/r#52"] = []string{"charts/widget/values.yaml", "pkg/x.go", "CODEOWNERS", "pkg/CODEOWNERS"}
+	fetcher.files["o/r#52"] = []hub.PullFileDetail{{Filename: "charts/widget/values.yaml"}, {Filename: "pkg/x.go"}, {Filename: "CODEOWNERS"}, {Filename: "pkg/CODEOWNERS"}}
 	fetcher.issues["o/r#51"] = &hub.IssueInfo{Number: 51, State: "open", HTMLURL: "https://example/issue/51"}
 	fetcher.checks["o/r#hsha"] = []hub.CheckRunInfo{{Name: "test", Status: "completed", Conclusion: "success"}}
 	fetcher.runs["o/r#msha"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", CreatedAt: "2026-08-01T10:05:00Z"}}

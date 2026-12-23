@@ -68,6 +68,11 @@ type BoardPolicy struct {
 	WithinFiles     bool     `json:"within_files"`
 	WithinLines     bool     `json:"within_lines"`
 	BlockedPathHits []string `json:"blocked_path_hits"`
+	// CountedLines is the effective maxChangedLines comparison total when
+	// any line exclusion (excludeTestsInChangedLines or
+	// ignoreCommentsInChangedLines) applies. It is omitted otherwise, so
+	// existing consumers and cached JSON see no change.
+	CountedLines int `json:"counted_lines,omitempty"`
 }
 
 // BoardRelease is a tagged release that contains a card's merged PR.
@@ -261,8 +266,48 @@ type ActionsRunInfo struct {
 
 // AutomergePolicy is the subset of the repo's automerge-policy.json used for
 // board comparison. MaxChangedFiles/MaxChangedLines are nil when absent.
+// The gar v0.15.0 line-counting keys are pointer/presence-aware: nil means
+// the key is absent from the policy file.
 type AutomergePolicy struct {
 	MaxChangedFiles *int     `json:"maxChangedFiles"`
 	MaxChangedLines *int     `json:"maxChangedLines"`
 	BlockedPaths    []string `json:"blockedPaths"`
+	// ExcludeTestsInChangedLines mirrors gar v0.15.0: when true, test files
+	// are excluded from the maxChangedLines sum only — they still count
+	// toward maxChangedFiles and remain subject to blockedPaths.
+	ExcludeTestsInChangedLines *bool `json:"excludeTestsInChangedLines,omitempty"`
+	// TestPathPatterns wholesale-replaces the built-in test globs when the
+	// key is present (an explicit [] therefore excludes nothing). Nil = key
+	// absent → the built-in test globs apply.
+	TestPathPatterns *[]string `json:"testPathPatterns,omitempty"`
+	// IgnoreCommentsInChangedLines mirrors gar v0.15.0: when true, files
+	// that carry a patch contribute their non-comment added/removed line
+	// count instead of raw additions+deletions.
+	IgnoreCommentsInChangedLines *bool `json:"ignoreCommentsInChangedLines,omitempty"`
+}
+
+// PullFileDetail is the compact per-file record derived from GitHub's
+// /pulls/{n}/files payload. It deliberately never carries the raw patch
+// text: when the policy opts into comment-insensitive counting,
+// NonCommentLines pre-computes the count of non-blank, non-comment +/-
+// hunk lines at fetch time.
+type PullFileDetail struct {
+	Filename string `json:"filename"`
+	// PreviousFilename is set on renamed files (GitHub's
+	// previous_filename). Renames fail closed in test exemption: a file is
+	// test-exempt only when the previous path itself matches a test pattern.
+	PreviousFilename string `json:"previous_filename,omitempty"`
+	Additions        int    `json:"additions,omitempty"`
+	Deletions        int    `json:"deletions,omitempty"`
+	// HasPatch reports whether GitHub returned a unified-diff patch for the
+	// file (binary/truncated files carry none and count raw
+	// additions+deletions even under comment-insensitive policies).
+	HasPatch bool `json:"has_patch,omitempty"`
+	// NonCommentLines is the count of non-blank, non-comment +/- lines
+	// computed from the patch at fetch time. Only meaningful when HasPatch.
+	NonCommentLines int `json:"non_comment_lines,omitempty"`
+	// NoCounts marks a record decoded from a legacy []string cache payload:
+	// it carries no per-file line data, so line comparisons fall back to
+	// the raw PR additions+deletions.
+	NoCounts bool `json:"no_counts,omitempty"`
 }

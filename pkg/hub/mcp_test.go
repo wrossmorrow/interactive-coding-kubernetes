@@ -717,7 +717,7 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		checks = append(checks, hub.CheckRunInfo{Name: fmt.Sprintf("ci-check-%d", i), Status: "completed", Conclusion: "success"})
 	}
 	fetcher.checks[repoA+"#h801"] = checks
-	fetcher.files[repoA+"#801"] = []string{".github/workflows/ci.yml", "pkg/hub/mcp.go"}
+	fetcher.files[repoA+"#801"] = []hub.PullFileDetail{{Filename: ".github/workflows/ci.yml"}, {Filename: "pkg/hub/mcp.go"}}
 	maxFiles := 2
 	fetcher.policies[repoA] = &hub.AutomergePolicy{MaxChangedFiles: &maxFiles, BlockedPaths: []string{".github/**"}}
 

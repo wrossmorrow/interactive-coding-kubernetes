@@ -22,7 +22,7 @@ func verdictPolicy(t *testing.T, maxFiles, maxLines int, blocked []string) *Auto
 
 // seedVerdictCache populates the watcher's cached state for o/r#52 the way
 // a poll sweep would (policy, PR record with the given labels, file list).
-func seedVerdictCache(w *TaskWatcher, policy *AutomergePolicy, files []string, pr *PullInfo) {
+func seedVerdictCache(w *TaskWatcher, policy *AutomergePolicy, files []PullFileDetail, pr *PullInfo) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if policy != nil {
@@ -51,7 +51,7 @@ func TestAutomergeVerdict(t *testing.T) {
 		name        string
 		policy      *AutomergePolicy
 		pr          *PullInfo
-		files       []string
+		files       []PullFileDetail
 		wantVerdict string
 		wantReason  string
 	}{
@@ -59,14 +59,14 @@ func TestAutomergeVerdict(t *testing.T) {
 			name:        "eligible",
 			policy:      policy,
 			pr:          basePR(),
-			files:       []string{"pkg/hub/board_webhooks.go"},
+			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}},
 			wantVerdict: "eligible",
 		},
 		{
 			name:        "blocked: missing opt-in label",
 			policy:      policy,
 			pr:          func() *PullInfo { p := basePR(); p.Labels = []string{"bug"}; return p }(),
-			files:       []string{"pkg/hub/board_webhooks.go"},
+			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}},
 			wantVerdict: "blocked",
 			wantReason:  "missing automerge label",
 		},
@@ -74,7 +74,7 @@ func TestAutomergeVerdict(t *testing.T) {
 			name:        "blocked: blocked path glob",
 			policy:      policy,
 			pr:          basePR(),
-			files:       []string{"pkg/hub/board_webhooks.go", ".github/workflows/ci.yml"},
+			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}, {Filename: ".github/workflows/ci.yml", Additions: 1}},
 			wantVerdict: "blocked",
 			wantReason:  "blocked path: .github/**",
 		},
@@ -82,7 +82,7 @@ func TestAutomergeVerdict(t *testing.T) {
 			name:        "blocked: over max_changed_files",
 			policy:      policy,
 			pr:          func() *PullInfo { p := basePR(); p.ChangedFiles = 12; return p }(),
-			files:       []string{"a.go"},
+			files:       []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
 			wantVerdict: "blocked",
 			wantReason:  "over max_changed_files (12 > 10)",
 		},
@@ -90,7 +90,7 @@ func TestAutomergeVerdict(t *testing.T) {
 			name:        "blocked: over max_changed_lines",
 			policy:      policy,
 			pr:          func() *PullInfo { p := basePR(); p.Additions = 6000; return p }(),
-			files:       []string{"a.go"},
+			files:       []PullFileDetail{{Filename: "a.go", NoCounts: true}},
 			wantVerdict: "blocked",
 			wantReason:  "over max_changed_lines (6001 > 5000)",
 		},
@@ -98,7 +98,7 @@ func TestAutomergeVerdict(t *testing.T) {
 			name:        "unknown: no policy cached",
 			policy:      nil,
 			pr:          basePR(),
-			files:       []string{"a.go"},
+			files:       []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
 			wantVerdict: "unknown",
 		},
 		{
@@ -112,7 +112,7 @@ func TestAutomergeVerdict(t *testing.T) {
 			name:        "unknown: no PR record cached",
 			policy:      policy,
 			pr:          nil,
-			files:       []string{"a.go"},
+			files:       []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
 			wantVerdict: "unknown",
 		},
 	}
@@ -144,7 +144,7 @@ func TestPublishPREventStampsAutomergeVerdict(t *testing.T) {
 		t.Parallel()
 		srv, w, _ := newLifecycleEnv(t)
 		seedVerdictCache(w, verdictPolicy(t, 10, 5000, []string{".github/**"}),
-			[]string{".github/workflows/ci.yml"},
+			[]PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 1}},
 			&PullInfo{Number: 52, Title: "Verdict PR", State: "open",
 				HTMLURL: "https://github.com/o/r/pull/52",
 				Labels:  []string{boardAutomergeLabel}})
@@ -164,7 +164,7 @@ func TestPublishPREventStampsAutomergeVerdict(t *testing.T) {
 		t.Parallel()
 		srv, w, _ := newLifecycleEnv(t)
 		seedVerdictCache(w, verdictPolicy(t, 10, 5000, []string{".github/**"}),
-			[]string{"pkg/hub/board_webhooks.go"},
+			[]PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 1}},
 			&PullInfo{Number: 52, Title: "Verdict PR", State: "open",
 				HTMLURL: "https://github.com/o/r/pull/52",
 				Labels:  []string{"bug", boardAutomergeLabel}})

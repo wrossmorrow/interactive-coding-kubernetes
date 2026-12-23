@@ -21,7 +21,7 @@ type taskCard struct {
 
 	// Cached GitHub state (merged in by the watcher).
 	pr        *PullInfo
-	prFiles   []string
+	prFiles   []PullFileDetail
 	prReviews []PullReview
 	issue     *IssueInfo
 	checks    []CheckRunInfo
@@ -439,7 +439,43 @@ func buildStats(metas []sessions.Metadata) BoardStats {
 
 // ---------- Policy comparison / main build / terminal ----------
 
-func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []string) *BoardPolicy {
+// pullCountedLines computes gar v0.15.0's maxChangedLines total from the
+// per-file detail records: test files are skipped when
+// excludeTestsInChangedLines is on (renames fail closed via
+// pullFileIsTestFile), and files with a patch contribute their
+// non-comment line count when ignoreCommentsInChangedLines is on. ok is
+// false when per-file data is unavailable (no files, or legacy []string
+// cache rows carrying no counts), in which case the caller falls back to
+// the raw PR additions+deletions.
+func pullCountedLines(policy *AutomergePolicy, files []PullFileDetail) (lines int, ok bool) {
+	if len(files) == 0 {
+		return 0, false
+	}
+	patterns := defaultTestPathPatterns
+	if policy.TestPathPatterns != nil {
+		patterns = *policy.TestPathPatterns
+	}
+	excludeTests := policy.ExcludeTestsInChangedLines != nil && *policy.ExcludeTestsInChangedLines
+	ignoreComments := policy.IgnoreCommentsInChangedLines != nil && *policy.IgnoreCommentsInChangedLines
+	total := 0
+	for _, f := range files {
+		if f.NoCounts {
+			// Legacy cache rows carry no per-file line data at all.
+			return 0, false
+		}
+		if excludeTests && pullFileIsTestFile(f, patterns) {
+			continue
+		}
+		if ignoreComments && f.HasPatch {
+			total += f.NonCommentLines
+		} else {
+			total += f.Additions + f.Deletions
+		}
+	}
+	return total, true
+}
+
+func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []PullFileDetail) *BoardPolicy {
 	if policy == nil || pr == nil {
 		return nil
 	}
@@ -455,16 +491,29 @@ func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []string) *BoardP
 		out.MaxChangedFiles = *policy.MaxChangedFiles
 		out.WithinFiles = pr.ChangedFiles <= *policy.MaxChangedFiles
 	}
+	excludeTests := policy.ExcludeTestsInChangedLines != nil && *policy.ExcludeTestsInChangedLines
+	ignoreComments := policy.IgnoreCommentsInChangedLines != nil && *policy.IgnoreCommentsInChangedLines
 	if policy.MaxChangedLines != nil {
 		out.MaxChangedLines = *policy.MaxChangedLines
-		out.WithinLines = (pr.Additions + pr.Deletions) <= *policy.MaxChangedLines
+		lines := pr.Additions + pr.Deletions
+		if excludeTests || ignoreComments {
+			// Mirror gar v0.15.0's per-file counting when per-file detail is
+			// available; legacy/no per-file data falls back to the raw sum.
+			if counted, ok := pullCountedLines(policy, files); ok {
+				lines = counted
+			}
+			out.CountedLines = lines
+		}
+		out.WithinLines = lines <= *policy.MaxChangedLines
 	}
+	// blockedPaths is checked against every changed file, including test
+	// files: the line-count exclusions never exempt a blocked-path hit.
 	seen := map[string]bool{}
 	for _, f := range files {
 		for _, pat := range policy.BlockedPaths {
-			if matchPathPattern(pat, f) && !seen[f] {
-				out.BlockedPathHits = append(out.BlockedPathHits, f)
-				seen[f] = true
+			if matchPathPattern(pat, f.Filename) && !seen[f.Filename] {
+				out.BlockedPathHits = append(out.BlockedPathHits, f.Filename)
+				seen[f.Filename] = true
 				break
 			}
 		}

@@ -44,7 +44,7 @@ type TaskWatcher struct {
 	etags       map[string]string
 	terminal    map[string]bool
 	prData      map[string]*PullInfo
-	filesData   map[string][]string
+	filesData   map[string][]PullFileDetail
 	reviewsData map[string][]PullReview
 	issueData   map[string]*IssueInfo
 	checksData  map[string][]CheckRunInfo
@@ -273,7 +273,7 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		etags:              map[string]string{},
 		terminal:           map[string]bool{},
 		prData:             map[string]*PullInfo{},
-		filesData:          map[string][]string{},
+		filesData:          map[string][]PullFileDetail{},
 		reviewsData:        map[string][]PullReview{},
 		issueData:          map[string]*IssueInfo{},
 		checksData:         map[string][]CheckRunInfo{},
@@ -1127,7 +1127,7 @@ func (w *TaskWatcher) fetchPullFiles(ctx context.Context, repo string, pr int) b
 	return changed
 }
 
-func (w *TaskWatcher) getFiles(repo string, pr int) []string {
+func (w *TaskWatcher) getFiles(repo string, pr int) []PullFileDetail {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.filesData[fmt.Sprintf("%s#%d", repo, pr)]

@@ -62,7 +62,7 @@ func mergeNotifyMark(cur, incoming prNotifyMark) prNotifyMark {
 // on decode; the shape is hub-internal).
 type prCacheEnvelope struct {
 	Pull    *PullInfo        `json:"pull,omitempty"`
-	Files   []string         `json:"files,omitempty"`
+	Files   cachedPullFiles  `json:"files,omitempty"`
 	Reviews []PullReview     `json:"reviews,omitempty"`
 	Checks  []CheckRunInfo   `json:"checks,omitempty"`
 	Runs    []ActionsRunInfo `json:"runs,omitempty"`
@@ -77,6 +77,32 @@ type prCacheEnvelope struct {
 	// first sight), so any replica observing the transition first emits it
 	// exactly once. Zero value = nothing announced or observed yet.
 	Notified prNotifyMark `json:"notified,omitempty"`
+}
+
+// cachedPullFiles is the persisted form of prCacheEnvelope.Files. New rows
+// hold the compact []PullFileDetail records; rows written by older hub
+// versions hold plain []string path lists. Decoding tolerates both shapes:
+// a legacy []string payload decodes to filename-only records flagged
+// NoCounts, so line comparisons fall back to the raw PR sums. The raw patch
+// text is never part of either shape.
+type cachedPullFiles []PullFileDetail
+
+func (c *cachedPullFiles) UnmarshalJSON(b []byte) error {
+	var details []PullFileDetail
+	if err := json.Unmarshal(b, &details); err == nil {
+		*c = cachedPullFiles(details)
+		return nil
+	}
+	var legacy []string
+	if err := json.Unmarshal(b, &legacy); err != nil {
+		return err
+	}
+	out := make(cachedPullFiles, 0, len(legacy))
+	for _, p := range legacy {
+		out = append(out, PullFileDetail{Filename: p, NoCounts: true})
+	}
+	*c = cachedPullFiles(out)
+	return nil
 }
 
 // parseCacheTime parses an ISO-8601 timestamp for a cache-record projection;
