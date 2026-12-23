@@ -4067,6 +4067,62 @@ test("maintainer-approved fast path renders the auto-merge chip clean over polic
   assert.ok(!t.includes("⚠ no auto-merge"), "no warn chip despite over-cap + blocked-path violations");
   const warn = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
   assert.ok(!warn, "no warn policy chip element rendered");
+  // Issue #899: the fast-path chip explains itself on hover so it is
+  // distinguishable from a plain within-caps "auto-merge ✓" chip.
+  const passChip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("pass") && c.textContent.includes("auto-merge"));
+  assert.ok(passChip, "found the maintainer-approved pass chip");
+  assert.ok((passChip.title || "").includes("Maintainer approval"), `fast-path tooltip on the pass chip, got: ${passChip.title}`);
+  assert.ok((passChip.title || "").includes("fast path"), "tooltip names the fast path");
+});
+
+test("policy modal shows counted lines vs limit with raw sum as secondary context", async () => {
+  // Issue #899: when the hub stamps counted_lines (test/comment exclusions
+  // applied), the modal must show counted vs limit — the raw additions +
+  // deletions sum is misleading exactly when the exclusions matter.
+  const countedCard = {
+    ...boardExceededCard,
+    pr: { ...boardExceededCard.pr, changed_files: 12 },
+    policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: false, within_lines: false, blocked_path_hits: [], counted_lines: 640 },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [countedCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+  chip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("Exceeds maxChangedLines: 640 counted lines > limit 500"), `counted-lines row with limit, got: ${modalText}`);
+  assert.ok(modalText.includes("raw +900/−500"), "raw sum kept as secondary context");
+  assert.ok(!modalText.includes("1400 lines"), "raw sum is not presented as the comparison total");
+  // The legacy no-maintainer_approved policy renders no fast-path row.
+  assert.ok(!modalText.includes("Maintainer approval"), "no fast-path row without maintainer_approved");
+});
+
+test("legacy policy without counted_lines keeps the raw-sum modal row", async () => {
+  // Issue #899 guard: legacy card.policy objects (or hub builds without the
+  // exclusion keys) omit counted_lines — the modal must render exactly the
+  // pre-#899 raw additions + deletions sum.
+  const legacyCard = {
+    ...boardExceededCard,
+    policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: false, within_lines: false, blocked_path_hits: [] },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [legacyCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+  chip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("Exceeds maxChangedLines: 1400 lines (+900/−500) > limit 500"), `legacy raw-sum row unchanged, got: ${modalText}`);
+  assert.ok(!modalText.includes("counted lines"), "no counted-lines wording for legacy policies");
 });
 
 test("Escape-dismissing the policy modal leaves it hidden for later modal opens", async () => {
