@@ -4160,6 +4160,52 @@ test("legacy policy without counted_lines keeps the raw-sum modal row", async ()
   assert.ok(!modalText.includes("counted lines"), "no counted-lines wording for legacy policies");
 });
 
+test("block-label policy hit flips the auto-merge chip and renders a modal row (issue #904)", async () => {
+  // Issue #904: the hub stamps blocked_labels from the same
+  // policyBlockLabelHit predicate the Slack automergeVerdict uses, so a
+  // within-caps PR carrying a block label must show "⚠ no auto-merge"
+  // instead of "auto-merge ✓".
+  const blockLabelCard = {
+    ...boardLiveCard,
+    policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: true, within_lines: true, blocked_path_hits: [], blocked_labels: ["needs-human"] },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [blockLabelCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const t = textTree(card);
+  assert.ok(t.includes("⚠ no auto-merge"), "block-labeled PR shows the warn chip despite being within caps");
+  assert.ok(!t.includes("auto-merge ✓"), "no pass chip for the block-labeled card");
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+  chip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("Block labels present"), `block-label row rendered, got: ${modalText}`);
+  assert.ok(modalText.includes("needs-human"), "modal lists the block label name");
+});
+
+test("legacy policy without blocked_labels renders exactly as before (issue #904)", async () => {
+  // Issue #904 guard: card.policy payloads predating the blocked_labels
+  // key keep their rendering — within-caps cards stay "auto-merge ✓" and
+  // the modal shows no block-label row.
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [boardExceededCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+  chip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("Blocked paths touched:"), "blocked-path row unchanged");
+  assert.ok(!modalText.includes("Block labels present"), "no block-label row for legacy policies");
+});
+
 test("Escape-dismissing the policy modal leaves it hidden for later modal opens", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: true }, boardResponse: boardRichResponse() });
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });

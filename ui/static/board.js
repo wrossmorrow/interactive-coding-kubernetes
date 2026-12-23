@@ -135,6 +135,12 @@ function policyProblems(p) {
   // problems to report — the chip agrees with the hub's automergeVerdict.
   if (p && p.maintainer_approved) return [];
   const problems = [];
+  // Issue #904: a policy block label (gar blockLabels) blocks automerge
+  // outright — the hub stamps the first hit (blocked_labels) from the same
+  // policyBlockLabelHit predicate the Slack automergeVerdict uses, so the
+  // chip agrees with the lifecycle verdict's "block label: <name>" reason.
+  const blockLabels = p && Array.isArray(p.blocked_labels) ? p.blocked_labels : [];
+  if (blockLabels.length) problems.push(`block label: ${blockLabels.join(", ")}`);
   if (p && p.max_changed_files && !p.within_files) problems.push(`exceeds maxChangedFiles (${p.max_changed_files})`);
   if (p && p.max_changed_lines && !p.within_lines) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
   const hits = p && Array.isArray(p.blocked_path_hits) ? p.blocked_path_hits : [];
@@ -4579,6 +4585,13 @@ function policyModalRows(card) {
     // rows below are not rendered for approved cards.
     rows.push({ kind: "pass", text: "Maintainer approval on current head — fast path (bypasses caps and blocked paths)" });
     return rows;
+  }
+  // Issue #904: block-label hits mirror the Slack automergeVerdict's
+  // "block label: <name>" reason (gar blockLabels block automerge
+  // outright). Legacy policies without the key render unchanged.
+  const blockLabels = Array.isArray(policy.blocked_labels) ? policy.blocked_labels : [];
+  if (blockLabels.length) {
+    rows.push({ kind: "list", text: "Block labels present (block automerge outright):", items: blockLabels });
   }
   if (policy.max_changed_files && !policy.within_files) {
     rows.push({ kind: "text", text: `Exceeds maxChangedFiles: ${pr.changed_files || 0} files > limit ${policy.max_changed_files}` });

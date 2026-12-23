@@ -90,6 +90,14 @@ type BoardPolicy struct {
 	// Omitted otherwise, so legacy consumers see no new key on unchanged
 	// cards.
 	MaintainerApproved bool `json:"maintainer_approved,omitempty"`
+	// BlockedLabels carries the first policy block label present on the
+	// PR's labels (gar blockLabels, matched case-insensitively by
+	// policyBlockLabelHit — the same predicate automergeVerdict uses for
+	// its "block label: <name>" reason). One present blocks automerge
+	// outright regardless of the caps; omitted when the policy carries no
+	// block labels or none are present, so legacy consumers see no new key
+	// on unchanged cards (issue #904).
+	BlockedLabels []string `json:"blocked_labels,omitempty"`
 }
 
 // BoardRelease is a tagged release that contains a card's merged PR.
