@@ -644,10 +644,11 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		_ = store.Put(ctx, sessions.MetadataKey(meta.SessionID), b, sessions.JSONContentType)
 	}
 
-	// Caller planner linked to issues 700 (merged PR 800) and 701 (open PR 801).
+	// Caller planner linked to issues 700 (merged PR 800), 701 (open PR 801),
+	// 702 (maintainer-approved open PR 802) and 703 (block-labeled open PR 803).
 	seed(sessions.Metadata{
 		SessionID: "sess-progress-planner", SessionKind: sessions.KindPlanner,
-		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700, 701},
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{700, 701, 702, 703},
 		StartedAt: ts(-3 * time.Hour), UpdatedAt: ts(-3 * time.Hour),
 	})
 	// Issue 700: write-branch (PR 800) + review session. Board cards stitch
@@ -684,6 +685,18 @@ func TestMCPGetSessionProgress(t *testing.T) {
 			StartedAt: ts(-50 * time.Minute), UpdatedAt: ts(-50 * time.Minute),
 		})
 	}
+	// Issue 702: write-branch carrying the maintainer-approved PR 802.
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-approved", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{702}, IssueNumber: 702, PRNumber: 802,
+		StartedAt: ts(-45 * time.Minute), UpdatedAt: ts(-45 * time.Minute),
+	})
+	// Issue 703: write-branch carrying the block-labeled PR 803.
+	seed(sessions.Metadata{
+		SessionID: "sess-progress-donotmerge", SessionKind: sessions.KindWriteBranch,
+		Status: sessions.StatusClosed, Repo: repoA, IssueNumbers: []int{703}, IssueNumber: 703, PRNumber: 803,
+		StartedAt: ts(-40 * time.Minute), UpdatedAt: ts(-40 * time.Minute),
+	})
 	// Cross-repo session sharing issue 700: must never appear in the output.
 	seed(sessions.Metadata{
 		SessionID: "sess-progress-b", SessionKind: sessions.KindWriteBranch,
@@ -702,7 +715,9 @@ func TestMCPGetSessionProgress(t *testing.T) {
 	// Seed the board cache: issue 700 has merged PR 800 with a successful
 	// merge-commit main build; issue 701 has open PR 801 with a
 	// changes_requested review, failing checks (over the per-card cap), and
-	// an automerge-policy verdict hitting a blocked path.
+	// an automerge-policy verdict hitting a blocked path; issue 702 has an
+	// open PR 802 on the maintainer-approval fast path; issue 703 has an
+	// open PR 803 carrying a policy block label.
 	fetcher := newFakeBoardFetcher()
 	fetcher.pulls[repoA+"#800"] = &hub.PullInfo{Number: 800, Title: "Merged PR", State: "closed", Merged: true, MergedAt: "2026-12-01T13:00:00Z", MergeCommitSHA: "m800", HeadSHA: "h800", Base: "main"}
 	fetcher.runs[repoA+"#m800"] = []hub.ActionsRunInfo{{Status: "completed", Conclusion: "success", HTMLURL: "https://example.com/run/1"}}
@@ -717,9 +732,38 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		checks = append(checks, hub.CheckRunInfo{Name: fmt.Sprintf("ci-check-%d", i), Status: "completed", Conclusion: "success"})
 	}
 	fetcher.checks[repoA+"#h801"] = checks
-	fetcher.files[repoA+"#801"] = []hub.PullFileDetail{{Filename: ".github/workflows/ci.yml"}, {Filename: "pkg/hub/mcp.go"}}
+	// Per-file counts let PR 801 exercise the line-exclusion counted total:
+	// the test file (50+20) is excluded, so counted_lines = 15 while the raw
+	// additions+deletions (85) exceed the max_changed_lines cap.
+	fetcher.files[repoA+"#801"] = []hub.PullFileDetail{
+		{Filename: ".github/workflows/ci.yml", Additions: 10, Deletions: 2},
+		{Filename: "pkg/hub/mcp.go", Additions: 3},
+		{Filename: "pkg/hub/mcp_test.go", Additions: 50, Deletions: 20},
+	}
 	maxFiles := 2
-	fetcher.policies[repoA] = &hub.AutomergePolicy{MaxChangedFiles: &maxFiles, BlockedPaths: []string{".github/**"}}
+	maxLines := 20
+	excludeTests := true
+	approvable := true
+	fetcher.policies[repoA] = &hub.AutomergePolicy{
+		MaxChangedFiles:               &maxFiles,
+		MaxChangedLines:               &maxLines,
+		ExcludeTestsInChangedLines:    &excludeTests,
+		BlockedPaths:                  []string{".github/**"},
+		BlockLabels:                   []string{"do-not-merge"},
+		AutomergeOnMaintainerApproval: &approvable,
+	}
+	// PR 802: open, mergeable, with a qualifying verified-human APPROVED
+	// review on the head SHA (no per-file data, so counted_lines stays
+	// unstamped).
+	fetcher.pulls[repoA+"#802"] = &hub.PullInfo{Number: 802, Title: "Approved PR", State: "open", HeadSHA: "h802", Base: "main", Author: "pr-author-802", Mergeable: &approvable}
+	fetcher.issues[repoA+"#702"] = &hub.IssueInfo{Number: 702, Title: "Issue 702", State: "open"}
+	var maintainerReview hub.PullReview
+	maintainerReview = hub.PullReview{ID: 3, State: "APPROVED", CommitID: "h802", AuthorAssociation: "MEMBER", SubmittedAt: "2026-12-01T15:00:00Z", HTMLURL: "https://example.com/pr/802#r3"}
+	maintainerReview.User.Login = "maintainer"
+	fetcher.reviews[repoA+"#802"] = []hub.PullReview{maintainerReview}
+	// PR 803: open, carrying the policy block label.
+	fetcher.pulls[repoA+"#803"] = &hub.PullInfo{Number: 803, Title: "Blocked-label PR", State: "open", HeadSHA: "h803", Base: "main", Labels: []string{"do-not-merge"}}
+	fetcher.issues[repoA+"#703"] = &hub.IssueInfo{Number: 703, Title: "Issue 703", State: "open"}
 
 	srv := newSrv(hub.Config{})
 	w := hub.NewTaskWatcher(srv, fetcher, 0)
@@ -802,9 +846,15 @@ func TestMCPGetSessionProgress(t *testing.T) {
 			} `json:"checks"`
 			ChecksTruncated bool `json:"checks_truncated"`
 			Policy          *struct {
-				WithinFiles     bool     `json:"within_files"`
-				WithinLines     bool     `json:"within_lines"`
-				BlockedPathHits []string `json:"blocked_path_hits"`
+				Present               bool     `json:"present"`
+				MaxChangedLines       int      `json:"max_changed_lines"`
+				WithinFiles           bool     `json:"within_files"`
+				WithinLines           bool     `json:"within_lines"`
+				BlockedPathHits       []string `json:"blocked_path_hits"`
+				CountedLines          int      `json:"counted_lines"`
+				MaintainerApproved    bool     `json:"maintainer_approved"`
+				BlockedLabels         []string `json:"blocked_labels"`
+				BlockedPathsTruncated bool     `json:"blocked_paths_truncated"`
 			} `json:"policy"`
 			MainBuild *struct {
 				Status     string `json:"status"`
@@ -833,10 +883,10 @@ func TestMCPGetSessionProgress(t *testing.T) {
 		t.Fatalf("unexpected progress header: %s", txt)
 	}
 	if resp.ItemsTruncated {
-		t.Fatalf("2-item response must not report items_truncated: %s", txt)
+		t.Fatalf("4-item response must not report items_truncated: %s", txt)
 	}
-	if len(resp.Items) != 2 {
-		t.Fatalf("items = %d, want 2: %s", len(resp.Items), txt)
+	if len(resp.Items) != 4 {
+		t.Fatalf("items = %d, want 4: %s", len(resp.Items), txt)
 	}
 	byIssue := map[int]int{}
 	for i, item := range resp.Items {
@@ -870,6 +920,15 @@ func TestMCPGetSessionProgress(t *testing.T) {
 	}
 	if open.Policy == nil || !slices.Contains(open.Policy.BlockedPathHits, ".github/workflows/ci.yml") {
 		t.Fatalf("blocked path hits = %+v", open.Policy)
+	}
+	// Wave fields (#907): counted_lines reflects the test-excluded per-file
+	// total (15), not the raw 85; the fast path and block-label stamp stay
+	// off for this PR.
+	if open.Policy == nil || open.Policy.CountedLines != 15 || open.Policy.MaxChangedLines != 20 {
+		t.Fatalf("counted_lines/max_changed_lines = %+v (want counted=15 max=20)", open.Policy)
+	}
+	if open.Policy == nil || open.Policy.MaintainerApproved || len(open.Policy.BlockedLabels) != 0 {
+		t.Fatalf("wave stamps must stay off for pr 801: %+v", open.Policy)
 	}
 	if open.MainBuild != nil {
 		t.Fatalf("open PR must not carry a main_build: %+v", open.MainBuild)
@@ -924,6 +983,56 @@ func TestMCPGetSessionProgress(t *testing.T) {
 	}
 	if strings.Contains(txt, "sess-progress-b") || strings.Contains(txt, "other-private-repo") {
 		t.Fatalf("cross-repo session leaked: %s", txt)
+	}
+
+	// 2a. Wave fields (#907) on the maintainer-approved and block-labeled
+	//     cards, including omitempty omission of the unused keys.
+	var rawResp struct {
+		Items []struct {
+			IssueNumber int                        `json:"issue_number"`
+			Policy      map[string]json.RawMessage `json:"policy"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(txt), &rawResp); err != nil {
+		t.Fatalf("unmarshal raw items: %v; text=%s", err, txt)
+	}
+	rawPolicy := func(issue int) map[string]json.RawMessage {
+		for _, it := range rawResp.Items {
+			if it.IssueNumber == issue {
+				return it.Policy
+			}
+		}
+		t.Fatalf("item for issue %d missing: %s", issue, txt)
+		return nil
+	}
+	approved := resp.Items[byIssue[702]]
+	if approved.Policy == nil || !approved.Policy.Present || !approved.Policy.MaintainerApproved {
+		t.Fatalf("issue 702 policy = %+v (want maintainer_approved)", approved.Policy)
+	}
+	if _, ok := rawPolicy(702)["counted_lines"]; ok {
+		t.Fatalf("counted_lines must be omitted when unused: %s", txt)
+	}
+	if _, ok := rawPolicy(702)["blocked_labels"]; ok {
+		t.Fatalf("blocked_labels must be omitted when unused: %s", txt)
+	}
+	if _, ok := rawPolicy(702)["maintainer_approved"]; !ok {
+		t.Fatalf("maintainer_approved must be present when active: %s", txt)
+	}
+	blockedItem := resp.Items[byIssue[703]]
+	if blockedItem.Policy == nil || !slices.Equal(blockedItem.Policy.BlockedLabels, []string{"do-not-merge"}) {
+		t.Fatalf("issue 703 blocked_labels = %+v", blockedItem.Policy)
+	}
+	if blockedItem.Policy == nil || blockedItem.Policy.MaintainerApproved {
+		t.Fatalf("block-label card must not carry the fast path: %+v", blockedItem.Policy)
+	}
+	if _, ok := rawPolicy(703)["maintainer_approved"]; ok {
+		t.Fatalf("maintainer_approved must be omitted when unused: %s", txt)
+	}
+	if _, ok := rawPolicy(703)["counted_lines"]; ok {
+		t.Fatalf("counted_lines must be omitted when unused: %s", txt)
+	}
+	if _, ok := rawPolicy(703)["blocked_labels"]; !ok {
+		t.Fatalf("blocked_labels must be present when non-empty: %s", txt)
 	}
 
 	// 2b. Item cap: a session linked to 10 issues is truncated to

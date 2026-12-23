@@ -557,7 +557,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_session_progress",
-			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits/blocked_paths_truncated), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Additionally, when the hub's JobStore is configured and the session carries a run id, the response includes a jobs array (kind, status, 1-based attempt, conclusion, summary, error per row, attempt-ascending) with the execution history for the session's run — every attempt of a re-run, so attempt/retry counts come straight from the hub-owned ledger with no GitHub REST calls; the key is omitted fail-open when no job rows match. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
+			"description": "Return the pipeline outcome for a session: for every issue/PR linked to it (IssueRefs, legacy IssueNumbers, the hub-preserved issue_number, SubmittedDrafts, and same-issue/PR session joins), the board status stitched from the hub's board cache — issue state/labels, PR state/merged/review_state/reviews, check-run name/status/conclusion, automerge-policy verdict (within_files/within_lines/blocked_path_hits/blocked_paths_truncated/counted_lines/maintainer_approved/blocked_labels), main_build run status — plus the linked review/fix sessions (newest-first, capped with a truncated flag) and a live-session buildStats-style rollup (review_sessions, fix_sessions, last_review_session_id). Each item additionally pivots on its Task when one is linked (task_id, task_status, and external_ref carrying the issue and PR number, resolved from the session's task stamp or the issue's task reverse lookup), and a planner session's response lists its Tasks newest-first (id, title, status, external_ref, capped with a tasks_truncated flag); task fields are omitted fail-open when no task store is configured or no task matches. The number of items and tasks is capped (items_truncated/tasks_truncated flags), and both payload lists trim-to-fit the response envelope instead of hard-erroring. Mirrors GET /api/board: when the board surface is unconfigured (no poller and no board cache), the tool fails open with board_available=false and session-only data instead of an error. Additionally, when the hub's JobStore is configured and the session carries a run id, the response includes a jobs array (kind, status, 1-based attempt, conclusion, summary, error per row, attempt-ascending) with the execution history for the session's run — every attempt of a re-run, so attempt/retry counts come straight from the hub-owned ledger with no GitHub REST calls; the key is omitted fail-open when no job rows match. Strictly read-only and repo-scoped: only sessions and cards whose repo is in the caller token's allowlist may appear.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -1830,6 +1830,18 @@ type mcpProgressPolicy struct {
 	WithinFiles     bool     `json:"within_files"`
 	WithinLines     bool     `json:"within_lines"`
 	BlockedPathHits []string `json:"blocked_path_hits"`
+	// CountedLines mirrors BoardPolicy.CountedLines: the effective
+	// maxChangedLines comparison total when the policy applies line
+	// exclusions; omitted otherwise, so unchanged cards serialize
+	// byte-identically.
+	CountedLines int `json:"counted_lines,omitempty"`
+	// MaintainerApproved mirrors BoardPolicy.MaintainerApproved: the
+	// gar automergeOnMaintainerApproval fast path is ACTIVE for this PR.
+	// Omitted otherwise.
+	MaintainerApproved bool `json:"maintainer_approved,omitempty"`
+	// BlockedLabels mirrors BoardPolicy.BlockedLabels: the policy block
+	// labels present on the PR. Omitted when none apply.
+	BlockedLabels []string `json:"blocked_labels,omitempty"`
 	// BlockedPathsTruncated marks the blocked-path outcome as evaluated on
 	// a truncated (100-record capped) file list: an empty hit list then
 	// does not mean the PR is blocked-path clean.
@@ -2316,6 +2328,9 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 					BlockedPathHits: card.Policy.BlockedPathHits,
 
 					BlockedPathsTruncated: card.Policy.BlockedPathsTruncated,
+					CountedLines:          card.Policy.CountedLines,
+					MaintainerApproved:    card.Policy.MaintainerApproved,
+					BlockedLabels:         card.Policy.BlockedLabels,
 				}
 			}
 			item.MainBuild = card.MainBuild
@@ -2386,6 +2401,9 @@ func (s *Server) mcpGetSessionProgress(ctx context.Context, tok *MCPToken, rawAr
 					BlockedPathHits: card.Policy.BlockedPathHits,
 
 					BlockedPathsTruncated: card.Policy.BlockedPathsTruncated,
+					CountedLines:          card.Policy.CountedLines,
+					MaintainerApproved:    card.Policy.MaintainerApproved,
+					BlockedLabels:         card.Policy.BlockedLabels,
 				}
 			}
 			item.MainBuild = card.MainBuild
