@@ -517,12 +517,31 @@ func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []PullFileDetail)
 	seen := map[string]bool{}
 	for _, f := range files {
 		for _, pat := range policy.BlockedPaths {
-			if matchPathPattern(pat, f.Filename) && !seen[f.Filename] {
-				out.BlockedPathHits = append(out.BlockedPathHits, f.Filename)
+			// Renames are matched on both paths: moving a file OUT of a
+			// blocked path still touches it (the same fail-closed rename
+			// handling pullFileIsTestFile applies to the line count), so
+			// the previous path is consulted when the new path does not
+			// hit. The hit reports the blocked path that was touched.
+			hit := ""
+			if f.Filename != "" && matchPathPattern(pat, f.Filename) {
+				hit = f.Filename
+			} else if f.PreviousFilename != "" && matchPathPattern(pat, f.PreviousFilename) {
+				hit = f.PreviousFilename
+			}
+			if hit != "" && !seen[f.Filename] {
+				out.BlockedPathHits = append(out.BlockedPathHits, hit)
 				seen[f.Filename] = true
 				break
 			}
 		}
+	}
+	// Fail closed on truncation: /pulls/{n}/files caps at 100 records and
+	// FetchPullFiles does not paginate, so with non-empty BlockedPaths and
+	// a short list, files beyond the truncated tail were never checked.
+	// Stamp the marker so verdict/UI consumers treat the outcome as
+	// unknown instead of reading an empty hit list as clean.
+	if len(policy.BlockedPaths) > 0 && pr.ChangedFiles > len(files) {
+		out.BlockedPathsTruncated = true
 	}
 	return out
 }

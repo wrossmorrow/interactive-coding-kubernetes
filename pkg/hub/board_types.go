@@ -68,6 +68,14 @@ type BoardPolicy struct {
 	WithinFiles     bool     `json:"within_files"`
 	WithinLines     bool     `json:"within_lines"`
 	BlockedPathHits []string `json:"blocked_path_hits"`
+	// BlockedPathsTruncated marks a blocked-path outcome that could not be
+	// fully evaluated: policy.BlockedPaths is non-empty but the file list is
+	// shorter than the PR's changed_files count (the /pulls/{n}/files
+	// 100-record cap; FetchPullFiles does not paginate), so files beyond the
+	// truncated tail were never checked. An empty BlockedPathHits alongside
+	// this flag does NOT mean the PR is blocked-path clean; consumers must
+	// fail closed.
+	BlockedPathsTruncated bool `json:"blocked_paths_truncated,omitempty"`
 	// CountedLines is the effective maxChangedLines comparison total when
 	// any line exclusion (excludeTestsInChangedLines or
 	// ignoreCommentsInChangedLines) applies. It is omitted otherwise, so

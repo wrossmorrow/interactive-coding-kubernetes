@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -457,6 +458,90 @@ func TestBoardPolicyCountedLinesOmitted(t *testing.T) {
 	}
 	if strings.Contains(string(b), "counted_lines") {
 		t.Fatalf("BoardPolicy JSON = %s, want counted_lines omitted when unused", b)
+	}
+	if strings.Contains(string(b), "blocked_paths_truncated") {
+		t.Fatalf("BoardPolicy JSON = %s, want blocked_paths_truncated omitted when unused", b)
+	}
+}
+
+// TestWithinPolicyBlockedPathsTruncationAndRenames pins the fail-closed
+// blocked-path evaluation:
+//   - with non-empty policy.BlockedPaths and a file list shorter than
+//     pr.ChangedFiles (the /pulls/{n}/files 100-record cap), the
+//     BlockedPathsTruncated marker is stamped so verdict/UI consumers
+//     treat the outcome as unknown rather than clean;
+//   - renames out of a blocked path hit via previous_filename, mirroring
+//     pullFileIsTestFile's fail-closed rename handling.
+func TestWithinPolicyBlockedPathsTruncationAndRenames(t *testing.T) {
+	t.Parallel()
+
+	truncPolicy := &AutomergePolicy{BlockedPaths: []string{".github/**"}}
+	truncFiles := make([]PullFileDetail, 100)
+	for i := range truncFiles {
+		truncFiles[i] = PullFileDetail{Filename: fmt.Sprintf("pkg/f%d.go", i)}
+	}
+
+	// Truncated list with no visible hits: the flag must be stamped.
+	bp := withinPolicy(truncPolicy, &PullInfo{Number: 52, ChangedFiles: 250}, truncFiles)
+	if bp == nil || !bp.BlockedPathsTruncated || len(bp.BlockedPathHits) != 0 {
+		t.Fatalf("withinPolicy(truncated) = %+v, want the truncated flag with no visible hits", bp)
+	}
+
+	// A complete list never sets the flag.
+	bp = withinPolicy(truncPolicy, &PullInfo{Number: 52, ChangedFiles: 100}, truncFiles)
+	if bp == nil || bp.BlockedPathsTruncated {
+		t.Fatalf("withinPolicy(complete) = %+v, want no truncation flag", bp)
+	}
+
+	// No blocked paths configured: truncation is irrelevant.
+	bp = withinPolicy(&AutomergePolicy{}, &PullInfo{Number: 52, ChangedFiles: 250}, truncFiles)
+	if bp == nil || bp.BlockedPathsTruncated {
+		t.Fatalf("withinPolicy(no blocked paths) = %+v, want no truncation flag", bp)
+	}
+
+	// Rename out of a blocked path: the previous (blocked) path is the hit.
+	bp = withinPolicy(truncPolicy, &PullInfo{Number: 52, ChangedFiles: 1},
+		[]PullFileDetail{{Filename: "docs/ci.yml", PreviousFilename: ".github/workflows/ci.yml"}})
+	if bp == nil || len(bp.BlockedPathHits) != 1 || bp.BlockedPathHits[0] != ".github/workflows/ci.yml" {
+		t.Fatalf("rename-away hits = %+v, want the blocked previous path", bp)
+	}
+
+	// Rename into a blocked path: the new path is the hit.
+	bp = withinPolicy(truncPolicy, &PullInfo{Number: 52, ChangedFiles: 1},
+		[]PullFileDetail{{Filename: ".github/workflows/ci.yml", PreviousFilename: "docs/ci.yml"}})
+	if bp == nil || len(bp.BlockedPathHits) != 1 || bp.BlockedPathHits[0] != ".github/workflows/ci.yml" {
+		t.Fatalf("rename-into hits = %+v, want the blocked new path", bp)
+	}
+}
+
+// TestAutomergeVerdictFailsClosedOnTruncatedFiles pins that a PR whose file
+// list was truncated by the /pulls/{n}/files 100-record cap does not report
+// a clean verdict while blockedPaths is configured: the verdict is blocked
+// with the incomplete-check reason instead of eligible.
+func TestAutomergeVerdictFailsClosedOnTruncatedFiles(t *testing.T) {
+	t.Parallel()
+
+	_, w, _ := newLifecycleEnv(t)
+	pr := &PullInfo{Number: 52, Title: "Big PR", State: "open",
+		HTMLURL: "https://github.com/o/r/pull/52", Labels: []string{boardAutomergeLabel},
+		ChangedFiles: 250, Additions: 10, Deletions: 0}
+	files := make([]PullFileDetail, 100)
+	for i := range files {
+		files[i] = PullFileDetail{Filename: fmt.Sprintf("pkg/f%d.go", i)}
+	}
+	seedVerdictCache(w, &AutomergePolicy{BlockedPaths: []string{".github/**"}}, files, pr)
+
+	v, reason := w.automergeVerdict("o/r", 52)
+	if v != "blocked" || !strings.Contains(reason, "truncated") {
+		t.Fatalf("verdict = (%q, %q), want blocked with the truncated-list reason", v, reason)
+	}
+
+	// A visible hit still wins: the reason names the blocked path.
+	files[99] = PullFileDetail{Filename: ".github/workflows/ci.yml"}
+	seedVerdictCache(w, &AutomergePolicy{BlockedPaths: []string{".github/**"}}, files, pr)
+	v, reason = w.automergeVerdict("o/r", 52)
+	if v != "blocked" || !strings.Contains(reason, ".github/**") {
+		t.Fatalf("verdict = (%q, %q), want blocked naming the blocked-path pattern", v, reason)
 	}
 }
 

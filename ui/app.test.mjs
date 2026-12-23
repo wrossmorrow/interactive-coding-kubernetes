@@ -4020,6 +4020,32 @@ test("blocked auto-merge chip opens the policy-modal details and closes via butt
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop hidden after Escape");
 });
 
+test("truncated blocked-path list surfaces the incomplete-check policy chip and modal row", async () => {
+  // The /pulls/{n}/files 100-record cap can hide blocked files beyond page
+  // one; with blocked_paths_truncated the chip must not read as clean.
+  const truncatedCard = {
+    ...boardLiveCard,
+    pr: { ...boardLiveCard.pr, changed_files: 250 },
+    policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: true, within_lines: true, blocked_path_hits: [], blocked_paths_truncated: true },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [truncatedCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const t = textTree(card);
+  assert.ok(t.includes("⚠ no auto-merge"), "warn chip despite an empty hit list");
+
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(chip, "found the blocked chip on the card");
+  chip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("Blocked-path check incomplete"), "modal names the truncated file list");
+  assert.ok(!modalText.includes("Blocked paths touched:"), "no hit list rendered for the truncated card");
+});
+
 test("Escape-dismissing the policy modal leaves it hidden for later modal opens", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: true }, boardResponse: boardRichResponse() });
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });

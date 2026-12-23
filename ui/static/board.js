@@ -135,6 +135,7 @@ function policyProblems(p) {
   if (p && p.max_changed_lines && !p.within_lines) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
   const hits = p && Array.isArray(p.blocked_path_hits) ? p.blocked_path_hits : [];
   if (hits.length) problems.push(`blockedPaths: ${hits.join(", ")}`);
+  if (p && p.blocked_paths_truncated) problems.push("blockedPaths check incomplete (file list truncated)");
   return problems;
 }
 
@@ -4558,6 +4559,7 @@ function policyModalRows(card) {
   }
   const hits = Array.isArray(policy.blocked_path_hits) ? policy.blocked_path_hits : [];
   if (hits.length) rows.push({ kind: "list", text: "Blocked paths touched:", items: hits });
+  if (policy.blocked_paths_truncated) rows.push({ kind: "text", text: "Blocked-path check incomplete: file list truncated at GitHub's 100-record page cap" });
   return rows;
 }
 

@@ -624,6 +624,12 @@ func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string)
 		}
 		return "blocked", "blocked path: " + bp.BlockedPathHits[0]
 	}
+	if bp.BlockedPathsTruncated {
+		// /pulls/{n}/files truncated the list at its 100-record page cap,
+		// so files beyond page one were never checked against blockedPaths.
+		// Fail closed rather than reporting a clean verdict on partial data.
+		return "blocked", "blocked-path check incomplete: file list truncated by the /files 100-record cap"
+	}
 	return "eligible", ""
 }
 

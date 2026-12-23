@@ -56,9 +56,12 @@ func TestAutomergeVerdict(t *testing.T) {
 		wantReason  string
 	}{
 		{
-			name:        "eligible",
-			policy:      policy,
-			pr:          basePR(),
+			name:   "eligible",
+			policy: policy,
+			// ChangedFiles must match the cached file count: a list short of
+			// changed_files is a truncated (100-record capped) page and the
+			// blocked-path check fails closed (BlockedPathsTruncated).
+			pr:          func() *PullInfo { p := basePR(); p.ChangedFiles = 1; return p }(),
 			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}},
 			wantVerdict: "eligible",
 		},
