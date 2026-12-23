@@ -311,9 +311,10 @@ type AutomergePolicy struct {
 	// count instead of raw additions+deletions.
 	IgnoreCommentsInChangedLines *bool `json:"ignoreCommentsInChangedLines,omitempty"`
 	// BlockLabels lists labels that block automerge outright (gar
-	// blockLabels): one present on the PR blocks the merge — including the
-	// maintainer-approval fast path (case-insensitive match). Legacy cached
-	// policy blobs predate the key and decode to nil (no block labels).
+	// blockLabels): one present on the PR blocks the merge (case-insensitive
+	// match), honored both by the normal hub automerge verdict and by the
+	// maintainer-approval fast path. Legacy cached policy blobs predate the
+	// key and decode to nil (no block labels).
 	BlockLabels []string `json:"blockLabels"`
 	// AutomergeOnMaintainerApproval mirrors gar v0.15.0: when true and a
 	// verified human maintainer has an APPROVED review on the exact current

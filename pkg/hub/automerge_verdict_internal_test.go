@@ -66,6 +66,32 @@ func TestAutomergeVerdict(t *testing.T) {
 			wantVerdict: "eligible",
 		},
 		{
+			name: "blocked: policy block label wins over the opt-in label",
+			policy: func() *AutomergePolicy {
+				p := verdictPolicy(t, 10, 5000, []string{".github/**"})
+				p.BlockLabels = []string{"skip-automerge"}
+				return p
+			}(),
+			// Case-insensitive label match: the policy names skip-automerge,
+			// the PR carries Skip-Automerge alongside the opt-in label.
+			pr:          func() *PullInfo { p := basePR(); p.Labels = []string{boardAutomergeLabel, "Skip-Automerge"}; return p }(),
+			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}},
+			wantVerdict: "blocked",
+			wantReason:  "block label: skip-automerge",
+		},
+		{
+			name: "blocked: block label alone blocks without the opt-in label",
+			policy: func() *AutomergePolicy {
+				p := verdictPolicy(t, 10, 5000, []string{".github/**"})
+				p.BlockLabels = []string{"needs-human", "do-not-merge"}
+				return p
+			}(),
+			pr:          func() *PullInfo { p := basePR(); p.Labels = []string{"needs-human"}; return p }(),
+			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}},
+			wantVerdict: "blocked",
+			wantReason:  "block label: needs-human",
+		},
+		{
 			name:        "blocked: missing opt-in label",
 			policy:      policy,
 			pr:          func() *PullInfo { p := basePR(); p.Labels = []string{"bug"}; return p }(),

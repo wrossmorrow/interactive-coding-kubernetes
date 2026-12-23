@@ -183,6 +183,26 @@ func TestMaintainerApprovalFastPathInvariants(t *testing.T) {
 
 	rv := maintainerReview("bob", "MEMBER", "sha-current", "lgtm")
 
+	// A policy block label blocks the verdict outright, even when the
+	// maintainer approval would otherwise fast-path: gar refuses to merge,
+	// so the hub verdict must not read "eligible".
+	t.Run("block label blocks the verdict despite a qualifying approval", func(t *testing.T) {
+		t.Parallel()
+		_, w, _ := newLifecycleEnv(t)
+		policy := maintainerPolicy(t)
+		policy.BlockLabels = []string{"needs-human"}
+		pr := maintainerPR()
+		pr.Labels = []string{"NEEDS-HUMAN"}
+		seedVerdictCache(w, policy,
+			[]PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 6001}}, pr)
+		w.mu.Lock()
+		w.reviewsData["o/r#52"] = []PullReview{rv}
+		w.mu.Unlock()
+		if v, reason := w.automergeVerdict("o/r", 52); v != "blocked" || reason != "block label: needs-human" {
+			t.Fatalf("verdict = (%q, %q), want (blocked, block label: needs-human)", v, reason)
+		}
+	})
+
 	tests := []struct {
 		name    string
 		policy  func(*AutomergePolicy)

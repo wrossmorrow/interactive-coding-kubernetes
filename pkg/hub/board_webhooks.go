@@ -583,8 +583,8 @@ func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 //     OR the opt-in label is present AND the PR is within the policy's
 //     file/line caps with no blocked-path hits.
 //   - "blocked": definitively not automergeable — missing opt-in label,
-//     a blocked-path glob hit, or over a policy cap — with a
-//     human-readable reason.
+//     a policy block label, a blocked-path glob hit, or over a policy cap
+//     — with a human-readable reason.
 //   - "unknown": a verdict input (PR record, policy, or file list) is not
 //     cached yet.
 //
@@ -612,6 +612,13 @@ func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string)
 		// (open, non-draft, no block label, mergeable); the opt-in label
 		// and the caps/blocked-path gates are bypassed.
 		return "eligible", ""
+	}
+	// A policy block label stops automerge outright (gar blockLabels),
+	// opt-in label or no opt-in label: surface it with its reason before
+	// the opt-in gate so a `skip-automerge` + `automerge` PR does not read
+	// as "eligible" while gar refuses to merge it.
+	if bl := policyBlockLabelHit(policy, p.Labels); bl != "" {
+		return "blocked", "block label: " + bl
 	}
 	if !hasPullLabel(p.Labels, boardAutomergeLabel) {
 		return "blocked", "missing automerge label"
@@ -707,10 +714,8 @@ func maintainerApprovalFastPathActive(policy *AutomergePolicy, pr *PullInfo, rev
 	if !strings.EqualFold(strings.TrimSpace(pr.State), "open") || pr.Draft {
 		return false
 	}
-	for _, bl := range policy.BlockLabels {
-		if hasPullLabel(pr.Labels, bl) {
-			return false
-		}
+	if policyBlockLabelHit(policy, pr.Labels) != "" {
+		return false
 	}
 	if pr.Mergeable == nil || !*pr.Mergeable {
 		return false
@@ -721,6 +726,23 @@ func maintainerApprovalFastPathActive(policy *AutomergePolicy, pr *PullInfo, rev
 		}
 	}
 	return false
+}
+
+// policyBlockLabelHit returns the first policy block label present on the
+// PR's labels (case-insensitive via hasPullLabel), or "" when the policy is
+// nil (legacy blob: no block labels) or no block label is present. Shared
+// by the fast-path predicate and the normal verdict so both honor
+// gar blockLabels identically.
+func policyBlockLabelHit(policy *AutomergePolicy, labels []string) string {
+	if policy == nil {
+		return ""
+	}
+	for _, bl := range policy.BlockLabels {
+		if hasPullLabel(labels, bl) {
+			return bl
+		}
+	}
+	return ""
 }
 
 // hasPullLabel reports whether a PR's labels carry name (case-insensitive,
