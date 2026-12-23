@@ -102,36 +102,67 @@ type cachedPullFiles []PullFileDetail
 // returns false. Note: replicas running a PRE-#900 binary decode with the
 // plain whole-envelope path only (no fallback exists there); such readers
 // fail open during the rollout window and self-heal once the rollout
-// completes and the row is rewritten by a current-version replica.
+// completes and the row is rewritten by a current-version replica. The
+// self-heal is only as safe as the WRITE side: a replica that cannot parse
+// a files section must not erase it from the shared row on write-through
+// (TaskWatcher.unparsedFiles keeps the raw section for exactly that).
 func decodePREnvelope(b []byte) (prCacheEnvelope, bool) {
+	env, ok, _ := decodePREnvelopeDetailed(b)
+	return env, ok
+}
+
+// decodePREnvelopeDetailed is decodePREnvelope plus the RAW persisted
+// values of the sections whose per-section decode failed, keyed by section
+// name (populated only on the per-section fallback path; nil on the fast
+// path or for a fully undecodable payload). Callers that must not silently
+// drop unreadable-but-present data (the files-section preservation on the
+// write-through side) re-emit the raw value verbatim instead of persisting
+// an envelope without the section.
+func decodePREnvelopeDetailed(b []byte) (prCacheEnvelope, bool, map[string]json.RawMessage) {
 	var env prCacheEnvelope
 	if json.Unmarshal(b, &env) == nil {
-		return env, true
+		return env, true, nil
 	}
 	var sections map[string]json.RawMessage
 	if json.Unmarshal(b, &sections) != nil {
-		return prCacheEnvelope{}, false
+		return prCacheEnvelope{}, false, nil
 	}
 	var out prCacheEnvelope
-	decodeEnvelopeSection(sections, "pull", &out.Pull)
-	decodeEnvelopeSection(sections, "files", &out.Files)
-	decodeEnvelopeSection(sections, "reviews", &out.Reviews)
-	decodeEnvelopeSection(sections, "checks", &out.Checks)
-	decodeEnvelopeSection(sections, "runs", &out.Runs)
-	decodeEnvelopeSection(sections, "runs_known", &out.RunsKnown)
-	decodeEnvelopeSection(sections, "notified", &out.Notified)
-	return out, true
+	failed := map[string]json.RawMessage{}
+	decodeEnvelopeSection(sections, "pull", &out.Pull, failed)
+	decodeEnvelopeSection(sections, "files", &out.Files, failed)
+	decodeEnvelopeSection(sections, "reviews", &out.Reviews, failed)
+	decodeEnvelopeSection(sections, "checks", &out.Checks, failed)
+	decodeEnvelopeSection(sections, "runs", &out.Runs, failed)
+	decodeEnvelopeSection(sections, "runs_known", &out.RunsKnown, failed)
+	decodeEnvelopeSection(sections, "notified", &out.Notified, failed)
+	return out, true, failed
 }
 
-// decodeEnvelopeSection decodes one section's raw value into dst, swallowing
-// decode errors: an unreadable section keeps its zero value and never costs
-// its sibling sections.
-func decodeEnvelopeSection(sections map[string]json.RawMessage, key string, dst any) {
+// decodeEnvelopeSection decodes one section's raw value into dst, keeping
+// the section all-or-nothing (#906 review): encoding/json does NOT roll
+// back dst on failure, so decoding into dst directly would commit a
+// partially-decoded value — a truncated *PullInfo holding every field
+// decoded before the bad one, a slice keeping all elements with zero values
+// at the failing positions (phantom zero-Id checks/reviews), a value struct
+// keeping fields decoded so far. Instead the section is decoded into a
+// throwaway of T and committed to *dst only on success: an unreadable
+// section keeps its zero value and never costs its sibling sections. When
+// failed is non-nil, a failing section's raw persisted value is recorded
+// under key so callers can preserve it.
+func decodeEnvelopeSection[T any](sections map[string]json.RawMessage, key string, dst *T, failed map[string]json.RawMessage) {
 	raw, ok := sections[key]
 	if !ok {
 		return
 	}
-	_ = json.Unmarshal(raw, dst)
+	var tmp T
+	if err := json.Unmarshal(raw, &tmp); err == nil {
+		*dst = tmp
+		return
+	}
+	if failed != nil {
+		failed[key] = raw
+	}
 }
 
 func (c *cachedPullFiles) UnmarshalJSON(b []byte) error {
@@ -480,8 +511,27 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
 		var env prCacheEnvelope
 		var haveEnv bool
+		var failedRaw map[string]json.RawMessage
 		if len(rec.Data) > 0 {
-			env, haveEnv = decodePREnvelope(rec.Data)
+			env, haveEnv, failedRaw = decodePREnvelopeDetailed(rec.Data)
+		}
+		// Preserve an unreadable-but-present files section (#906 review):
+		// a files section in a shape this binary cannot parse hydrates to
+		// nothing, so any write-through of the row (a merged-delivery
+		// webhook, a release-invalidation flush) would otherwise persist a
+		// files-less envelope OVER the shared row — and for merged PRs, which
+		// are never re-polled, the peer's unreadable-but-maybe-parseable-
+		// elsewhere files data would be lost cluster-wide. upsertPRCacheErr
+		// re-emits the retained raw section verbatim while this replica's
+		// in-memory files are empty. A parseable (or absent) files section
+		// supersedes any prior retention for the key.
+		if raw, bad := failedRaw["files"]; bad && len(raw) > 0 {
+			if w.unparsedFiles == nil {
+				w.unparsedFiles = map[string]json.RawMessage{}
+			}
+			w.unparsedFiles[key] = raw
+		} else {
+			delete(w.unparsedFiles, key)
 		}
 		// Notification-watermark merge (issue #518): a store row merges into the
 		// in-memory marks MAX-WISE, so a stale or older peer envelope with
@@ -1096,6 +1146,21 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	if b, err := json.Marshal(env); err == nil {
 		rec.Data = b
 	}
+	// Files-section preservation (#906 review): if a peer's files section was
+	// applied but unreadable (unparsedFiles), re-emit it verbatim over the
+	// marshaled envelope while this replica's in-memory files are empty —
+	// the write side must not erase unreadable-but-present data that another
+	// replica (a newer binary) could still parse. Parsed in-memory files
+	// supersede and prune the retention. captured here so the store-side
+	// mutate callback below (running outside w.mu) sees the same value.
+	preservedFiles, hasPreserved := w.unparsedFiles[key]
+	if len(env.Files) > 0 {
+		delete(w.unparsedFiles, key)
+		hasPreserved = false
+	}
+	if hasPreserved {
+		rec.Data = withRawFilesSection(rec.Data, preservedFiles)
+	}
 	w.mu.Unlock()
 	// Watermark merge (issue #518): the read/apply side merges watermarks
 	// max-wise (applyBoardSnapshotLocked), so the write side must too. A
@@ -1143,7 +1208,7 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 			return rec
 		}
 		out := rec
-		out.Data = b
+		out.Data = withRawFilesSection(b, preservedFiles)
 		return out
 	}); err != nil {
 		return err
@@ -1157,6 +1222,26 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		w.mu.Unlock()
 	}
 	return nil
+}
+
+// withRawFilesSection re-emits a preserved unreadable-but-present files
+// section (unparsedFiles, #906 review) into a marshaled envelope's JSON, so
+// a write-through never drops the only copy of a peer's files payload. A no-op
+// when raw is empty, the envelope bytes are empty, or the envelope does not
+// parse as a JSON object (then the envelope is persisted as-is).
+func withRawFilesSection(envData []byte, raw json.RawMessage) []byte {
+	if len(raw) == 0 || len(envData) == 0 {
+		return envData
+	}
+	var sections map[string]json.RawMessage
+	if json.Unmarshal(envData, &sections) != nil {
+		return envData
+	}
+	sections["files"] = raw
+	if b, err := json.Marshal(sections); err == nil {
+		return b
+	}
+	return envData
 }
 
 // claimDueRepos registers the discovered repos with the shared board cache
@@ -1268,6 +1353,13 @@ func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
 	for key := range w.filesData {
 		if !livePRs[key] {
 			delete(w.filesData, key)
+		}
+	}
+	// Preserved unreadable files sections (unparsedFiles) ride the same
+	// eviction: a vanished card has no row to preserve data for.
+	for key := range w.unparsedFiles {
+		if !livePRs[key] {
+			delete(w.unparsedFiles, key)
 		}
 	}
 	for key := range w.reviewsData {
