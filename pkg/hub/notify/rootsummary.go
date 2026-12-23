@@ -384,9 +384,14 @@ func (s *rootSummary) noteSolveStarted(repo string, number int, solveSessionID s
 // current emoji (e.g. 🔄). The match is the recorded solveSessionID first
 // (solve_started), falling back to the session's linked issue number. The
 // planner session's name is recorded for the header when seen, even
-// without a bullet flip. Returns the planner session key to update, or ""
-// when nothing matched.
-func (s *rootSummary) noteSessionUpdated(sessionID, name, status, repo string, issueNumber int) string {
+// without a bullet flip. The name fill looks the bucket up under nameKey
+// — the canonical (thread:) key when the event's session has a live
+// thread mapping, since a canonicalized planner event migrates the bucket
+// off the raw session id (issue #893 review); nameKey == "" falls back to
+// sessionID. The bySolve/byIssue matches below stay on the raw solve
+// session id, which never keys a bucket. Returns the planner session key
+// to update, or "" when nothing matched.
+func (s *rootSummary) noteSessionUpdated(sessionID, nameKey, name, status, repo string, issueNumber int) string {
 	var emoji string
 	switch status {
 	case "needs-attention":
@@ -397,10 +402,13 @@ func (s *rootSummary) noteSessionUpdated(sessionID, name, status, repo string, i
 	default:
 		return ""
 	}
+	if nameKey == "" {
+		nameKey = sessionID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if sessionID != "" && name != "" {
-		if p := s.sessions[sessionID]; p != nil && p.name == "" {
+	if nameKey != "" && name != "" {
+		if p := s.sessions[nameKey]; p != nil && p.name == "" {
 			p.name = name
 		}
 	}
@@ -670,8 +678,15 @@ func (n *Notifier) applyRootEvent(ctx context.Context, ev events.Event) string {
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return ""
 		}
+		sid := firstNonEmpty(p.Session.SessionID, ev.SessionID)
+		// The name-fill lookup must target the canonical (thread:) key:
+		// once a canonicalized planner event migrated the bucket there,
+		// the raw session id no longer keys it (issue #893 review), and
+		// the fill would silently miss. bySolve/byIssue matching inside
+		// noteSessionUpdated stays on the raw session id.
+		nameKey := n.canonicalRootKey(ctx, sid)
 		return n.summaries.noteSessionUpdated(
-			firstNonEmpty(p.Session.SessionID, ev.SessionID),
+			sid, nameKey,
 			p.Session.SessionName, p.Session.Status,
 			firstNonEmpty(p.Session.Repo, ev.Repo), p.Session.IssueNumber,
 		)

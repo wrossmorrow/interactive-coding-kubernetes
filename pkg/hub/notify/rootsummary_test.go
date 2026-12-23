@@ -961,7 +961,7 @@ func TestRootSummaryBulletEscapesAndCapsTitle(t *testing.T) {
 	// "Slack /plan" name renders the issue #664 shape: the stored name's
 	// token becomes the bold "*Issue Planning*" title, the prompt and repo
 	// follow unbolded, and the raw token never appears.
-	s.noteSessionUpdated("s1", "Slack /plan: do the thing", "closed", "o/r", 0)
+	s.noteSessionUpdated("s1", "", "Slack /plan: do the thing", "closed", "o/r", 0)
 	text, _ = s.render("s1")
 	if !strings.Contains(text, "*Issue Planning* \u2014 do the thing \u2014 o/r") {
 		t.Errorf("header must render the Slack /plan session name as the Issue Planning title: %q", text)
@@ -989,7 +989,7 @@ func TestRootSummaryBounds(t *testing.T) {
 		t.Error("evicted bullet must be removed from the solve-session index")
 	}
 	s.mu.Unlock()
-	if key := s.noteSessionUpdated("solveEvicted", "", "closed", "o/r", 1); key != "" {
+	if key := s.noteSessionUpdated("solveEvicted", "", "", "closed", "o/r", 1); key != "" {
 		t.Errorf("session_updated for an evicted bullet's solve session returned %q, want \"\"", key)
 	}
 	if n != maxRootBullets {
@@ -1051,7 +1051,7 @@ func TestRootSummaryNoMatchIsNoop(t *testing.T) {
 	if key := s.noteSolveStarted("o/r", 1, "sx"); key != "" {
 		t.Errorf("solve for an untracked issue returned %q, want \"\"", key)
 	}
-	if key := s.noteSessionUpdated("sx", "", "closed", "o/r", 1); key != "" {
+	if key := s.noteSessionUpdated("sx", "", "", "closed", "o/r", 1); key != "" {
 		t.Errorf("session update for an untracked issue returned %q, want \"\"", key)
 	}
 	if key := s.noteIssueCreated("", "o/r", 1, "", "t"); key != "" {
@@ -1533,5 +1533,61 @@ func TestRootSummaryPreThreadSeedMigratesToThreadRoot(t *testing.T) {
 	// is tracked under the raw session id anymore.
 	if text, _ := n.summaries.render("pl-1"); text != "" {
 		t.Errorf("pre-thread bucket must migrate into the canonical root, got %q", text)
+	}
+}
+
+// TestRootSummarySessionUpdatedFillsNameAfterThreadMigration: the
+// session_updated best-effort header name fill must probe the canonical
+// (thread:) bucket key — once an earlier event migrated the bucket off the
+// raw planner session id, the raw-id lookup always misses and the name can
+// never be picked up (review on #893).
+func TestRootSummarySessionUpdatedFillsNameAfterThreadMigration(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	stub, srv := newSlackStub(t)
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	// Seed a bullet under the raw session id with no planner_session_started
+	// seed, so the bucket has no header name yet.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitForMapping(t, threads, "pl-1", "C1", tsAt(1))
+	if err := threads.Put(ctx, "fork-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fork-side issue_created migrates the bucket into the canonical
+	// thread key: the raw planner session id no longer keys it.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
+		Payload: issueCreatedPayload(6, "Sixth", "fork-1", false, false)})
+	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
+
+	// A session_updated now carries the session name (a late Slack /plan
+	// name). The fill must find the bucket under its canonical key and the
+	// next chat.update must render the named header.
+	nb, err := json.Marshal(map[string]any{
+		"type": "session_updated",
+		"session": map[string]any{"session_id": "pl-1", "session_name": "Slack /plan: do the thing",
+			"status": "closed", "repo": "o/r", "issue_number": 5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", Repo: "o/r", SessionID: "pl-1", Payload: nb})
+
+	text := waitForUpdateText(t, stub, rootChatUpdatePath, "*Issue Planning*")
+	if !strings.HasPrefix(text, "*Issue Planning* \u2014 do the thing \u2014 o/r\n") {
+		t.Errorf("session_updated name fill lost after thread migration: %q", text)
+	}
+	for _, want := range []string{
+		"\u2022 <https://github.com/o/r/issues/5|#5> \u2014 Fifth",
+		"\u2022 <https://github.com/o/r/issues/6|#6> \u2014 Sixth",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("post-migration update %q missing %q", text, want)
+		}
 	}
 }
