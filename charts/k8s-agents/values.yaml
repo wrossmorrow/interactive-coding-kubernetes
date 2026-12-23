@@ -594,6 +594,13 @@ auth:
 # auth.mode=proxy-headers is self-contained inside this chart — no separate
 # OAuth proxy to provision. Default false renders nothing at all (the helm
 # output stays byte-identical to the pre-#853 chart). When enabled:
+#   - auth.mode=proxy-headers is REQUIRED (issue #859): the proxy injects
+#     X-Forwarded-User/X-Forwarded-Email, and only that mode makes the hub
+#     consume them; the render fails when auth.mode is left at the default
+#     none. auth.userHeader/auth.emailHeader defaults already match the
+#     injected headers. This is a breaking render change only for installs
+#     pairing oauth2Proxy.enabled=true with auth.mode=none (feature merged
+#     2026-12-22).
 #   - oauth2Proxy.existingSecret is REQUIRED: an existing Secret in the
 #     release namespace with keys client-id, client-secret and cookie-secret
 #     (wired via secretKeyRef as OAUTH2_PROXY_CLIENT_ID /
