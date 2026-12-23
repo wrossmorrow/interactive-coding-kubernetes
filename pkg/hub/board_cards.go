@@ -755,6 +755,18 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 			if card.Policy != nil && maintainerApprovalFastPathActive(c.policy, c.pr, c.prReviews) {
 				card.Policy.MaintainerApproved = true
 			}
+			// Stamp the policy block-label hit (issue #904) so the Factory chip
+			// agrees with the Slack automergeVerdict, whose "block label: <name>"
+			// reason comes from the same policyBlockLabelHit predicate over the
+			// same cached PR labels. The verdict reports the first hit; the
+			// fast path above can never be active alongside a block label
+			// (maintainerApprovalFastPathActive fails closed on one), so the
+			// two stamps are mutually exclusive.
+			if card.Policy != nil {
+				if bl := policyBlockLabelHit(c.policy, c.pr.Labels); bl != "" {
+					card.Policy.BlockedLabels = []string{bl}
+				}
+			}
 		}
 		if c.release != nil {
 			card.Release = c.release
