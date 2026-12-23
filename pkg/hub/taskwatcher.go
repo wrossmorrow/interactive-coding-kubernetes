@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -41,28 +40,16 @@ type TaskWatcher struct {
 	// clock via WithClock. A nil value also falls back to time.Now.
 	nowFn func() time.Time
 
-	mu        sync.Mutex
-	etags     map[string]string
-	terminal  map[string]bool
-	prData    map[string]*PullInfo
-	filesData map[string][]PullFileDetail
-	// unparsedFiles holds the RAW persisted files section of shared-store
-	// rows this replica applied but could not decode (#906 review), keyed by
-	// repo#pr. "Present but unparseable" is treated as distinct from
-	// "absent": upsertPRCacheErr re-emits the raw section verbatim on
-	// write-through while the in-memory files are empty, so a merged-delivery
-	// webhook or release-invalidation flush cannot erase a peer's
-	// unreadable-but-maybe-parseable-elsewhere files payload from the shared
-	// row (merged cards are never re-polled, so nothing would re-fetch it).
-	// Pruned on the key once a parseable files section applies, on the
-	// key's own write-through with parsed files, and by
-	// pruneUnreferencedLocked. Guarded by mu.
-	unparsedFiles map[string]json.RawMessage
-	reviewsData   map[string][]PullReview
-	issueData     map[string]*IssueInfo
-	checksData    map[string][]CheckRunInfo
-	runsData      map[string][]ActionsRunInfo
-	runsFetched   map[string]bool
+	mu          sync.Mutex
+	etags       map[string]string
+	terminal    map[string]bool
+	prData      map[string]*PullInfo
+	filesData   map[string][]PullFileDetail
+	reviewsData map[string][]PullReview
+	issueData   map[string]*IssueInfo
+	checksData  map[string][]CheckRunInfo
+	runsData    map[string][]ActionsRunInfo
+	runsFetched map[string]bool
 	// emptyRunsStreak counts consecutive sweeps in which a merged card's
 	// push-run set was definitively fetched but vacuously empty. A vacuous
 	// terminal is only accepted after emptyRunsTerminalSweeps such sweeps.
@@ -287,7 +274,6 @@ func NewTaskWatcher(hub *Server, fetcher BoardFetcher, interval time.Duration, o
 		terminal:           map[string]bool{},
 		prData:             map[string]*PullInfo{},
 		filesData:          map[string][]PullFileDetail{},
-		unparsedFiles:      map[string]json.RawMessage{},
 		reviewsData:        map[string][]PullReview{},
 		issueData:          map[string]*IssueInfo{},
 		checksData:         map[string][]CheckRunInfo{},

@@ -105,7 +105,8 @@ type cachedPullFiles []PullFileDetail
 // completes and the row is rewritten by a current-version replica. The
 // self-heal is only as safe as the WRITE side: a replica that cannot parse
 // a files section must not erase it from the shared row on write-through
-// (TaskWatcher.unparsedFiles keeps the raw section for exactly that).
+// (the row-locked mutate callback in upsertPRCacheErr preserves the
+// stored files section for exactly that).
 func decodePREnvelope(b []byte) (prCacheEnvelope, bool) {
 	env, ok, _ := decodePREnvelopeDetailed(b)
 	return env, ok
@@ -511,27 +512,8 @@ func (w *TaskWatcher) applyBoardSnapshotLocked(snap *state.BoardCacheSnapshot) b
 		key := fmt.Sprintf("%s#%d", rec.Repo, rec.Number)
 		var env prCacheEnvelope
 		var haveEnv bool
-		var failedRaw map[string]json.RawMessage
 		if len(rec.Data) > 0 {
-			env, haveEnv, failedRaw = decodePREnvelopeDetailed(rec.Data)
-		}
-		// Preserve an unreadable-but-present files section (#906 review):
-		// a files section in a shape this binary cannot parse hydrates to
-		// nothing, so any write-through of the row (a merged-delivery
-		// webhook, a release-invalidation flush) would otherwise persist a
-		// files-less envelope OVER the shared row — and for merged PRs, which
-		// are never re-polled, the peer's unreadable-but-maybe-parseable-
-		// elsewhere files data would be lost cluster-wide. upsertPRCacheErr
-		// re-emits the retained raw section verbatim while this replica's
-		// in-memory files are empty. A parseable (or absent) files section
-		// supersedes any prior retention for the key.
-		if raw, bad := failedRaw["files"]; bad && len(raw) > 0 {
-			if w.unparsedFiles == nil {
-				w.unparsedFiles = map[string]json.RawMessage{}
-			}
-			w.unparsedFiles[key] = raw
-		} else {
-			delete(w.unparsedFiles, key)
+			env, haveEnv = decodePREnvelope(rec.Data)
 		}
 		// Notification-watermark merge (issue #518): a store row merges into the
 		// in-memory marks MAX-WISE, so a stale or older peer envelope with
@@ -1146,26 +1128,15 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	if b, err := json.Marshal(env); err == nil {
 		rec.Data = b
 	}
-	// Files-section preservation (#906 review): if a peer's files section was
-	// applied but unreadable (unparsedFiles), the write-through must not erase
-	// unreadable-but-present data that another replica (a newer binary) could
-	// still parse. Parsed in-memory files supersede and prune the retention.
-	// The re-emit decision is deliberately NOT baked into rec.Data here:
-	// whether the retained raw should win depends on the CURRENT stored row
-	// (a peer may have repaired the files section to a parseable shape since
-	// this replica applied the unreadable one), so the decision is made in
-	// the store-side mutate callback below, which runs under the row lock.
-	// The retention is captured here so that callback (outside w.mu) sees
-	// the same value.
-	preservedFiles, hasPreserved := w.unparsedFiles[key]
-	if len(env.Files) > 0 {
-		delete(w.unparsedFiles, key)
-		// Clear preservedFiles too: the mutate callback below uses it
-		// unguarded, and stale retained raw must not clobber freshly
-		// marshaled files there.
-		preservedFiles = nil
-		hasPreserved = false
-	}
+	// Files-section preservation (#906 review): a write-through of this row
+	// must not erase the stored row's files section when this replica holds
+	// no files of its own. The decision lives entirely in the store-side
+	// mutate callback below (the single source of truth under the row lock),
+	// not in watcher state: the stored row is consulted at write time, so a
+	// peer's repair — or unreadable-but-present raw the peer wrote — is
+	// honored no matter which write path fires (merged-delivery webhook,
+	// release-invalidation flush) or whether this replica ever applied a
+	// snapshot for the key.
 	w.mu.Unlock()
 	// Watermark merge (issue #518): the read/apply side merges watermarks
 	// max-wise (applyBoardSnapshotLocked), so the write side must too. A
@@ -1194,36 +1165,36 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 		current := w.prNotified[key]
 		w.mu.Unlock()
 		merged := current
-		// storedFilesRaw: the stored row's parseable non-empty files section,
-		// re-marshaled. A peer may have repaired the shared row with freshly
-		// fetched, parseable files after this replica applied an unreadable
-		// one; the preserved raw must then lose to the stored section, or this
-		// write would erase the peer's repair — unrecoverable for terminal
-		// merged PRs, which are never re-polled.
-		var storedFilesRaw json.RawMessage
+		// filesRaw: the stored row's files section carried over onto this
+		// write-through when it carries no files of its own
+		// (len(env.Files)==0) — single source of truth under the row lock
+		// (#906 review). Parseable stored files are re-marshaled; a stored
+		// files section this binary cannot parse is preserved verbatim via
+		// its raw bytes, so an unreadable-but-present payload (possibly
+		// parseable by a newer replica elsewhere) is never erased. Local
+		// parsed files always win when present.
+		var filesRaw json.RawMessage
 		if existing != nil && len(existing.Data) > 0 {
-			seen, ok := decodePREnvelope(existing.Data)
+			seen, ok, failed := decodePREnvelopeDetailed(existing.Data)
 			if ok {
 				if seen.Notified != (prNotifyMark{}) {
 					storedMark = seen.Notified
 				}
-				if len(seen.Files) > 0 {
-					if b, err := json.Marshal(seen.Files); err == nil {
-						storedFilesRaw = b
+				if len(env.Files) == 0 {
+					if len(seen.Files) > 0 {
+						if b, err := json.Marshal(seen.Files); err == nil {
+							filesRaw = b
+						}
+					} else if raw, bad := failed["files"]; bad && len(raw) > 0 {
+						filesRaw = raw
 					}
 				}
 				merged = mergeNotifyMark(seen.Notified, current)
 			}
 		}
-		// Files-section preservation decision: re-emit the retained raw only
-		// when the stored row carries no parseable files section; when it
-		// does, carry the stored section instead so the write never erases a
-		// peer's repair. withRawFilesSection is a no-op when filesRaw is nil
-		// (no retention) or the envelope bytes do not parse as an object.
-		filesRaw := preservedFiles
-		if hasPreserved && storedFilesRaw != nil {
-			filesRaw = storedFilesRaw
-		}
+		// withRawFilesSection is a no-op when filesRaw is nil (local files
+		// present, or nothing stored to preserve) or the envelope bytes do
+		// not parse as an object.
 		if merged == env.Notified {
 			out := rec
 			out.Data = withRawFilesSection(rec.Data, filesRaw)
@@ -1252,11 +1223,11 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 	return nil
 }
 
-// withRawFilesSection re-emits a preserved unreadable-but-present files
-// section (unparsedFiles, #906 review) into a marshaled envelope's JSON, so
-// a write-through never drops the only copy of a peer's files payload. A no-op
-// when raw is empty, the envelope bytes are empty, or the envelope does not
-// parse as a JSON object (then the envelope is persisted as-is).
+// withRawFilesSection re-emits a preserved files section into a marshaled
+// envelope's JSON, so a write-through never drops the only copy of the
+// stored row's files payload (store-side files preservation, #906 review).
+// A no-op when raw is empty, the envelope bytes are empty, or the envelope
+// does not parse as a JSON object (then the envelope is persisted as-is).
 func withRawFilesSection(envData []byte, raw json.RawMessage) []byte {
 	if len(raw) == 0 || len(envData) == 0 {
 		return envData
@@ -1381,13 +1352,6 @@ func (w *TaskWatcher) pruneUnreferencedLocked(cards []*taskCard) {
 	for key := range w.filesData {
 		if !livePRs[key] {
 			delete(w.filesData, key)
-		}
-	}
-	// Preserved unreadable files sections (unparsedFiles) ride the same
-	// eviction: a vanished card has no row to preserve data for.
-	for key := range w.unparsedFiles {
-		if !livePRs[key] {
-			delete(w.unparsedFiles, key)
 		}
 	}
 	for key := range w.reviewsData {
