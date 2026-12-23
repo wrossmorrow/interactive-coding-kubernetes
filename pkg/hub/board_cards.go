@@ -497,9 +497,15 @@ func withinPolicy(policy *AutomergePolicy, pr *PullInfo, files []PullFileDetail)
 		out.MaxChangedLines = *policy.MaxChangedLines
 		lines := pr.Additions + pr.Deletions
 		if excludeTests || ignoreComments {
-			// Mirror gar v0.15.0's per-file counting when per-file detail is
-			// available; legacy/no per-file data falls back to the raw sum.
-			if counted, ok := pullCountedLines(policy, files); ok {
+			// Mirror gar v0.15.0's per-file counting when complete per-file
+			// detail is available; legacy/no per-file data falls back to the
+			// raw sum. The /pulls/{n}/files endpoint caps at 100 records and
+			// FetchPullFiles does not paginate, so a list short of the PR's
+			// changed_files count is a strict undercount (truncated data):
+			// fall back to the raw PR sum, which the PR endpoint reports
+			// accurately, instead of silently passing the cap on a partial
+			// sum.
+			if counted, ok := pullCountedLines(policy, files); ok && (pr.ChangedFiles <= 0 || len(files) >= pr.ChangedFiles) {
 				lines = counted
 			}
 			out.CountedLines = lines

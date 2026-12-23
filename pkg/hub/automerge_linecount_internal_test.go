@@ -173,6 +173,7 @@ func TestWithinPolicyLineCounting(t *testing.T) {
 		additions      int
 		deletions      int
 		files          []PullFileDetail
+		changedFiles   int // pr.ChangedFiles; 0 means len(files)
 		wantWithin     bool
 		wantCounted    int // expected BoardPolicy.CountedLines (0 = unset)
 		wantBlockedHit bool
@@ -315,12 +316,45 @@ func TestWithinPolicyLineCounting(t *testing.T) {
 			wantWithin:  true,
 			wantCounted: 95,
 		},
+		{
+			name: "truncated files list falls back to the raw PR sum",
+			// /pulls/{n}/files caps at 100 records; a 100-record list from a
+			// 250-file PR is a strict undercount, so the counted sum must not
+			// pass the cap while the raw sum exceeds it.
+			policy: &AutomergePolicy{
+				MaxChangedLines:            intPtrTest(100),
+				ExcludeTestsInChangedLines: lcBoolPtr(true),
+			},
+			additions:    900,
+			deletions:    10,
+			files:        []PullFileDetail{{Filename: "pkg/x_test.go", Additions: 800}, {Filename: "pkg/x.go", Additions: 100}},
+			changedFiles: 250,
+			wantWithin:   false,
+			wantCounted:  910,
+		},
+		{
+			name: "complete files list at the cap uses counted lines",
+			policy: &AutomergePolicy{
+				MaxChangedLines:            intPtrTest(100),
+				ExcludeTestsInChangedLines: lcBoolPtr(true),
+			},
+			additions:    560,
+			deletions:    10,
+			files:        []PullFileDetail{{Filename: "pkg/x.go", Additions: 60, Deletions: 10}, {Filename: "pkg/x_test.go", Additions: 500}},
+			changedFiles: 2,
+			wantWithin:   true,
+			wantCounted:  70,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			pr := &PullInfo{Number: 52, ChangedFiles: len(tc.files), Additions: tc.additions, Deletions: tc.deletions}
+			changedFiles := tc.changedFiles
+			if changedFiles == 0 {
+				changedFiles = len(tc.files)
+			}
+			pr := &PullInfo{Number: 52, ChangedFiles: changedFiles, Additions: tc.additions, Deletions: tc.deletions}
 			bp := withinPolicy(tc.policy, pr, tc.files)
 			if bp == nil {
 				t.Fatal("withinPolicy = nil")
