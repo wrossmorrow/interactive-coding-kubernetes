@@ -27,8 +27,8 @@ func TestBoardCacheMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 14 {
-		t.Fatalf("embedded migration count = %d, want 14 (001..014)", len(migrations))
+	if len(migrations) != 15 {
+		t.Fatalf("embedded migration count = %d, want 15 (001..015)", len(migrations))
 	}
 	m := migrations[1]
 	if m.version != 2 || m.name != "002_board_cache.sql" {

@@ -1,0 +1,543 @@
+// users_test.go exercises the UserStore implementations (issue #869,
+// Users & Settings Phase 1 PR 1.1). The parity suite runs the same
+// behavioral assertions against MemoryUserStore always and
+// PostgresUserStore when TEST_DATABASE_URL is set, mirroring how jobs_test.go
+// exercises JobStore. Postgres integration is skipped by `just check` (CI
+// does not set TEST_DATABASE_URL); run it locally via
+// `TEST_DATABASE_URL=postgres://... go test ./pkg/hub/state/`.
+package state
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// --- Migration 015 integrity (zero-infra: embedded FS) ---
+
+func TestUserMigrationIntegrity(t *testing.T) {
+	t.Parallel()
+	migrations, err := parseMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 15 {
+		t.Fatalf("embedded migration count = %d, want 15", len(migrations))
+	}
+	m := migrations[14]
+	if m.version != 15 || m.name != "015_users.sql" {
+		t.Fatalf("fifteenth migration = %d/%q, want 15/015_users.sql", m.version, m.name)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS users",
+		"id            TEXT PRIMARY KEY",
+		"github_login  TEXT NOT NULL DEFAULT ''",
+		"slack_user_id TEXT NOT NULL DEFAULT ''",
+		"role          TEXT NOT NULL DEFAULT 'readonly'",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github_login",
+		"ON users (LOWER(github_login))",
+		"WHERE github_login <> ''",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_slack_user_id",
+		"ON users (slack_user_id)",
+	} {
+		if !strings.Contains(m.sql, want) {
+			t.Errorf("015_users.sql missing %q", want)
+		}
+	}
+}
+
+// --- Parity suite: MemoryUserStore always, PostgresUserStore when
+// TEST_DATABASE_URL is set (skipped by just check). ---
+
+// userTestStore opens the Postgres user store against TEST_DATABASE_URL,
+// skipping the test when the variable is unset (mirroring jobTestStore).
+func userTestStore(t *testing.T) UserStore {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping Postgres user store integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPostgresStateStore(ctx, url)
+	if err != nil {
+		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(func() {
+		// Clean up this run's rows (unique identities carry a fresh
+		// per-run suffix, so the delete targets exactly this run).
+		if _, err := s.pool.Exec(ctx, `DELETE FROM users WHERE github_login LIKE 'itest-%'`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+		s.Close()
+	})
+	return NewPostgresUserStore(s)
+}
+
+// userStoreBackends lists the stores the parity suite runs against; each
+// open func builds a fresh store (and skips inside its own subtest when
+// its backend is unavailable).
+func userStoreBackends() []struct {
+	name string
+	open func(t *testing.T) UserStore
+} {
+	return []struct {
+		name string
+		open func(t *testing.T) UserStore
+	}{
+		{"memory", func(t *testing.T) UserStore { return NewMemoryUserStore() }},
+		{"postgres", func(t *testing.T) UserStore { return userTestStore(t) }},
+	}
+}
+
+// runUserStoreParity runs fn against every backend as its own subtest.
+func runUserStoreParity(t *testing.T, fn func(t *testing.T, st UserStore)) {
+	t.Helper()
+	for _, be := range userStoreBackends() {
+		t.Run(be.name, func(t *testing.T) {
+			fn(t, be.open(t))
+		})
+	}
+}
+
+// itestLogin builds a unique itest GitHub login (also satisfies the
+// userTestStore cleanup's LIKE 'itest-%' filter).
+func itestLogin(t *testing.T) string {
+	t.Helper()
+	return "itest-" + strings.ToLower(uuid.NewString()[:8])
+}
+
+func TestUserStoreCreateGetParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		login := itestLogin(t)
+		slack := "U" + strings.ToUpper(uuid.NewString()[:8])
+
+		u := &User{
+			DisplayName: "Alice",
+			GitHubLogin: login,
+			Email:       "alice@example.invalid",
+			SlackUserID: slack,
+			Role:        UserRoleMember,
+			AddedBy:     "bootstrap",
+		}
+		created, err := st.CreateUser(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := uuid.Parse(created.ID); err != nil {
+			t.Fatalf("assigned id %q is not a UUIDv7: %v", created.ID, err)
+		}
+		if created.AddedAt.IsZero() || created.UpdatedAt.IsZero() {
+			t.Fatalf("timestamps not stamped: %+v", created)
+		}
+		if created.LastLoginAt != nil {
+			t.Fatalf("LastLoginAt must start unset: %+v", created)
+		}
+
+		if _, err := st.GetUser(ctx, uuid.NewString()); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("GetUser(missing) = %v, want ErrUserNotFound", err)
+		}
+		got, err := st.GetUser(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.DisplayName != u.DisplayName || got.GitHubLogin != login || got.Email != u.Email ||
+			got.SlackUserID != slack || got.Role != UserRoleMember || got.AddedBy != "bootstrap" {
+			t.Fatalf("round trip mismatch: %+v", got)
+		}
+		// Handing out a copy: mutating the returned user must not touch the store.
+		got.DisplayName = "tampered"
+		again, err := st.GetUser(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again.DisplayName != "Alice" {
+			t.Fatalf("store aliased a handed-out copy: %+v", again)
+		}
+
+		// Duplicate id is rejected.
+		dup := &User{ID: created.ID, Role: UserRoleReadOnly}
+		if _, err := st.CreateUser(ctx, dup); err == nil {
+			t.Fatal("duplicate id must fail")
+		}
+		// Case-insensitive GitHub-login collision is ErrUserConflict.
+		collision := &User{GitHubLogin: strings.ToUpper(login), Role: UserRoleReadOnly}
+		if _, err := st.CreateUser(ctx, collision); !errors.Is(err, ErrUserConflict) {
+			t.Fatalf("duplicate github login = %v, want ErrUserConflict", err)
+		}
+		// Slack collision is ErrUserConflict.
+		slackCollision := &User{GitHubLogin: itestLogin(t), SlackUserID: slack, Role: UserRoleReadOnly}
+		if _, err := st.CreateUser(ctx, slackCollision); !errors.Is(err, ErrUserConflict) {
+			t.Fatalf("duplicate slack user = %v, want ErrUserConflict", err)
+		}
+		// Unknown role is rejected at create.
+		bad := &User{GitHubLogin: itestLogin(t), Role: UserRole("bogus")}
+		if _, err := st.CreateUser(ctx, bad); err == nil {
+			t.Fatal("unknown role must fail at create")
+		}
+	})
+}
+
+func TestUserStoreBootstrapParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		login := itestLogin(t)
+
+		// Idempotent seed: the same admin twice is one row, and a repeat
+		// seed never downgrades an existing bootstrap admin.
+		seeds := []User{{
+			DisplayName: "Root", GitHubLogin: login,
+			Role: UserRoleAdmin, AddedBy: "bootstrap",
+		}}
+		if err := st.UpsertBootstrapUsers(ctx, seeds); err != nil {
+			t.Fatal(err)
+		}
+		first, err := st.LookupByGitHub(ctx, login)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.Role != UserRoleAdmin || first.AddedBy != "bootstrap" {
+			t.Fatalf("seeded admin mismatch: %+v", first)
+		}
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			DisplayName: "Root", GitHubLogin: strings.ToUpper(login),
+			Role: UserRoleAdmin, AddedBy: "bootstrap",
+		}}); err != nil {
+			t.Fatalf("repeat seed must be idempotent: %v", err)
+		}
+		users, err := st.ListUsers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var matches int
+		for _, u := range users {
+			if strings.EqualFold(u.GitHubLogin, login) {
+				matches++
+			}
+		}
+		if matches != 1 {
+			t.Fatalf("repeat seed created %d rows for one login, want 1", matches)
+		}
+		// A member seed for the same login must never downgrade the admin.
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			DisplayName: "Root", GitHubLogin: login, Role: UserRoleMember,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		after, err := st.LookupByGitHub(ctx, login)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Role != UserRoleAdmin {
+			t.Fatalf("bootstrap member seed downgraded the admin: %+v", after)
+		}
+		if !after.AddedAt.Equal(first.AddedAt) || after.AddedBy != first.AddedBy {
+			t.Fatalf("bootstrap provenance must survive reseed: %+v vs %+v", after, first)
+		}
+
+		// A non-admin existing row IS refreshed (profile + role upgrade).
+		memberLogin := itestLogin(t)
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			DisplayName: "Bob", GitHubLogin: memberLogin, Role: UserRoleReadOnly,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			DisplayName: "Bob B.", GitHubLogin: memberLogin, Role: UserRoleMember, Email: "bob@example.invalid",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		refreshed, err := st.LookupByGitHub(ctx, memberLogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refreshed.Role != UserRoleMember || refreshed.DisplayName != "Bob B." ||
+			refreshed.Email != "bob@example.invalid" {
+			t.Fatalf("bootstrap refresh mismatch: %+v", refreshed)
+		}
+
+		// Entries must carry a login and a valid role.
+		if err := st.UpsertBootstrapUsers(ctx, []User{{Role: UserRoleMember}}); err == nil {
+			t.Fatal("seed without github login must fail")
+		}
+		if err := st.UpsertBootstrapUsers(ctx, []User{{GitHubLogin: itestLogin(t), Role: UserRole("bogus")}}); err == nil {
+			t.Fatal("seed with unknown role must fail")
+		}
+	})
+}
+
+func TestUserStoreLookupParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		login := itestLogin(t)
+		slack := "U" + strings.ToUpper(uuid.NewString()[:8])
+		if _, err := st.CreateUser(ctx, &User{
+			GitHubLogin: login, SlackUserID: slack, Role: UserRoleMember,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Case-insensitive GitHub lookup (login is already lowercase, so
+		// ToUpper is a true mixed-case probe).
+		for _, probe := range []string{login, strings.ToUpper(login), strings.ToUpper(login[:1]) + login[1:]} {
+			got, err := st.LookupByGitHub(ctx, probe)
+			if err != nil {
+				t.Fatalf("LookupByGitHub(%q): %v", probe, err)
+			}
+			if got.GitHubLogin != login {
+				t.Fatalf("LookupByGitHub(%q) = %+v", probe, got)
+			}
+		}
+		if _, err := st.LookupByGitHub(ctx, itestLogin(t)); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("LookupByGitHub(missing) = %v, want ErrUserNotFound", err)
+		}
+		if _, err := st.LookupByGitHub(ctx, ""); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("LookupByGitHub(empty) = %v, want ErrUserNotFound", err)
+		}
+		// Slack lookup is exact.
+		got, err := st.LookupBySlack(ctx, slack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.GitHubLogin != login {
+			t.Fatalf("LookupBySlack = %+v", got)
+		}
+		if _, err := st.LookupBySlack(ctx, strings.ToLower(slack)); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("LookupBySlack must be exact: %v", err)
+		}
+		if _, err := st.LookupBySlack(ctx, ""); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("LookupBySlack(empty) = %v, want ErrUserNotFound", err)
+		}
+	})
+}
+
+func TestUserStoreUpdateDeleteParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		login := itestLogin(t)
+		created, err := st.CreateUser(ctx, &User{
+			DisplayName: "Carol", GitHubLogin: login, Role: UserRoleReadOnly, AddedBy: "bootstrap",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpdateUser(ctx, uuid.NewString(), func(*User) (*User, error) {
+			t.Fatal("fn must not run for an absent user")
+			return nil, nil
+		}); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("UpdateUser(missing) = %v, want ErrUserNotFound", err)
+		}
+		// fn error aborts with no write.
+		sentinel := errors.New("boom")
+		if _, err := st.UpdateUser(ctx, created.ID, func(u *User) (*User, error) {
+			u.Role = UserRoleAdmin
+			return nil, sentinel
+		}); !errors.Is(err, sentinel) {
+			t.Fatalf("UpdateUser fn error = %v, want sentinel", err)
+		}
+		unchanged, err := st.GetUser(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unchanged.Role != UserRoleReadOnly {
+			t.Fatalf("aborted update wrote: %+v", unchanged)
+		}
+		// (nil, nil) is a no-op.
+		if out, err := st.UpdateUser(ctx, created.ID, func(*User) (*User, error) { return nil, nil }); err != nil || out != nil {
+			t.Fatalf("no-op update = (%v, %v), want (nil, nil)", out, err)
+		}
+		// Role bump with provenance preserved and UpdatedAt stamped.
+		bumped, err := st.UpdateUser(ctx, created.ID, func(u *User) (*User, error) {
+			u.Role = UserRoleMember
+			u.DisplayName = "Carol C."
+			u.AddedBy = "tamper" // immutable: the store must ignore this
+			u.AddedAt = time.Time{}
+			return u, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bumped.Role != UserRoleMember || bumped.DisplayName != "Carol C." {
+			t.Fatalf("update mismatch: %+v", bumped)
+		}
+		if bumped.AddedBy != "bootstrap" || !bumped.AddedAt.Equal(unchanged.AddedAt) {
+			t.Fatalf("provenance not preserved: %+v", bumped)
+		}
+		// Identity collision on update is ErrUserConflict.
+		other, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpdateUser(ctx, other.ID, func(u *User) (*User, error) {
+			u.GitHubLogin = login // belongs to created
+			return u, nil
+		}); !errors.Is(err, ErrUserConflict) {
+			t.Fatalf("update collision = %v, want ErrUserConflict", err)
+		}
+		// Delete + absent deletes.
+		if err := st.DeleteUser(ctx, created.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.GetUser(ctx, created.ID); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("GetUser after delete = %v, want ErrUserNotFound", err)
+		}
+		if err := st.DeleteUser(ctx, created.ID); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("re-delete = %v, want ErrUserNotFound", err)
+		}
+		// The freed GitHub login can now be reused.
+		reused, err := st.CreateUser(ctx, &User{GitHubLogin: login, Role: UserRoleReadOnly})
+		if err != nil {
+			t.Fatalf("freed login not reusable: %v", err)
+		}
+		if reused.ID == created.ID {
+			t.Fatal("reused user kept the deleted id")
+		}
+	})
+}
+
+func TestUserStoreListOrderingParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var want []string
+		for i, role := range []UserRole{UserRoleReadOnly, UserRoleMember, UserRoleAdmin} {
+			login := itestLogin(t)
+			u := &User{GitHubLogin: login, Role: role, AddedAt: base.Add(time.Duration(i) * time.Hour)}
+			created, err := st.CreateUser(ctx, u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, created.ID)
+		}
+		users, err := st.ListUsers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seen []string
+		for _, u := range users {
+			seen = append(seen, u.ID)
+		}
+		// Our three rows appear in added_at ASC order (other rows the suite
+		// or backend may hold are tolerated, but our relative order is pinned).
+		last := -1
+		for _, id := range want {
+			idx := -1
+			for i, got := range seen {
+				if got == id {
+					idx = i
+					break
+				}
+			}
+			if idx < last {
+				t.Fatalf("ListUsers not ordered added_at ASC: %v", seen)
+			}
+			last = idx
+		}
+	})
+}
+
+func TestUserStoreTouchLastLoginParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		created, err := st.CreateUser(ctx, &User{GitHubLogin: itestLogin(t), Role: UserRoleMember})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+		if err := st.TouchLastLogin(ctx, created.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.GetUser(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.LastLoginAt == nil || !got.LastLoginAt.Equal(at) {
+			t.Fatalf("LastLoginAt = %v, want %v", got.LastLoginAt, at)
+		}
+		if err := st.TouchLastLogin(ctx, uuid.NewString(), at); !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("TouchLastLogin(missing) = %v, want ErrUserNotFound", err)
+		}
+	})
+}
+
+// --- MemoryUserStore-only: throttled TouchLastLogin ---
+
+// TestMemoryUserStoreTouchThrottle pins the memory store's ≤ once per
+// userTouchThrottle behavior with an injected clock: back-to-back touches
+// keep the first recorded login time, and a touch past the window records
+// the new one. A zero at falls back to the store clock.
+func TestMemoryUserStoreTouchThrottle(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+	s := NewMemoryUserStore()
+	s.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	ctx := context.Background()
+	u, err := s.CreateUser(ctx, &User{GitHubLogin: "alice", Role: UserRoleMember})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := now.Add(-time.Minute)
+	if err := s.TouchLastLogin(ctx, u.ID, first); err != nil {
+		t.Fatal(err)
+	}
+	// Second touch inside the throttle window: no write, LastLoginAt stays.
+	advance(time.Second)
+	if err := s.TouchLastLogin(ctx, u.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastLoginAt.Equal(first) {
+		t.Fatalf("throttled touch overwrote LastLoginAt: %v, want %v", got.LastLoginAt, first)
+	}
+	// Just under the window: still throttled (elapsed since the first touch
+	// is 1s + 298s = 4m59s < 5m).
+	advance(userTouchThrottle - 2*time.Second)
+	second := now
+	if err := s.TouchLastLogin(ctx, u.ID, second); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastLoginAt.Equal(first) {
+		t.Fatalf("touch just under the window overwrote LastLoginAt: %v, want %v", got.LastLoginAt, first)
+	}
+	// Past the window (elapsed exactly 5m): recorded, and a zero at falls
+	// back to the store clock.
+	advance(time.Second)
+	third := now
+	if err := s.TouchLastLogin(ctx, u.ID, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastLoginAt == nil || !got.LastLoginAt.Equal(third) {
+		t.Fatalf("post-window touch = %v, want %v", got.LastLoginAt, third)
+	}
+	// Missing users are still ErrUserNotFound (the throttle never masks it).
+	if err := s.TouchLastLogin(ctx, fmt.Sprintf("missing-%s", uuid.NewString()), now); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("TouchLastLogin(missing) = %v, want ErrUserNotFound", err)
+	}
+}
