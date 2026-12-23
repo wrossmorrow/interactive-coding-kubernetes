@@ -1898,8 +1898,13 @@ function renderBoardCard(card) {
       } else if (policy.maintainer_approved) {
         // Issue #899: distinguish the gar automergeOnMaintainerApproval fast
         // path from a within-caps pass, both on the chip label and tooltip.
-        const approved = el("span", "bchip pass", "auto-merge ✓ (maintainer approved)");
-        approved.title = "Maintainer approval on the current head — fast path: bypasses diff caps and blockedPaths";
+        // The chip is clickable (issue #902 review) so the modal's fast-path
+        // pass row is reachable: policyProblems() is [] for approved cards,
+        // so the warn-chip path above never opens the modal for them.
+        const approved = el("button", "bchip pass policy-chip", "auto-merge ✓ (maintainer approved)");
+        approved.type = "button";
+        approved.title = "Maintainer approval on the current head — fast path: bypasses diff caps and blockedPaths. Click to see details";
+        approved.onclick = () => openPolicyModal(card);
         diff.append(approved);
       } else {
         diff.append(el("span", "bchip pass", "auto-merge ✓"));
@@ -2926,9 +2931,16 @@ function renderCardDetail(card) {
   head.append(chips);
 
   // Policy problems render inline (display-only chip; no modal click needed).
-  if (card.policy && policyProblems(card.policy).length) {
+  // The maintainer-approved fast path (issue #899) renders here too, so the
+  // pass row stays reachable: policyProblems() is [] for approved cards.
+  const detailPolicyProblems = card.policy ? policyProblems(card.policy) : [];
+  if (card.policy && (detailPolicyProblems.length || card.policy.maintainer_approved)) {
     const pol = el("div", "card-detail-policy");
-    pol.append(el("div", "bchip warn", "⚠ no auto-merge"));
+    pol.append(
+      detailPolicyProblems.length
+        ? el("div", "bchip warn", "⚠ no auto-merge")
+        : el("div", "bchip pass", "auto-merge ✓ (maintainer approved)"),
+    );
     for (const row of policyModalRows(card)) {
       pol.append(el("div", row.kind === "pass" ? "policy-modal-row pass" : "policy-modal-row", row.text));
       if (row.kind === "list") {
@@ -4563,7 +4575,10 @@ function policyModalRows(card) {
   if (policy.maintainer_approved) {
     // Issue #899: the automergeOnMaintainerApproval fast path passes even
     // when raw caps are exceeded, so surface the reason it is eligible.
+    // The fast path bypasses the caps and blocked paths, so the violation
+    // rows below are not rendered for approved cards.
     rows.push({ kind: "pass", text: "Maintainer approval on current head — fast path (bypasses caps and blocked paths)" });
+    return rows;
   }
   if (policy.max_changed_files && !policy.within_files) {
     rows.push({ kind: "text", text: `Exceeds maxChangedFiles: ${pr.changed_files || 0} files > limit ${policy.max_changed_files}` });
@@ -4594,7 +4609,13 @@ function openPolicyModal(card) {
   const pr = card.pr || {};
   const num = pr.number != null ? `#${pr.number}` : "PR";
   const titleEl = $("#policy-modal-title");
-  if (titleEl) titleEl.textContent = `PR ${num} — no auto-merge · ${card.repo || "(no repo)"}`;
+  if (titleEl) {
+    // A maintainer-approved card reaches the modal through the fast-path
+    // pass chip (policyProblems() is empty), so the verdict must reflect
+    // that instead of the blocked default.
+    const verdict = policyProblems(card.policy).length ? "no auto-merge" : "auto-merge (maintainer approved)";
+    titleEl.textContent = `PR ${num} — ${verdict} · ${card.repo || "(no repo)"}`;
+  }
   const body = $("#policy-modal-body");
   if (body) {
     body.textContent = "";
