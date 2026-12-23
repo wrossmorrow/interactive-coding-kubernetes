@@ -457,7 +457,10 @@ func (s *Server) submitTaskDrafts(ctx context.Context, sessionID, mode string, m
 		// defers the wrap-up; only this created branch clears — reused and
 		// pre-failed batches never touch the guard. The clear is idempotent,
 		// so a multi-task batch clearing it once per create is a no-op after
-		// the first. The caller holds submitSessionMutex(sessionID).
+		// the first. The helper runs its Update on a request-detached, bounded
+		// ctx (issue #865 review), so this route ctx being canceled on client
+		// disconnect cannot strand the wave-1 stamp. The caller holds
+		// submitSessionMutex(sessionID).
 		s.clearWaveWrapUpStamp(ctx, sessionID)
 		ledger[key] = sessions.SubmittedDraft{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}
 		sub := PlannerDraftSubmission{Title: title, IssueNumber: created.Number, HTMLURL: created.HTMLURL}

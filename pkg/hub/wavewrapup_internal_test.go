@@ -1310,6 +1310,86 @@ func TestBoardCreateIssueKeepsWrapUpStamp(t *testing.T) {
 	}
 }
 
+// TestWaveWrapClosedForkStampRefusesWhenWaveReopensBeforeStamp (issue #865
+// review, TOCTOU on the closed-fork path): a draft committed between the
+// snapshot and the closed-fork stamp's guarded Update — reachable when the
+// close lands mid-hook while the daemon is still finishing — must be seen
+// by the re-check inside waveWrapUpClosedFork's own Update: the stamp is
+// refused, no fork/spawn happens, and the next completion signal forks and
+// delivers with a fresh stamp (the reopened wave's wrap-up is never
+// forfeited to the already-wrapped wave).
+func TestWaveWrapClosedForkStampRefusesWhenWaveReopensBeforeStamp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, tasks, daemon, sp := waveWrapFixture(t, true, sessions.StatusClosed)
+	seedWaveTask(t, tasks, "task-tocf-1", 1, state.TaskStatusSolving)
+	if _, err := tasks.UpdateTask(ctx, "task-tocf-1", func(cur *state.Task) (*state.Task, error) {
+		cur.Status = state.TaskStatusDone
+		return cur, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrap := &staggeredTaskStore{
+		TaskStore: tasks, inject: true, afterCall: 2,
+		injectID: "task-tocf-late", plannerID: "sess-wave",
+	}
+	srv.tasks = wrap
+
+	// First completion signal on the closed snapshot: the snapshot (call 1)
+	// sees a complete wave, but the closed-fork stamp's re-check (call 2)
+	// sees the late draft — the stamp is refused, nothing forks or delivers.
+	srv.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-tocf-1"))
+	waitWaveWrapUps(t, srv)
+	if n := sp.spawnCount(); n != 0 {
+		t.Fatalf("spawner spawns = %d, want 0 (a wave reopened at closed-fork stamp time must not fork)", n)
+	}
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0", n)
+	}
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q, want empty (the stamp must be refused for a wave reopened by a late draft)", m.WaveWrapUpAt)
+	}
+
+	// With the seam closed, the next completion signal takes the normal
+	// closed-fork path — the refusal is a deferral, not a permanent block.
+	wrap.setInject(false)
+	srv.maybeWaveWrapUp(ctx, getTaskPtr(t, tasks, "task-tocf-1"))
+	waitWaveWrapUps(t, srv)
+	if n := sp.spawnCount(); n != 1 {
+		t.Fatalf("spawner spawns = %d, want 1 after the wave settles", n)
+	}
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 delivered to the fork", n)
+	}
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt == "" {
+		t.Fatal("WaveWrapUpAt is empty after the settled wave's closed-fork wrap-up")
+	}
+}
+
+// TestClearWaveWrapUpStampSurvivesCanceledContext (issue #865 review): the
+// stamp clear must not ride the caller's request-scoped context — a client
+// disconnect (or any cancel) between the new wave's task commit and the
+// clear Update must not strand the stale WaveWrapUpAt, since nothing
+// re-arms it later. The helper detaches (bounded WithoutCancel) internally,
+// so an already-canceled caller ctx still clears the stamp.
+func TestClearWaveWrapUpStampSurvivesCanceledContext(t *testing.T) {
+	t.Parallel()
+	srv, _, _, _ := waveWrapFixture(t, true, sessions.StatusActive)
+	ctx := context.Background()
+	if _, err := srv.state.Update(ctx, "sess-wave", func(m *sessions.Metadata) (*sessions.Metadata, error) {
+		m.WaveWrapUpAt = "2026-01-01T00:00:00Z"
+		return m, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	srv.clearWaveWrapUpStamp(canceled, "sess-wave")
+	if m := loadWaveMeta(t, srv); m.WaveWrapUpAt != "" {
+		t.Fatalf("WaveWrapUpAt = %q after a canceled-ctx clear; want cleared (the clear must be request-detached)", m.WaveWrapUpAt)
+	}
+}
+
 // TestMergeHubMetadataPreservesWaveWrapUpAt pins the ingest invariant
 // (issue #778, requirement 5): a daemon flush never carries the hub-owned
 // WaveWrapUpAt stamp, so mergeHubMetadata must keep it — otherwise a flush

@@ -102,9 +102,10 @@ package hub
 // re-trigger. A genuinely new wave — a new draft via create_draft, or a
 // task submission that actually files a new issue (issue #865) — clears
 // the stamp via clearWaveWrapUpStamp, re-arming the wrap-up for the next
-// wave. The stamp Update fn also re-verifies waveComplete under the guard
-// (a late draft landing between the snapshot and the stamp refuses the
-// stamp instead of forfeiting the new wave's wrap-up). The field
+// wave. The stamp Update fn (live-state and closed-fork alike) re-verifies
+// waveComplete under the guard (a late draft landing between the snapshot
+// and the stamp refuses the stamp instead of forfeiting the new wave's
+// wrap-up). The field
 // survives daemon flushes per the mergeHubMetadata hub-owned-fields
 // invariant (pkg/hub/ingest.go). Delivery runs on a request-detached
 // goroutine (the webhook/poll handler must not block on the daemon-wait
@@ -141,6 +142,12 @@ const (
 	// listener's /plan prompt-wait defaults.
 	defaultWaveWrapUpWaitTimeout = 2 * time.Minute
 	defaultWaveWrapUpRetryEvery  = 2 * time.Second
+
+	// clearWaveWrapUpStampTimeout bounds the request-detached WaveWrapUpAt
+	// clear (issue #865 review): the clear is a single guarded Update, so a
+	// short bound is plenty, and it keeps a wedged store from pinning the
+	// detached context indefinitely.
+	clearWaveWrapUpStampTimeout = 30 * time.Second
 )
 
 // waveComplete reports whether a planner wave has fully landed: EVERY task
@@ -328,9 +335,10 @@ func (s *Server) publishWaveWrapUpEvent(plannerID string, meta *sessions.Metadat
 // guard dedups duplicate completion signals within the same wave; a
 // genuinely new wave (new draft created, or a task submission that files a
 // new issue) clears the stamp first via clearWaveWrapUpStamp (issue #865),
-// re-arming the wrap-up, and the stamp Update fn re-verifies waveComplete
-// under the guard so a late draft landing after the snapshot refuses the
-// stamp instead of forfeiting the new wave's wrap-up. No-op with the flag
+// re-arming the wrap-up, and the stamp Update fns (live-state and closed-
+// fork alike) re-verify waveComplete under the guard so a late draft
+// landing after the snapshot refuses the stamp instead of forfeiting the
+// new wave's wrap-up. No-op with the flag
 // off (cfg.TasksWaveWrapUp); every failure logs and returns.
 func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 	if s == nil || s.tasks == nil || !s.tasksWaveWrapUp || s.state == nil {
@@ -470,8 +478,14 @@ func (s *Server) maybeWaveWrapUp(ctx context.Context, doneTask *state.Task) {
 // new issue (submitTaskDrafts' created branch) — the WaveWrapUpAt stamp
 // from the previous wave must not short-circuit
 // maybeWaveWrapUp, so the stamp is cleared under the same guarded
-// read-modify-write Update (no-op write when already empty). The wrap-up
-// stays at-most-once PER WAVE: duplicate completion signals within the same
+// read-modify-write Update (no-op write when already empty). The Update
+// runs on a request-detached, bounded context (issue #865 review): both
+// callers pass their request-scoped ctx (the MCP tool call, the
+// /internal submit route), but by the time the clear runs the new wave's
+// task is already committed — a caller disconnect or a store error
+// mid-clear must not leave the stale stamp in place, because nothing
+// re-arms it later and the next wave's wrap-up would be suppressed
+// permanently. The wrap-up stays at-most-once PER WAVE: duplicate completion signals within the same
 // wave still fire at most once, and the next wrap-up re-stamps. Deliberately
 // NOT called from handleBoardCreateIssue: the lazy Task row minted there is
 // unlinked (issue #768), so the wave list never changes and clearing would
@@ -486,7 +500,13 @@ func (s *Server) clearWaveWrapUpStamp(ctx context.Context, sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	if _, err := s.state.Update(ctx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+	// Detach from the request-scoped caller (issue #865 review): the clear
+	// must survive a caller disconnect/cancel between the new wave's task
+	// commit and this Update, so the clear rides a bounded, request-
+	// detached context (same discipline as the delivery goroutines below).
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clearWaveWrapUpStampTimeout)
+	defer cancel()
+	if _, err := s.state.Update(actx, sessionID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
 			return nil, nil
 		}
@@ -512,7 +532,14 @@ func (s *Server) clearWaveWrapUpStamp(ctx context.Context, sessionID string) {
 //
 // At-most-once: the WaveWrapUpAt guard is stamped on the ORIGINAL session
 // before forking (a fork is a fresh session; the guard on the source keeps a
-// later completion signal for the same wave from forking again). A replica
+// later completion signal for the same wave from forking again). The stamp
+// Update fn mirrors the live path's TOCTOU re-check (issue #865 review):
+// it re-lists the wave's tasks under the guard and refuses the stamp when
+// the wave is no longer complete — a draft committed between the snapshot
+// and this stamp would otherwise be absorbed into the already-wrapped wave
+// and silently forfeit the reopened wave 2's wrap-up. The refusal
+// deliberately forfeits nothing: a closed-then-completed wave 2 re-enters
+// maybeWaveWrapUp from its own done/abandoned transition. A replica
 // with neither a spawner nor a remote dispatch base, or a fork/spawn
 // failure, degrades to a logged skip: the guard stays stamped, and the
 // operator can fork manually.
@@ -524,8 +551,25 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		return
 	}
 	var stampAt string
+	var waveReopened bool
 	stamped, err := s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil || existing.WaveWrapUpAt != "" || existing.Status != sessions.StatusClosed || existing.SessionKind.IsAutomated() {
+			return nil, nil
+		}
+		// Re-verify wave completion under the guard, mirroring the live-state
+		// stamp (issue #865 review, TOCTOU): a draft committed between the
+		// snapshot ListTasks and this stamp — reachable when the close lands
+		// mid-hook while the daemon is still finishing — must not be absorbed
+		// into the already-wrapped wave. Re-listing here (under the Update, so
+		// it is the last check before the stamp commits) refuses the stamp
+		// when the wave is no longer complete; the reopened wave's own
+		// completion signal re-enters the hook and wraps up with a fresh
+		// stamp. A transient re-list failure is fail-open (stamp from the
+		// snapshot, as before the re-check existed).
+		if fresh, ferr := s.tasks.ListTasks(ctx, id); ferr != nil {
+			log.Printf("wave wrap-up: re-list tasks under the closed-fork stamp guard for planner %s: %v (stamping from the snapshot; fail-open)", id, ferr)
+		} else if !waveComplete(fresh) {
+			waveReopened = true
 			return nil, nil
 		}
 		stampAt = time.Now().UTC().Format(time.RFC3339)
@@ -537,6 +581,14 @@ func (s *Server) waveWrapUpClosedFork(ctx context.Context, id string, meta *sess
 		return
 	}
 	if stamped == nil {
+		if waveReopened {
+			// Refused, not duplicate: a new task landed between the snapshot
+			// and the stamp, so the wave is no longer complete and no wrap-up
+			// is due. Distinguished from the already-stamped case so the log
+			// reads as a deferral.
+			log.Printf("wave wrap-up: planner %s wave no longer complete at closed-fork stamp time (new task landed after the snapshot); wrap-up deferred to the new wave", id)
+			return
+		}
 		log.Printf("wave wrap-up: planner %s already stamped WaveWrapUpAt; duplicate completion signal ignored", id)
 		return
 	}
