@@ -2020,3 +2020,82 @@ func TestUpsertPRCacheShasScopedSectionsGate(t *testing.T) {
 		})
 	}
 }
+
+// TestUpsertPRCachePrDatalessCarriesFlatProjections pins the #909 review
+// follow-up: a write-through for a key this replica holds no local prData
+// for (webhook before first poll, or an aged-out terminal PR) must still
+// carry the stored pull's flat projections (State/Merged/HeadSHA/
+// MergeCommitSHA) onto the written row, under the same row lock as the
+// envelope-section carry. boardUpdatePRRowSQL sets those columns
+// unconditionally, so a prData-less write-through would otherwise blank
+// them until some replica next polls the PR — which may never happen for a
+// terminal PR — and the task backfill (decodeBackfillPR reads rec.Merged
+// for the merged->done status mapping) would import a merged PR as
+// unmerged/in_review. The release projections (ReleaseTag/
+// ReleaseResolved) must NOT be carried: the release-invalidation flush
+// relies on peers applying a resolved=false row as a chip clear (#445).
+func TestUpsertPRCachePrDatalessCarriesFlatProjections(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+	storedPull := &PullInfo{
+		Number: 52, Title: "T", State: "closed", Merged: true,
+		HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+		MergedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-01-02T03:04:05Z",
+	}
+	storedData, err := json.Marshal(prCacheEnvelope{Pull: storedPull})
+	if err != nil {
+		t.Fatalf("marshal stored envelope: %v", err)
+	}
+	// Seed the stored row as a peer replica wrote it after polling a
+	// terminal merged PR: populated flat projections, a resolved release
+	// projection, and the pull payload. This replica has NOT applied it
+	// (no prData) and holds no release state either.
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			State: "closed", Merged: true,
+			HeadSHA: "oldhead", MergeCommitSHA: "oldmerge",
+			ReleaseTag: "v1.2.3", ReleaseResolved: true,
+			Data: storedData,
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var written state.PRCacheRecord
+	found := false
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			written = r
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	if written.State != "closed" || !written.Merged ||
+		written.HeadSHA != "oldhead" || written.MergeCommitSHA != "oldmerge" {
+		t.Fatalf("prData-less write-through blanked flat projections: %+v", written)
+	}
+	if written.ReleaseTag != "" || written.ReleaseResolved {
+		t.Fatalf("release projections must not be carried from the stored row: %+v", written)
+	}
+	env, ok, _ := decodePREnvelopeDetailed(written.Data)
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	if env.Pull == nil || env.Pull.HeadSHA != "oldhead" || !env.Pull.Merged {
+		t.Fatalf("stored pull section not carried: %+v", env.Pull)
+	}
+}

@@ -1180,6 +1180,27 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 				}
 				merged = mergeNotifyMark(seen.Notified, current)
 				carry = missingSections(env, merged, seen, failed)
+				// Flat-projection carry (#909 review): when this replica holds
+				// no local prData for the key, rec's flat columns
+				// (State/Merged/HeadSHA/MergeCommitSHA) are zero and
+				// boardUpdatePRRowSQL persists them unconditionally, so a
+				// prData-less write-through (webhook before first poll, aged-
+				// out terminal PR) would blank the columns the task backfill
+				// reads (decodeBackfillPR: rec.Merged -> merged->done status
+				// mapping) until some replica next polls the PR — which may
+				// never happen for a terminal PR. Project the stored pull's
+				// flat fields onto the written row under the same row lock.
+				// ReleaseTag/ReleaseResolved are deliberately NOT projected:
+				// the release-invalidation flush relies on peers applying a
+				// resolved=false row as a chip clear (#445/flushRelease
+				// Invalidation), and they are record columns, not envelope
+				// sections.
+				if env.Pull == nil && seen.Pull != nil {
+					rec.State = seen.Pull.State
+					rec.Merged = seen.Pull.Merged
+					rec.HeadSHA = seen.Pull.HeadSHA
+					rec.MergeCommitSHA = seen.Pull.MergeCommitSHA
+				}
 			}
 		}
 		// withRawSections is a no-op when carry is empty (nothing stored to
@@ -1240,9 +1261,12 @@ func (w *TaskWatcher) upsertPRCacheErr(ctx context.Context, repo string, pr int)
 // can fire for a key this replica holds no prData for (an event for a PR it
 // never polled or whose card vanished), and without carrying the stored
 // pull that write would drop the only copy of the Pull payload alongside
-// the sections above. The rec's flat projections (State/HeadSHA/...) follow
-// the next hydration from the preserved Data; only the envelope sections
-// are carried here.
+// the sections above. On the same prData-less path the caller
+// (upsertPRCacheErr's store mutate callback) also projects the stored
+// pull's flat fields (State/Merged/HeadSHA/MergeCommitSHA) onto the written
+// record, so the row's flat columns are not blanked until the next
+// poll-driven write-through; ReleaseTag/ReleaseResolved are not projected
+// (see the comment there).
 //
 // SHA-scoped sections are gated: checks/runs/runs_known are keyed under
 // the pull's head/merge SHA everywhere else, so they are carried only when
