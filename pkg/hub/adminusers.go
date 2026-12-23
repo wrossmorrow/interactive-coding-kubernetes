@@ -26,7 +26,16 @@ import (
 // flags instead. Demoting a bootstrap admin and promoting a bootstrap
 // member are likewise refused, since the guards key off AddedBy alone and
 // such edits would move rows between the protected and manageable classes
-// with no in-product path back.
+// with no in-product path back. Role edits between non-admin roles on
+// bootstrap rows are refused for the same reason: the startup re-seed
+// re-applies the flag-derived role unconditionally, so the edit would
+// silently revert on the next restart (roles on bootstrap rows are
+// flag-owned). Profile deltas are the one conscious exception: display
+// name and email edits are allowed on bootstrap rows and persist across
+// restarts, because UpsertBootstrapUsers only overwrites profile fields
+// the seed actually carries (buildBootstrapUsers stamps no display name
+// or email); a seed-carried Slack id is likewise flag-owned and is
+// re-applied on restart.
 
 // requireUserAdmin answers 403 unless a UserStore is configured and the
 // request's context UserRole (issue #870) is admin. Unlike requireAdmin
@@ -155,6 +164,7 @@ type adminUserPatchRequest struct {
 var (
 	errAdminUserGuard     = errors.New("admin users: self/bootstrap demotion refused")
 	errBootstrapPromotion = errors.New("admin users: bootstrap-seeded promotion refused")
+	errBootstrapRoleEdit  = errors.New("admin users: bootstrap-seeded role edit refused")
 )
 
 // handleAdminUpdateUser serves PATCH /api/admin/users/{id}: role edits,
@@ -166,6 +176,13 @@ var (
 // path can lock the hub out; promoting a bootstrap-provenance member is
 // also refused (403) because the lockout guards key off AddedBy provenance
 // (immutable), which would make the promoted row permanently irremovable.
+// Role edits between non-admin roles on bootstrap-seeded rows are refused
+// (403) for the same silent-resurrection reason as DELETE: the startup
+// re-seed re-applies the flag-derived role, so the edit would vanish on
+// the next hub restart. Profile deltas (display name, email, Slack) remain
+// allowed on bootstrap rows — display name/email edits persist because the
+// seed carries neither, and a flag-carried Slack id is deliberately
+// re-applied on restart.
 func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.requireUserAdmin(w, r)
 	if !ok {
@@ -214,6 +231,18 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			if u.AddedBy == "bootstrap" && newRole == state.UserRoleAdmin && u.Role != state.UserRoleAdmin {
 				return nil, errBootstrapPromotion
 			}
+			// Roles on bootstrap-seeded rows are flag-owned: the startup
+			// re-seed re-applies the flag-derived role to every non-admin
+			// bootstrap row (UpsertBootstrapUsers refreshes existing.Role
+			// unconditionally), so a member/readonly role edit here would
+			// return 200 and then silently revert on the next hub restart —
+			// the same silent-resurrection class the DELETE refusal
+			// prevents. A no-op write (row already carries the target role)
+			// is not an edit and passes, so a full-form client resubmitting
+			// the current role keeps its other deltas.
+			if u.AddedBy == "bootstrap" && newRole != u.Role {
+				return nil, errBootstrapRoleEdit
+			}
 			u.Role = newRole
 		}
 		// Apply only the requested deltas onto the fresh row so fields the
@@ -235,6 +264,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot demote yourself or a bootstrap admin"})
 		case errors.Is(err, errBootstrapPromotion):
 			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot promote a bootstrap-seeded user to admin: the row would become permanently protected with no in-product path back"})
+		case errors.Is(err, errBootstrapRoleEdit):
+			writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "cannot change the role of a bootstrap-seeded user: the role is re-applied from the Helm/startup auth flags on every restart, so edit it there instead"})
 		default:
 			writeUserStoreError(w, err)
 		}

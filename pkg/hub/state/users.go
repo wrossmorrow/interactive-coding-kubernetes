@@ -148,7 +148,12 @@ type UserStore interface {
 	// as member, static Slack mappings): entries match existing rows by
 	// GitHub login (case-insensitive) or id. An existing admin is never
 	// downgraded (no admin lockout through repeated seeds); a non-admin
-	// existing row is refreshed with the seed's profile fields and role.
+	// existing row is refreshed with the seed's role, and its profile
+	// fields (display name, email, Slack id) are applied only when the
+	// seed carries a non-empty value — buildBootstrapUsers stamps no
+	// display name or email, so a runtime profile edit on a
+	// bootstrap-seeded row must survive every hub restart instead of
+	// being blanked by a display-name-less seed.
 	// Every entry must carry a non-empty GitHub login and a valid role.
 	UpsertBootstrapUsers(ctx context.Context, users []User) error
 	// CreateUser persists u. An empty u.ID is assigned a UUIDv7 and empty
@@ -268,8 +273,10 @@ func checkIdentityFreeLocked(users map[string]User, id, loginKey, slackID string
 // UpsertBootstrapUsers implements UserStore: under the store mutex, each
 // entry matches an existing row by id or case-insensitive GitHub login; an
 // existing admin is left untouched (no admin downgrade), a non-admin
-// existing row is refreshed with the seed's display name, email (when
-// non-empty), Slack id (when non-empty), and role, and an absent row is
+// existing row is refreshed with the seed's role and its display name,
+// email, and Slack id applied only when the seed carries a non-empty value
+// (bootstrap seeds carry no display name, so a runtime rename on a
+// bootstrap-seeded row survives the re-seed), and an absent row is
 // inserted with stamped id/timestamps. The whole batch is applied to a
 // scratch copy and committed only on success — a mid-batch conflict leaves
 // the store untouched, matching PostgresUserStore's transactional rollback.
@@ -298,7 +305,9 @@ func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) 
 			if existing.Role == UserRoleAdmin {
 				continue // never downgrade a bootstrap admin
 			}
-			existing.DisplayName = in.DisplayName
+			if in.DisplayName != "" {
+				existing.DisplayName = in.DisplayName
+			}
 			if in.Email != "" {
 				existing.Email = in.Email
 			}
@@ -678,8 +687,9 @@ func (s *PostgresUserStore) CreateUser(ctx context.Context, u *User) (*User, err
 // by case-insensitive GitHub login, matching the UserStore contract and
 // MemoryUserStore's findUserLocked order — an admin is left untouched (no
 // admin downgrade through repeated seeds), a non-admin is refreshed with
-// the seed's display name, email/Slack id (when non-empty), and role — and
-// an absent entry is inserted with stamped id/timestamps.
+// the seed's role and its display name, email, and Slack id applied only
+// when the seed carries a non-empty value — and an absent entry is
+// inserted with stamped id/timestamps.
 func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []User) error {
 	for _, in := range users {
 		if in.GitHubLogin == "" {
@@ -754,7 +764,10 @@ func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []Us
 		if UserRole(existing.role) == UserRoleAdmin {
 			continue // never downgrade a bootstrap admin
 		}
-		email, slack := existing.email, existing.slackUserID
+		displayName, email, slack := existing.displayName, existing.email, existing.slackUserID
+		if in.DisplayName != "" {
+			displayName = in.DisplayName
+		}
 		if in.Email != "" {
 			email = in.Email
 		}
@@ -763,7 +776,7 @@ func (s *PostgresUserStore) UpsertBootstrapUsers(ctx context.Context, users []Us
 		}
 		if _, err := tx.Exec(ctx, `UPDATE users SET
 	display_name = $2, email = $3, slack_user_id = $4, role = $5, updated_at = now()
-WHERE id = $1`, existing.id, in.DisplayName, email, slack, string(in.Role)); err != nil {
+WHERE id = $1`, existing.id, displayName, email, slack, string(in.Role)); err != nil {
 			return mapUserUniqueViolation(err)
 		}
 	}

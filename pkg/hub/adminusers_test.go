@@ -319,6 +319,72 @@ func TestAdminUsersSelfAndBootstrapGuards(t *testing.T) {
 	srv.WaitProvisions()
 }
 
+// TestAdminUsersBootstrapEditsRestartStable pins the review fix for
+// bootstrap-seeded rows: a role edit between non-admin roles is refused
+// (403) because the startup re-seed re-applies the flag-derived role on
+// every hub restart (the same silent-resurrection class DELETE refuses),
+// while display-name/email edits are allowed and must survive a simulated
+// restart re-seed — UpsertBootstrapUsers must not blank a runtime profile
+// edit with the display-name-less bootstrap seed.
+func TestAdminUsersBootstrapEditsRestartStable(t *testing.T) {
+	t.Parallel()
+	srv, users := newRoleTestServer(t)
+	h := srv.Routes()
+
+	bob, err := users.LookupByGitHub(context.Background(), "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A member->readonly role edit on a bootstrap row is refused: the
+	// re-seed would silently revert it on the next hub restart.
+	rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+bob.ID, "alice", `{"role":"readonly"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bootstrap member role edit status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "bootstrap") {
+		t.Fatalf("bootstrap role edit error = %s, want a bootstrap-specific message", rec.Body.String())
+	}
+
+	// Profile deltas are allowed on bootstrap rows (the seed carries no
+	// display name or email, so they survive the re-seed).
+	rec = doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+bob.ID, "alice",
+		`{"display_name":"Bob B","email":"bob@example.com"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap member profile edit status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// A no-op role write (full-form client resubmitting the current role)
+	// is not an edit and still passes on a bootstrap row.
+	rec = doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+bob.ID, "alice", `{"role":"member"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap member no-op role write status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Simulate a hub restart: re-seed from the flags in the exact shape
+	// buildBootstrapUsers stamps (login/role only — no display name or
+	// email). The runtime profile edits must survive; the refused role
+	// edit must never have landed.
+	if err := users.UpsertBootstrapUsers(context.Background(), []state.User{
+		{GitHubLogin: "alice", Role: state.UserRoleAdmin, AddedBy: "bootstrap"},
+		{GitHubLogin: "bob", Role: state.UserRoleMember, AddedBy: "bootstrap"},
+		{GitHubLogin: "carol", Role: state.UserRoleReadOnly, AddedBy: "bootstrap"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := users.GetUser(context.Background(), bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.DisplayName != "Bob B" || after.Email != "bob@example.com" {
+		t.Fatalf("bootstrap re-seed reverted runtime profile edits: %+v", after)
+	}
+	if after.Role != state.UserRoleMember {
+		t.Fatalf("bootstrap re-seed changed bob's role: %+v", after)
+	}
+	srv.WaitProvisions()
+}
+
 // TestAdminUsersPatchConcurrentFields pins the PATCH discipline: field
 // deltas apply onto the fresh row inside UpdateUser's serialization, so
 // concurrent edits to different fields all survive — no read-modify-write
