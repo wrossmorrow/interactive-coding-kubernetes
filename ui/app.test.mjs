@@ -1658,6 +1658,34 @@ test("hookUtilityChipPaints resyncs the trigger dot once at install time", async
   assert.equal(env.element("#tb-menu-dot").hidden, true, "install-time repaint disarms the dot");
 });
 
+test("hookUtilityChipPaints wraps both paint functions at boot (issue #885)", async () => {
+  const env = await bootApp();
+  // The hook must actually hook: if either paint function is ever renamed or
+  // scoped away, its trigger-dot tracking dies silently. Assert the wrap so
+  // that regression fails CI instead.
+  assert.equal(vm.runInContext("typeof paintEgressHeader", env.context), "function", "paintEgressHeader is a global function");
+  assert.equal(vm.runInContext("typeof k8sEventsPaintChip", env.context), "function", "k8sEventsPaintChip is a global function");
+  assert.equal(vm.runInContext("paintEgressHeader.__tbMenuHooked === true", env.context), true, "paintEgressHeader wrapped by the hook");
+  assert.equal(vm.runInContext("k8sEventsPaintChip.__tbMenuHooked === true", env.context), true, "k8sEventsPaintChip wrapped by the hook");
+  // And a missing paint function is a loud console.warn, not a silent no-op.
+  const warns = vm.runInContext(`(() => {
+    const warns = [];
+    const realWarn = console.warn;
+    const saved = globalThis.k8sEventsPaintChip;
+    console.warn = (...args) => { warns.push(args.join(" ")); };
+    try {
+      globalThis.k8sEventsPaintChip = undefined; // simulate a rename/scope-away
+      hookUtilityChipPaints();
+    } finally {
+      console.warn = realWarn;
+      globalThis.k8sEventsPaintChip = saved;
+    }
+    return warns;
+  })()`, env.context);
+  assert.ok(warns.some((w) => w.includes("k8sEventsPaintChip") && w.includes("not a function")),
+    `missing paint function triggers a console.warn, got: ${JSON.stringify(warns)}`);
+});
+
 test("tb-menu closes when activating the egress/events/theme items", async () => {
   const env = await bootApp({ egressGrants: { enabled: true, grants: [] }, k8sEventsResponse: keEnabled([]) });
   // #tb-theme toggles the palette AND closes the dropdown in one click.
