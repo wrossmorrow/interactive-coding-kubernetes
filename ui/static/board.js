@@ -130,6 +130,10 @@ function stageChips(card) {
 }
 
 function policyProblems(p) {
+  // The gar automergeOnMaintainerApproval fast path (issue #898) bypasses
+  // the caps/blocked-path gates, so a maintainer-approved PR has no policy
+  // problems to report — the chip agrees with the hub's automergeVerdict.
+  if (p && p.maintainer_approved) return [];
   const problems = [];
   if (p && p.max_changed_files && !p.within_files) problems.push(`exceeds maxChangedFiles (${p.max_changed_files})`);
   if (p && p.max_changed_lines && !p.within_lines) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
@@ -1891,6 +1895,8 @@ function renderBoardCard(card) {
         chip.title = "Why is this PR blocked from auto-merge? Click to see details";
         chip.onclick = () => openPolicyModal(card);
         diff.append(chip);
+      } else if (policy.maintainer_approved) {
+        diff.append(el("span", "bchip pass", "auto-merge ✓ (maintainer approved)"));
       } else {
         diff.append(el("span", "bchip pass", "auto-merge ✓"));
       }

@@ -81,6 +81,15 @@ type BoardPolicy struct {
 	// ignoreCommentsInChangedLines) applies. It is omitted otherwise, so
 	// existing consumers and cached JSON see no change.
 	CountedLines int `json:"counted_lines,omitempty"`
+	// MaintainerApproved reports that the gar v0.15.0
+	// automergeOnMaintainerApproval fast path is ACTIVE for this PR: the
+	// policy enables the key and the cached reviews carry a qualifying
+	// verified-human APPROVED review on the current head SHA, which
+	// bypasses the opt-in-label and caps/blocked-path gates while keeping
+	// the core invariants (open, non-draft, no block label, mergeable).
+	// Omitted otherwise, so legacy consumers see no new key on unchanged
+	// cards.
+	MaintainerApproved bool `json:"maintainer_approved,omitempty"`
 }
 
 // BoardRelease is a tagged release that contains a card's merged PR.
@@ -173,9 +182,18 @@ type PullInfo struct {
 	// UpdatedAt is GitHub's last-modified timestamp for the PR; webhook
 	// write-through uses it as the freshness signal for stale-delivery
 	// guards (see webhookPullRequest).
-	UpdatedAt      string   `json:"updated_at,omitempty"`
-	Merged         bool     `json:"merged"`
-	Draft          bool     `json:"draft,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	Merged    bool   `json:"merged"`
+	Draft     bool   `json:"draft,omitempty"`
+	// Author is the PR author's login (user.login in the pulls response).
+	// Legacy cached PR records predate the field and decode to "": a
+	// missing author fails closed for the maintainer-approval fast path.
+	Author string `json:"author,omitempty"`
+	// Mergeable is GitHub's mergeability verdict (true/false; null while
+	// GitHub is still computing it). Nil means unknown (legacy cached
+	// record or a still-computing verdict) and fails closed for the
+	// maintainer-approval fast path.
+	Mergeable      *bool    `json:"mergeable,omitempty"`
 	MergedAt       string   `json:"merged_at"`
 	MergeCommitSHA string   `json:"merge_commit_sha"`
 	Body           string   `json:"body"`
@@ -292,6 +310,18 @@ type AutomergePolicy struct {
 	// that carry a patch contribute their non-comment added/removed line
 	// count instead of raw additions+deletions.
 	IgnoreCommentsInChangedLines *bool `json:"ignoreCommentsInChangedLines,omitempty"`
+	// BlockLabels lists labels that block automerge outright (gar
+	// blockLabels): one present on the PR blocks the merge (case-insensitive
+	// match), honored both by the normal hub automerge verdict and by the
+	// maintainer-approval fast path. Legacy cached policy blobs predate the
+	// key and decode to nil (no block labels).
+	BlockLabels []string `json:"blockLabels"`
+	// AutomergeOnMaintainerApproval mirrors gar v0.15.0: when true and a
+	// verified human maintainer has an APPROVED review on the exact current
+	// head SHA, the PR fast-paths past the opt-in label and the
+	// caps/blocked-path gates, keeping the core invariants (open, non-draft,
+	// no block label, mergeable). Nil defaults to false.
+	AutomergeOnMaintainerApproval *bool `json:"automergeOnMaintainerApproval,omitempty"`
 }
 
 // PullFileDetail is the compact per-file record derived from GitHub's

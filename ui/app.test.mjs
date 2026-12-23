@@ -4046,6 +4046,29 @@ test("truncated blocked-path list surfaces the incomplete-check policy chip and 
   assert.ok(!modalText.includes("Blocked paths touched:"), "no hit list rendered for the truncated card");
 });
 
+test("maintainer-approved fast path renders the auto-merge chip clean over policy problems", async () => {
+  // issue #898: the hub stamps maintainer_approved when the gar
+  // automergeOnMaintainerApproval fast path is active, bypassing the
+  // caps/blocked-path gates — the Factory chip must agree with the Slack
+  // verdict instead of rendering "⚠ no auto-merge".
+  const approvedCard = {
+    ...boardLiveCard,
+    pr: { ...boardLiveCard.pr, changed_files: 250 },
+    policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: false, within_lines: false, blocked_path_hits: ["charts/values.yaml"], maintainer_approved: true },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [approvedCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const t = textTree(card);
+  assert.ok(t.includes("auto-merge ✓ (maintainer approved)"), "clean maintainer-approved chip");
+  assert.ok(!t.includes("⚠ no auto-merge"), "no warn chip despite over-cap + blocked-path violations");
+  const warn = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(!warn, "no warn policy chip element rendered");
+});
+
 test("Escape-dismissing the policy modal leaves it hidden for later modal opens", async () => {
   const env = await bootApp({ storedView: "factory", meResponse: { user: "alice", email: "alice@example.com", logoutUrl: "", canWriteGitHub: true }, boardResponse: boardRichResponse() });
   await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });

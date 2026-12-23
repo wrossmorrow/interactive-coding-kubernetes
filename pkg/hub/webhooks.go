@@ -83,20 +83,25 @@ type GitHubWebhookIssue struct {
 // GitHubWebhookPullRequest is the pull_request section of a "pull_request"
 // webhook payload.
 type GitHubWebhookPullRequest struct {
-	Action         string `json:"action"`
-	Number         int    `json:"number"`
-	Title          string `json:"title"`
-	State          string `json:"state"`
-	HTMLURL        string `json:"html_url"`
-	UpdatedAt      string `json:"updated_at"`
-	Body           string `json:"body"`
-	Draft          bool   `json:"draft"`
-	Merged         bool   `json:"merged"`
-	MergedAt       string `json:"merged_at"`
-	MergeCommitSHA string `json:"merge_commit_sha"`
-	ChangedFiles   int    `json:"changed_files"`
-	Additions      int    `json:"additions"`
-	Deletions      int    `json:"deletions"`
+	Action    string `json:"action"`
+	Number    int    `json:"number"`
+	Title     string `json:"title"`
+	State     string `json:"state"`
+	HTMLURL   string `json:"html_url"`
+	UpdatedAt string `json:"updated_at"`
+	Body      string `json:"body"`
+	Draft     bool   `json:"draft"`
+	// User carries the PR author (user.login) and Mergeable GitHub's
+	// mergeability verdict (true/false; null while computing) — both feed
+	// the automergeOnMaintainerApproval fast path inputs (issue #898).
+	User           GitHubWebhookUser `json:"user"`
+	Mergeable      *bool             `json:"mergeable"`
+	Merged         bool              `json:"merged"`
+	MergedAt       string            `json:"merged_at"`
+	MergeCommitSHA string            `json:"merge_commit_sha"`
+	ChangedFiles   int               `json:"changed_files"`
+	Additions      int               `json:"additions"`
+	Deletions      int               `json:"deletions"`
 	Base           struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
@@ -122,7 +127,11 @@ type GitHubWebhookReview struct {
 	HTMLURL     string            `json:"html_url"`
 	SubmittedAt string            `json:"submitted_at"`
 	User        GitHubWebhookUser `json:"user"`
-	PullRequest struct {
+	// AuthorAssociation is the reviewer's association with the repository
+	// (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR/NONE); absent on legacy
+	// deliveries it decodes to "" (non-qualifying, fails closed).
+	AuthorAssociation string `json:"author_association"`
+	PullRequest       struct {
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
 	} `json:"pull_request"`
