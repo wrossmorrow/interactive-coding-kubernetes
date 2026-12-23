@@ -10,8 +10,11 @@ package hub
 // split-topology-safe path (active → prompt, paused → resume-then-prompt,
 // closed → fork), the watch is at-most-once per (repo, tag), the closed
 // path must not consume the wave wrap-up's WaveWrapUpAt guard, a permanently
-// failing store read still terminates at the timeout bound, and a rolled_back
-// deployment record fast-fails.
+// failing store read still terminates at the timeout bound, a rolled_back
+// deployment record fast-fails, and the settle verdict is pinned to the cut:
+// a stale pre-cut deployment record and an other-tag deployment record must
+// not supply the observation that settles this (repo, tag) watch (a false
+// SETTLED would mask the zero-workflow miss).
 
 import (
 	"context"
@@ -543,4 +546,121 @@ type stubDeploymentStore struct {
 
 func (s *stubDeploymentStore) List(ctx context.Context, repo string) ([]state.DeploymentRecordDoc, error) {
 	return s.docs, nil
+}
+
+// seedDeploymentRecords serves the given records through a stub DeploymentStore.
+func seedDeploymentRecords(t *testing.T, srv *Server, records ...DeploymentRecord) {
+	t.Helper()
+	docs := make([]state.DeploymentRecordDoc, 0, len(records))
+	for _, rec := range records {
+		doc, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs = append(docs, state.DeploymentRecordDoc{
+			Repo:        rec.Repo,
+			Tag:         rec.Tag,
+			Environment: rec.Environment,
+			Doc:         doc,
+		})
+	}
+	srv.deployments = &stubDeploymentStore{docs: docs}
+}
+
+// TestReleaseWatchStalePreCutDeploymentRecordDoesNotSettle: a verified
+// deployment record for the watched tag persisted by a previous incarnation
+// of the release (re-cut on the same tag) is arbitrarily old pre-cut evidence:
+// it must be pinned out of both the observation set and the settle
+// corroboration, so the watch cannot deliver SETTLED on it and instead
+// reaches the timeout.
+func TestReleaseWatchStalePreCutDeploymentRecordDoesNotSettle(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	// An unrelated-in-time ledger row lands after the cut (untagged, so it
+	// alone cannot attribute this tag's settle).
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+	// A verified record for this tag from before the cut.
+	staleAt := releaseWatchCut().Add(-time.Hour).UTC().Format(time.RFC3339)
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         releaseWatchTag,
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   staleAt,
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	p := daemon.lastPrompt()
+	if strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("stale pre-cut deployment record must not settle the watch:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchOtherTagDeploymentDoesNotSettleUntaggedLedger: ledger jobs
+// carry no tag, so a repo+kind+since ledger row created after the cut for
+// ANY tag must not settle the watch on its own when the repo is
+// deploy-tracking (a second release, or a chart/container deploy of another
+// tag, landed in the window): without a post-cut record for THIS tag the
+// watch holds the settle and reaches the timeout instead.
+func TestReleaseWatchOtherTagDeploymentDoesNotSettleUntaggedLedger(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         "v9.9.9", // another tag's post-cut deploy in the same repo
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	p := daemon.lastPrompt()
+	if strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("other-tag deployment record must not corroborate this tag's settle:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchPostCutDeploymentCorroboratesSettle: the corroboration
+// gate must not wedge the healthy path — a post-cut verified record for this
+// tag supplies the tag-scoped evidence the untagged ledger rows lack, and the
+// watch settles with SETTLED as before.
+func TestReleaseWatchPostCutDeploymentCorroboratesSettle(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         releaseWatchTag,
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 on the corroborated settle", n)
+	}
+	p := daemon.lastPrompt()
+	if !strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
+	}
 }

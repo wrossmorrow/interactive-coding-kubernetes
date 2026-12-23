@@ -19,7 +19,15 @@ package hub
 //     exists;
 //   - settled: at least one release/deploy observation, all terminal, and
 //     no new/updated observation for the quiet window (so a chained
-//     workflow's later rows are not raced);
+//     workflow's later rows are not raced). The settle is also corroborated
+//     with the tag-scoped deployment source: when the repo posts
+//     deployment records, at least one record for this tag must have been
+//     updated at/after the cut, so a second release in the same repo (or a
+//     deploy of another tag) cannot supply the observation that settles
+//     this tag's watch — a zero-workflow miss still lands TIMEOUT. A repo
+//     that posts no deployment records at all has no tag-scoped corroboration
+//     available (jobs carry no tag), so its settles fall back to the
+//     ledger-only rule — the documented v1 limitation;
 //   - timeout (~25m) with nothing terminal: delivers anyway, which is what
 //     catches both a ghost-wedged run and a silent zero-workflow miss.
 //
@@ -65,7 +73,9 @@ const (
 // releaseWatchKinds are the ledger kinds an observation counts: the release
 // pipeline plus post-release deploys. CI rows are deliberately excluded — a
 // tag cut's check runs are not release-artifact evidence and would hold
-// every release in "not yet settled".
+// every release in "not yet settled". Note the ledger scan is scoped
+// repo+kind+since only (ledger jobs carry no tag), which is why settles are
+// corroborated with the tag-filtered deployment source (releaseWatchScope).
 var releaseWatchKinds = []state.JobKind{state.JobKindRelease, state.JobKindDeploy}
 
 // The three hub-side outcomes the release watch can reach. The value is the
@@ -127,6 +137,36 @@ type releaseWatch struct {
 	deliverd bool
 }
 
+// releaseWatchScope pins what the two observation sources say about this
+// (repo, tag) cut. The ledger scan is repo+kind+since only (jobs carry no
+// tag), so a settle on ledger evidence alone could be attributed to a second
+// release cut in the same repo inside the window, or a chart/container deploy
+// of another tag. DeploymentStore records are tag-keyed and are counted here
+// for the corroborating source:
+//
+//   - TagRecords counts the watched tag's deployment records updated at/after
+//     the cut — the per-tag evidence this watch can actually attribute.
+//   - RepoRecords counts every deployment record the repo posts (any tag):
+//     a non-zero count means the repo is deploy-tracking, so settles demand
+//     tag-scoped corroboration instead of trusting the untagged ledger rows.
+//
+// A repo that posts no deployment records at all has no tag-scoped evidence
+// to corroborate with, so its watch falls back to the ledger-only settle rule
+// (the documented v1 limitation).
+type releaseWatchScope struct {
+	TagRecords  int
+	RepoRecords int
+}
+
+// corroboratesSettle reports whether the settle verdict may stand on the
+// current observations.
+func (sc releaseWatchScope) corroboratesSettle() bool {
+	if sc.RepoRecords == 0 {
+		return true
+	}
+	return sc.TagRecords > 0
+}
+
 // releaseWatchDecision is the watcher's verdict for one poll.
 type releaseWatchDecision struct {
 	Done    bool
@@ -139,10 +179,11 @@ type releaseWatchDecision struct {
 //   - any failed observation delivers FAILED immediately (grace does not
 //     block a fast-fail once an observation exists);
 //   - with at least one observation, past grace, every observation terminal,
-//     and nothing updated within the quiet window, the release settles;
-//   - past the timeout, deliver TIMEOUT (nothing terminal, or a chain that
-//     keeps producing rows past the budget).
-func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, now time.Time) releaseWatchDecision {
+//     nothing updated within the quiet window, and the settle corroborated by
+//     the tag-scoped deployment source (releaseWatchScope), the release settles;
+//   - past the timeout, deliver TIMEOUT (nothing terminal, an uncorroborated
+//     settle candidate, or a chain that keeps producing rows past the budget).
+func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, scope releaseWatchScope, now time.Time) releaseWatchDecision {
 	for _, o := range obs {
 		if o.Failed {
 			return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeFailed}
@@ -167,7 +208,7 @@ func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, now time
 			latest = o.UpdatedAt
 		}
 	}
-	if terminal && !now.Before(latest.Add(w.timing.quiet)) {
+	if terminal && scope.corroboratesSettle() && !now.Before(latest.Add(w.timing.quiet)) {
 		return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeSettled}
 	}
 	if !now.Before(w.cutAt.Add(w.timing.timeout)) {
@@ -259,7 +300,7 @@ func (s *Server) watchRelease(w *releaseWatch) {
 		if delivered {
 			return
 		}
-		obs, err := s.releaseWatchObserve(ctx, w)
+		obs, scope, err := s.releaseWatchObserve(ctx, w)
 		if err != nil {
 			// A store read failure must not wedge the watch: the next
 			// tick retries the same windows, and past the timeout
@@ -271,7 +312,7 @@ func (s *Server) watchRelease(w *releaseWatch) {
 				s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout)
 				return
 			}
-		} else if decision := releaseWatchDecide(w, obs, time.Now()); decision.Done {
+		} else if decision := releaseWatchDecide(w, obs, scope, time.Now()); decision.Done {
 			s.deliverReleaseWatch(ctx, w, decision.Outcome)
 			return
 		}
@@ -282,10 +323,14 @@ func (s *Server) watchRelease(w *releaseWatch) {
 // releaseWatchObserve collects the hub-side facts for one watch: the release/
 // deploy ledger rows created since the cut (kind-scoped through the store
 // query, so busy-repo rows never starve the release rows) plus every
-// DeploymentStore record for the tag. Both sources are fail-open: a failing
-// read is logged and contributes nothing.
-func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]releaseWatchObservation, error) {
+// DeploymentStore record for the tag updated at/after the cut. The cut pin on
+// the deployment source keeps a stale pre-cut record — e.g. a verified row a
+// previous incarnation of a deleted, re-cut release left behind for the same
+// tag — from settling this watch on arbitrarily old evidence. Both sources are
+// fail-open: a failing read is logged and contributes nothing.
+func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]releaseWatchObservation, releaseWatchScope, error) {
 	var obs []releaseWatchObservation
+	scope := releaseWatchScope{}
 	var firstErr error
 	if s.jobs != nil {
 		jobs, err := s.jobs.ListJobsByRepoKinds(ctx, w.repo, releaseWatchKinds, w.cutAt, releaseWatchJobLimit)
@@ -316,10 +361,24 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			}
 		}
 		for _, rec := range records {
+			// Any record at all (any tag) marks the repo as
+			// deploy-tracking: settles then require tag-scoped
+			// corroboration instead of untagged ledger rows.
+			scope.RepoRecords++
 			if rec.Tag != w.tag {
 				continue
 			}
-			updatedAt, _ := time.Parse(time.RFC3339, rec.UpdatedAt)
+			updatedAt, perr := time.Parse(time.RFC3339, rec.UpdatedAt)
+			if perr != nil {
+				continue
+			}
+			// Pin the record to the cut (parity with the ledger's
+			// since cutoff): a pre-cut row from a previous incarnation
+			// of the release is not evidence about this cut.
+			if updatedAt.Before(w.cutAt) {
+				continue
+			}
+			scope.TagRecords++
 			obs = append(obs, releaseWatchObservation{
 				Label:    "deploy/" + rec.Environment + "=" + rec.Status,
 				Terminal: rec.Status != DeploymentStatusDeploying,
@@ -330,7 +389,7 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			})
 		}
 	}
-	return obs, firstErr
+	return obs, scope, firstErr
 }
 
 // deliverReleaseWatch hands one verdict to the audit session through the
