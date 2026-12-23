@@ -265,10 +265,12 @@ func releaseWatchForkPromptSuffix(sourceID string) string {
 // !release command and the Hub UI's Cut Release with a session_id). A no-op
 // with the flag off (cfg.ReleaseWatch), an empty session id, or an empty
 // repo/tag, and a second arming of the same (repo, tag) is ignored WHILE that
-// watch is still running: watchRelease prunes the registry entry when its
-// goroutine exits, so a re-cut of the same tag after a completed (or given-
-// up) watch arms a fresh watch. The per-watch delivered flag (w.deliverd)
-// remains the at-most-once guard for each arming.
+// watch is still running (not yet delivered): once a watch has claimed its
+// delivery, a re-cut of the same tag arms a fresh watch immediately —
+// watchRelease prunes the registry entry when its goroutine exits, and the
+// pointer-checked prune refuses to delete the freshly armed entry. The
+// per-watch delivered flag (w.deliverd) remains the at-most-once guard for
+// each arming.
 func (s *Server) armReleaseWatch(repo, tag, sessionID string, armedAt time.Time) {
 	if s == nil || !s.releaseWatch {
 		return
@@ -284,7 +286,12 @@ func (s *Server) armReleaseWatch(repo, tag, sessionID string, armedAt time.Time)
 	if s.releaseWatches == nil {
 		s.releaseWatches = map[string]*releaseWatch{}
 	}
-	if _, ok := s.releaseWatches[key]; ok {
+	// Dedup only while the existing watch is still running (undelivered).
+	// Once w.deliverd is claimed but the goroutine is still finishing its
+	// synchronous delivery, a re-cut of the same tag arms afresh instead of
+	// being silently dropped: the finished watch's pointer-checked prune
+	// will not delete the new entry.
+	if existing, ok := s.releaseWatches[key]; ok && !existing.deliverd {
 		s.releaseWatchMu.Unlock()
 		log.Printf("release watch: %s is already armed; ignoring the duplicate arming", key)
 		return
@@ -373,8 +380,11 @@ func (s *Server) watchRelease(w *releaseWatch) {
 		if err != nil && expired {
 			// Past the timeout budget with reads still failing, the
 			// watch delivers TIMEOUT — never a verdict that would
-			// depend on the failed read's completeness.
-			s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout)
+			// depend on the failed read's completeness. Same give-up
+			// log parity as the sibling delivery-failure branch above.
+			if !s.deliverReleaseWatch(ctx, w, releaseWatchOutcomeTimeout) {
+				log.Printf("release watch: TIMEOUT verdict for %s@%s undelivered past the timeout budget; giving up", w.repo, w.tag)
+			}
 			return
 		}
 		time.Sleep(w.timing.poll)

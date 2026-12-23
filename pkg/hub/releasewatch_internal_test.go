@@ -19,9 +19,12 @@ package hub
 // SETTLED would mask the zero-workflow miss).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -347,6 +350,94 @@ func TestReleaseWatchRecutRearmsAfterCompletion(t *testing.T) {
 	waitReleaseWatches(t, srv)
 	if n := daemon.promptCount(); n != 2 {
 		t.Fatalf("daemon prompts = %d, want 2 (a re-cut after the first watch completed must arm a fresh watch)", n)
+	}
+}
+
+// TestReleaseWatchRecutArmsWhileDeliveryInFlight: a re-cut of the same tag
+// must arm a FRESH watch while the previous watch is still finishing its
+// synchronous delivery (registry entry present, w.deliverd already claimed)
+// — the delivery can block up to waveWrapUpWaitTimeout in the daemon-wait
+// retry loop, and deduping on the mere presence of the entry silently dropped
+// the re-cut for the process lifetime (issue #858 review).
+func TestReleaseWatchRecutArmsWhileDeliveryInFlight(t *testing.T) {
+	t.Parallel()
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+
+	// Stand in for the previous watch: delivered, goroutine still inside
+	// deliverReleaseWatch (simulated by the entry not yet pruned).
+	stale := &releaseWatch{
+		repo:      releaseWatchRepo,
+		tag:       releaseWatchTag,
+		sessionID: releaseWatchSession,
+		cutAt:     releaseWatchCut(),
+		timing:    srv.releaseWatchTiming,
+		deliverd:  true,
+	}
+	srv.releaseWatchMu.Lock()
+	if srv.releaseWatches == nil {
+		srv.releaseWatches = map[string]*releaseWatch{}
+	}
+	srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag] = stale
+	srv.releaseWatchMu.Unlock()
+
+	// The re-cut must arm afresh instead of being deduped away.
+	armReleaseWatchForCut(t, srv)
+	srv.releaseWatchMu.Lock()
+	fresh := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	srv.releaseWatchMu.Unlock()
+	if fresh == nil || fresh == stale {
+		t.Fatal("a re-cut while the previous delivery is in flight must replace the entry with a fresh watch")
+	}
+	waitReleaseWatches(t, srv)
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 from the freshly armed re-cut watch", n)
+	}
+	srv.releaseWatchMu.Lock()
+	leftover := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	srv.releaseWatchMu.Unlock()
+	if leftover != nil {
+		t.Fatal("the finished re-cut watch must prune its registry entry")
+	}
+}
+
+// failingLedgerJobs fails every ledger read, so the watch loop can only
+// leave via the read-error + timeout-budget backstop branch.
+type failingLedgerJobs struct{ state.JobStore }
+
+func (failingLedgerJobs) ListJobsByRepoKinds(context.Context, string, []state.JobKind, time.Time, int) ([]state.Job, error) {
+	return nil, errors.New("ledger read down")
+}
+
+// TestReleaseWatchTimeoutGiveUpLogsOnUndeliveredVerdict: on the TIMEOUT
+// backstop — budget expired with reads still failing — an undelivered verdict
+// must log a watch-level give-up line with the same shape as the
+// delivery-failure branch (issue #858 review), not exit silently.
+func TestReleaseWatchTimeoutGiveUpLogsOnUndeliveredVerdict(t *testing.T) {
+	srv, _, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.jobs = failingLedgerJobs{srv.jobs}
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   5 * time.Millisecond,
+		quiet:   5 * time.Millisecond,
+		timeout: 30 * time.Millisecond,
+		poll:    5 * time.Millisecond,
+	}
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	// A nonexistent audit session makes the TIMEOUT delivery fail too, so
+	// the backstop branch exits with the verdict undelivered.
+	srv.armReleaseWatch(releaseWatchRepo, releaseWatchTag, "sess-missing", releaseWatchCut())
+	waitReleaseWatches(t, srv)
+
+	want := fmt.Sprintf("release watch: TIMEOUT verdict for %s@%s undelivered past the timeout budget; giving up", releaseWatchRepo, releaseWatchTag)
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing give-up log line %q in:\n%s", want, buf.String())
+	}
+	if n := daemon.promptCount(); n != 0 {
+		t.Fatalf("daemon prompts = %d, want 0 (the audit session does not exist)", n)
 	}
 }
 
