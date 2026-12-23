@@ -1759,12 +1759,13 @@ func TestRootSummaryStaleRerootNoopRepeatRepublishesBody(t *testing.T) {
 	}
 }
 
-// TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot: a stale-thread
-// re-root re-Puts only the re-rooting session's ThreadStore row, so a fork
-// sibling still resolves to the dead (ch, ts). Its next event must follow
-// the recorded supersession into the migrated live bucket instead of
-// re-seeding a zombie bucket under the dead key whose chat.update always
-// fails stale (review on #893).
+// TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot: the alert path's
+// stale-thread recovery migrates EVERY live row off the dead (ch, ts) in
+// the ThreadStore itself (migrateThreadSiblings, review on #893), so a fork
+// sibling's next event resolves to the live re-rooted thread directly — no
+// in-memory redirect state is needed and the shared bucket folds into the
+// re-rooted root instead of re-seeding a zombie under the dead key whose
+// chat.update always fails stale.
 func TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot(t *testing.T) {
 	evtLog := events.NewMemoryEventLog(64)
 	stub, srv := newSlackStub(t)
@@ -1787,17 +1788,20 @@ func TestRootSummaryForkSiblingJoinsLiveRootAfterStaleReroot(t *testing.T) {
 		Payload: issueCreatedPayload(6, "Sixth", "fork-1", false, false)})
 	waitForUpdateText(t, stub, rootChatUpdatePath, "#6>")
 
-	// Stale-thread re-root: only pl-1's mapping row is re-Put.
+	// Stale-thread re-root: as deliver's recovery now does, migrate every
+	// live row off the dead ts onto the fresh root (pl-1's own row via
+	// recordThread, the fork sibling via migrateThreadSiblings).
 	if err := threads.Put(ctx, "pl-1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := threads.Put(ctx, "fork-1", "C1", tsAt(9), ""); err != nil {
 		t.Fatal(err)
 	}
 	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
 		Payload: issueCreatedPayload(7, "Seventh", "pl-1", false, false)})
 	waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#7>")
 
-	// fork-1's own row still points at the dead ts: its next event must
-	// join the live re-rooted bucket rather than re-seeding a zombie under
-	// the dead key.
+	// fork-1 resolves the migrated row and joins the live re-rooted bucket.
 	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "fork-1",
 		Payload: issueCreatedPayload(8, "Eighth", "fork-1", false, false)})
 	text := waitForUpdateAtTS(t, stub, rootChatUpdatePath, tsAt(9), "#8>")

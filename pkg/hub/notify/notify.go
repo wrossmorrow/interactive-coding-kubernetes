@@ -1484,6 +1484,14 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 	// chrome exactly when it does.
 	threaded := false
 	var threadChannel, threadTS, creator string
+	// deadThreadCh/deadThreadTS record the (channel, thread_ts) this
+	// delivery's stale-thread recovery re-rooted away from (review on #893):
+	// once the fresh root lands, every OTHER live ThreadStore row still
+	// mapped to the dead thread is migrated onto it (migrateThreadSiblings).
+	// ThreadStore is the persisted source of truth, so the migration must
+	// happen here rather than in an in-memory root-summary redirect map
+	// (which cannot survive a hub restart).
+	var deadThreadCh, deadThreadTS string
 	if key != "" {
 		// The stored channel is informational (an incoming webhook always
 		// posts to its bound channel); thread_ts drives the reply. createdBy
@@ -1555,6 +1563,12 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 				// the fresh root must not clobber the row's mention target — a
 				// plain fresh root simply passes "" (creator is already empty).
 				n.recordThread(ctx, key, res, creator)
+				if deadThreadTS != "" {
+					// Stale-thread re-root landed (review on #893): the fork
+					// siblings' and issue:/pr: alias rows still point at the
+					// dead thread — migrate them onto the fresh root now.
+					n.migrateThreadSiblings(ctx, deadThreadCh, deadThreadTS, res.Channel, res.TS)
+				}
 				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS, creator)
 			} else {
 				// A threaded post replies into the root the existing mapping
@@ -1582,6 +1596,7 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 			// own attempt: don't consume the retry budget for it, and a
 			// stale rejection on the last attempt must not drop the event.
 			log.Printf("notify: slack rejected stored thread_ts for %s; re-rooting", key)
+			deadThreadCh, deadThreadTS = threadChannel, threadTS
 			delete(payload, "thread_ts")
 			threaded = false
 			attempt-- // loop post-statement restores the counter (safe: threaded is false now, so this branch cannot fire twice)
@@ -1718,6 +1733,46 @@ func (n *Notifier) recordThread(ctx context.Context, key string, res slackPostRe
 	}
 	if err := n.threads.Put(ctx, key, res.Channel, res.TS, createdBy); err != nil {
 		n.logThreadErr("thread record", err)
+	}
+}
+
+// migrateThreadSiblings migrates every live ThreadStore row still mapped to
+// the (channel, thread_ts) a stale-thread re-root just abandoned onto the
+// fresh root (review on #893): the re-root's recordThread re-Puts only the
+// re-rooting key's own row, so fork siblings (forkSession copies the
+// mapping, issue #780) and the issue:/pr: alias keys keep resolving to the
+// dead thread — their next events would re-root individually (each
+// splitting the lineage onto a third ts) or re-seed under the dead root.
+// ThreadStore is the persisted source of truth, so migrating its rows here
+// makes both the Postgres and memory stores — and any post-restart
+// rehydrate — converge on the single re-rooted thread, with no in-memory
+// redirect state. Each row keeps its own creator (pass-through Lookup;
+// even an empty one cannot clobber a stored non-empty creator, per the
+// ThreadStore contract). Best-effort like every thread write: a failed
+// migration only means the sibling re-roots on its next event (the
+// pre-#893 behavior). The re-rooting key's own row is skipped by the
+// dead-ts check — recordThread already re-Put it onto the fresh root.
+func (n *Notifier) migrateThreadSiblings(ctx context.Context, deadChannel, deadTS, channel, ts string) {
+	if deadChannel == "" || deadTS == "" || channel == "" || ts == "" || deadTS == ts {
+		return
+	}
+	keys, err := n.threads.LookupAllByThread(ctx, deadChannel, deadTS)
+	if err != nil {
+		n.logThreadErr("thread sibling lookup", err)
+		return
+	}
+	for _, k := range keys {
+		// Re-check the row before migrating: it may already point
+		// elsewhere (concurrent writer) or have expired since the reverse
+		// lookup.
+		if _, curTS, createdBy, ok, err := n.threads.Lookup(ctx, k); err != nil {
+			n.logThreadErr("thread sibling lookup", err)
+			continue
+		} else if !ok || curTS != deadTS {
+			continue
+		} else if err := n.threads.Put(ctx, k, channel, ts, createdBy); err != nil {
+			n.logThreadErr("thread sibling migrate", err)
+		}
 	}
 }
 
