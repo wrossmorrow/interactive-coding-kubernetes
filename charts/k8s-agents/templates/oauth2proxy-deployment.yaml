@@ -128,6 +128,21 @@ spec:
               port: http
             initialDelaySeconds: 2
             periodSeconds: 5
+          {{- /* Right-sized defaults (issue #860) so the auth front door is
+                 never BestEffort: 100m/128Mi requests, 250m/256Mi limits —
+                 off GKE Autopilot's 500m/2Gi unset-pod charge profile too.
+                 The defaults live here (not values.yaml) so an operator can
+                 still opt out entirely: values.yaml's resources: defaults
+                 would be deep-merged back into an operator's empty {}
+                 override, while hasKey keeps {} meaning "render none". */}}
+          {{- $opRes := $op.resources }}
+          {{- if not (hasKey $op "resources") }}
+          {{- $opRes = dict "requests" (dict "cpu" "100m" "memory" "128Mi") "limits" (dict "cpu" "250m" "memory" "256Mi") }}
+          {{- end }}
+          {{- with $opRes }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

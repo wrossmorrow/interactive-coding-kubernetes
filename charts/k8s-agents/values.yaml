@@ -610,6 +610,14 @@ auth:
 #   - With networkPolicy.enabled the hub NetworkPolicy gains one ingress
 #     rule admitting oauth2-proxy pods (component selector, release
 #     namespace) on service.port.
+#   - oauth2Proxy.resources ships explicit small defaults (issue #860): the
+#     proxy is a lightweight auth front door, so reserving 100m/128Mi
+#     (limits 250m/256Mi) keeps the pod off BestEffort — the first eviction
+#     candidate under node pressure, which would fail closed as org-wide
+#     denied logins — and avoids GKE Autopilot charging the unset-pod
+#     platform default of 500m/2Gi. The defaults are applied by the
+#     template (hasKey-guarded) so operators can override the full map or
+#     render no resources block at all with oauth2Proxy.resources={}.
 # Point your ingress/gateway at the session-hub-oauth2-proxy Service (:4180),
 # not the hub Service.
 oauth2Proxy:
@@ -624,6 +632,20 @@ oauth2Proxy:
   # Optional GitHub org allowlist (--github-org), an alternative to the
   # per-user allowlist derived from users: + auth.allowedUsers.
   githubOrg: ""
+  # Right-sized resource defaults for the lightweight proxy (issue #860):
+  # requests 100m/128Mi, limits 250m/256Mi — off BestEffort QoS (first
+  # eviction candidate under node pressure; fail-closed as denied logins)
+  # and off GKE Autopilot's 500m/2Gi unset-pod charge profile. The defaults
+  # are applied by the template so oauth2Proxy.resources={} can still opt
+  # out entirely (a values.yaml default would be deep-merged back into an
+  # empty override). To customize, set the full map, e.g.:
+  # resources:
+  #   requests:
+  #     cpu: 100m
+  #     memory: 128Mi
+  #   limits:
+  #     cpu: 250m
+  #     memory: 256Mi
 
 # Unified user onboarding list (issue #852): one entry per person replaces
 # hand-editing four independent flat fields across three shapes. Each entry
