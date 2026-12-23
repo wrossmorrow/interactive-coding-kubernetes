@@ -1489,8 +1489,9 @@ function hookUtilityChipPaints() {
       wrapped.__tbMenuHooked = true;
       globalThis[name] = wrapped;
     } catch (err) {
-      // A non-configurable binding (e.g. a future scope wrapper) throws on
-      // reassignment — surface that instead of silently shipping the dot dead.
+      // Reassignment can throw for a non-writable property, a getter/setter-
+      // less accessor binding, or a future lexical (const/let) scoping of the
+      // paint globals — surface that instead of silently shipping the dot dead.
       console.warn(`hookUtilityChipPaints: failed to wrap globalThis.${name}: ${err}`);
     }
   }
