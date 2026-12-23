@@ -303,7 +303,12 @@ func (m *MemoryUserStore) UpsertBootstrapUsers(_ context.Context, users []User) 
 			}
 			existing.Role = in.Role
 			existing.UpdatedAt = m.clock().UTC()
-			if err := checkIdentityFreeLocked(scratch, existing.ID, loginKey, existing.SlackUserID); err != nil {
+			// Check the identity that will actually be stored: the refresh
+			// never rewrites github_login (PostgresUserStore's bootstrap
+			// UPDATE omits the column), so the login leg must use the
+			// existing row's login, not the seed's — a seed carrying an
+			// id plus a login owned by another row must still refresh.
+			if err := checkIdentityFreeLocked(scratch, existing.ID, userLoginKey(existing.GitHubLogin), existing.SlackUserID); err != nil {
 				return err
 			}
 			scratch[existing.ID] = copyUser(*existing)

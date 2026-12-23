@@ -347,6 +347,50 @@ func TestUserStoreBootstrapBatchAtomicParity(t *testing.T) {
 	})
 }
 
+// TestUserStoreBootstrapIdMatchForeignLoginParity pins the Memory/Postgres
+// parity of the id-matched refresh path when the seed's GitHub login
+// belongs to a *different* existing row: the refresh never rewrites the
+// stored row's github_login (the Postgres bootstrap UPDATE omits the
+// column entirely), so a login conflict against a foreign row must NOT
+// abort the batch — the id-matched row is refreshed with its stored login
+// intact.
+func TestUserStoreBootstrapIdMatchForeignLoginParity(t *testing.T) {
+	runUserStoreParity(t, func(t *testing.T, st UserStore) {
+		ctx := context.Background()
+		ownerLogin, targetLogin := itestLogin(t), itestLogin(t)
+		owner, err := st.CreateUser(ctx, &User{GitHubLogin: ownerLogin, Role: UserRoleMember})
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := st.CreateUser(ctx, &User{GitHubLogin: targetLogin, Role: UserRoleReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A seed carrying target's id but owner's login: the refresh keeps
+		// target's stored login, so no unique-index violation is possible
+		// and the batch must succeed on both backends.
+		if err := st.UpsertBootstrapUsers(ctx, []User{{
+			ID: target.ID, DisplayName: "Refreshed", GitHubLogin: ownerLogin, Role: UserRoleMember,
+		}}); err != nil {
+			t.Fatalf("id-matched refresh must not conflict on a foreign login: %v", err)
+		}
+		got, err := st.GetUser(ctx, target.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.GitHubLogin != targetLogin || got.DisplayName != "Refreshed" || got.Role != UserRoleMember {
+			t.Fatalf("id-matched refresh mismatch: %+v", got)
+		}
+		unchanged, err := st.GetUser(ctx, owner.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unchanged.DisplayName != "" || unchanged.Role != UserRoleMember || unchanged.GitHubLogin != ownerLogin {
+			t.Fatalf("refresh touched the foreign-login owner row: %+v", unchanged)
+		}
+	})
+}
+
 func TestUserStoreLookupParity(t *testing.T) {
 	runUserStoreParity(t, func(t *testing.T, st UserStore) {
 		ctx := context.Background()
