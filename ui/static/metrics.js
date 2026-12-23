@@ -233,6 +233,41 @@ function renderMetricsComputePanel(sessions) {
   return panel;
 }
 
+// Estimated-cost panel (issue #872): derived LLM $ vs Compute $ rollups at
+// the hub's settings rates — a per-session total line plus the per-card
+// (task) rollups from the board payload. Purely render-time: nothing is
+// written back to sessions/tasks/jobs rows.
+function renderMetricsCostPanel(sessions, board) {
+  const panel = el("section", "metrics-panel");
+  panel.append(el("h3", "metrics-panel-title", "Estimated cost"));
+  const rates = costRatesCache;
+  if (!rates) {
+    panel.append(el("div", "metrics-line dim", "Cost rates unavailable — cost rollups hidden."));
+    return panel;
+  }
+  let llm = 0, compute = 0;
+  for (const s of sessions) {
+    const e = estimateSessionCost(s && s.tokens, s && s.resource_summary, sessionModelId(s), rates);
+    if (e) { llm += e.llm; compute += e.compute; }
+  }
+  panel.append(el("div", "metrics-line",
+    `LLM ${fmtCost(llm)} · Compute ${fmtCost(compute)} · total ${fmtCost(llm + compute)} (estimated from #settings rates)`));
+  // Per-card (task) rollups: one row per board card with costable sessions.
+  const cards = board && Array.isArray(board.cards) ? board.cards : [];
+  const rows = [];
+  for (const c of cards) {
+    const e = cardCostEstimate(c, rates);
+    if (!e || (!e.llm && !e.compute)) continue;
+    const num = (c.issue_number || c.pr_number) || "?";
+    rows.push([`${c.repo || "(repo)"}#${num}`, fmtCost(e.llm), fmtCost(e.compute), fmtCost(e.total)]);
+  }
+  rows.sort((a, b) => String(b[3]).localeCompare(String(a[3])));
+  if (rows.length) {
+    panel.append(metricsTable(["task/card", "LLM $", "Compute $", "Total"], rows));
+  }
+  return panel;
+}
+
 function renderMetricsFunnelPanel(sessions, board) {
   const panel = el("section", "metrics-panel");
   panel.append(el("h3", "metrics-panel-title", "Factory funnel"));
@@ -368,6 +403,7 @@ function renderMetrics() {
     metricsPanelsEl.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
   } else {
     metricsPanelsEl.append(renderMetricsTokensPanel(sessions));
+    metricsPanelsEl.append(renderMetricsCostPanel(sessions, lastMetricsBoard));
     metricsPanelsEl.append(renderMetricsComputePanel(sessions));
     metricsPanelsEl.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
   }
@@ -390,6 +426,9 @@ async function loadMetrics() {
     const [sr, br] = await Promise.all([
       fetch("/api/sessions"),
       fetch("/api/board").catch(() => null),
+      // Cost-rate prefetch (issue #872): the cost panel derives LLM $ /
+      // Compute $ from the cached settings rates; fails closed to "hidden".
+      costRatesReady(),
     ]);
     if (!sr.ok) throw new Error(`HTTP ${sr.status}`);
     lastMetricsSessions = ((await sr.json()).sessions) || [];

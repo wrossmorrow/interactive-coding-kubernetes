@@ -1907,6 +1907,10 @@ function renderBoardCard(card) {
   statParts.push(`wakeups ${s.wakeups || 0}`);
   const resourceRollup = boardResourceRollup(results);
   if (resourceRollup) statParts.push(resourceRollup);
+  // Derived cost rollup (issue #872): LLM $ + Compute $ over the card's
+  // sessions at the hub's settings rates; skipped when rates are unavailable.
+  const cardCost = cardCostEstimate(card, costRatesCache, results);
+  if (cardCost) statParts.push(`cost ~${fmtCost(cardCost.total)} (${fmtCost(cardCost.llm)} LLM · ${fmtCost(cardCost.compute)} compute)`);
   wrap.append(el("div", "board-line board-stats", statParts.join(" · ")));
 
   if (results.length) {
@@ -2179,6 +2183,10 @@ function renderCardSessionRun(s) {
     statBits.push(`CPU ${metricsFmtCpu(cpu)}${cpu > 0 && thr > 0 ? ` · ${fmtPct(thr / cpu)} throttled` : ""}`);
     if (rs.peak_mem_bytes) statBits.push(`peak RAM ${metricsFmtBytes(rs.peak_mem_bytes)}`);
   }
+  // Derived per-session cost (issue #872): LLM $ vs Compute $ at the hub's
+  // settings rates, rendered from the session's own telemetry only.
+  const sessCost = estimateSessionCost(s.tokens, rs, sessionModelId(s), costRatesCache);
+  if (sessCost) statBits.push(`cost ~${fmtCost(sessCost.total)} (${fmtCost(sessCost.llm)} LLM · ${fmtCost(sessCost.compute)} compute)`);
   if (statBits.length) run.append(el("div", "card-run-stats", statBits.join(" · ")));
   const open = el("button", "bact", "Open transcript →");
   open.type = "button";
@@ -4126,6 +4134,12 @@ function invalidateBoardFetches() {
 // still-mounted payload actually represents; background/SSE loadBoard()
 // calls stay silent.
 async function loadBoard(opts) {
+  if (!isBoardFamilyView()) return;
+  // Cost-rate prefetch (issue #872): Factory/Flow render derived cost
+  // chips from costRatesCache; resolve the (cached) settings fetch before
+  // the first paint so chips don't pop in on a later SSE repaint. Never
+  // fails the board load — costRatesReady resolves null on any error.
+  await costRatesReady();
   if (!isBoardFamilyView()) return;
   // Entry snapshot (issue #711 review): the fetch token, the pagination
   // state object identity, its page count, and the view. Anything that

@@ -436,6 +436,15 @@ func main() {
 		seedBootstrapUsers(userStore, authAdminUsers, authAllowedUsers, *slackUserMap)
 	}
 
+	// Hub settings store (issue #872, Phase 3 PR 3.1): the cost-estimation
+	// rate table and future runtime toggles live in hub_settings on the
+	// shared Postgres pool; nil in DirStore/dev mode (NewServer falls back
+	// to an in-memory store, so the settings API keeps working everywhere).
+	var settingsStore state.SettingsStore
+	if pgStore != nil {
+		settingsStore = state.NewPostgresSettingsStore(pgStore)
+	}
+
 	// Slack thread correlation store (issue #505) + outbound notifier
 	// credential resolution (issue #504) live in slack.go (issue #606).
 	notifyThreads := buildNotifyThreads(pgStore, hubRole, slackAppToken, slackChannel)
@@ -480,6 +489,7 @@ func main() {
 		Authorizer:               repoScopeAuthorizer,
 		AuthAdminUsers:           authAdminUsers,
 		Users:                    userStore,
+		Settings:                 settingsStore,
 		Spawner:                  spawner,
 		Catalog:                  cat,
 		UIFS:                     ui.FS(),

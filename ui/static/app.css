@@ -938,6 +938,11 @@ button.release-chip { cursor: pointer; background: transparent; font-family: inh
   color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .flow-epoch-unreleased { color: var(--accent); }
+/* Per-release cost rollup (issue #872): the band label stacks a second,
+   non-uppercase cost line under the tag when the hub's rate table is
+   available. */
+.flow-epoch:has(.flow-epoch-cost) { flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px; white-space: normal; }
+.flow-epoch-cost { font-size: 10px; letter-spacing: 0; text-transform: none; color: var(--dim); white-space: normal; overflow-wrap: anywhere; }
 /* Thin grey rule centered in the FLOW_BAND_GAP between adjacent release
    bands (issue #359); purely decorative, never blocks pointer events. */
 .flow-band-divider { position: absolute; left: 0; right: 0; height: 1px; background: var(--borderMuted); pointer-events: none; }
@@ -1184,3 +1189,8 @@ button.release-chip { cursor: pointer; background: transparent; font-family: inh
 .settings-users-table { border-collapse: collapse; font-size: 13px; width: 100%; }
 .settings-users-table th, .settings-users-table td { border-bottom: 1px solid var(--borderMuted); padding: 5px 8px; text-align: left; }
 .settings-users-actions { white-space: nowrap; }
+/* Cost Estimation Rates card (issue #872): numeric rate inputs + actions. */
+.settings-cost { overflow-x: auto; }
+.settings-cost-num { width: 90px; }
+.settings-cost-compute { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
+.settings-cost-actions { display: flex; gap: 8px; margin-top: 10px; }

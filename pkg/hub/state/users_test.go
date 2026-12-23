@@ -28,8 +28,8 @@ func TestUserMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 16 {
-		t.Fatalf("embedded migration count = %d, want 16", len(migrations))
+	if len(migrations) != 17 {
+		t.Fatalf("embedded migration count = %d, want 17", len(migrations))
 	}
 	m := migrations[14]
 	if m.version != 15 || m.name != "015_users.sql" {

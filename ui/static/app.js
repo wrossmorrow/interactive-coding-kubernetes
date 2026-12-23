@@ -1026,6 +1026,106 @@ function fmtTokens(tokens) {
   return parts.join(" · ");
 }
 
+// ── Cost-estimation rollups (issue #872, Users & Settings Phase 3) ──────────
+// Rates live in the hub's hub_settings "cost_rates" key and are edited in
+// #settings by admins (GET/PUT /api/settings/cost-rates). The tokens-map
+// shape these rollups consume is pinned in pkg/hub/costrates.go: a
+// session's metadata.json `tokens` map is { input, output, cacheRead,
+// cacheWrite, total } numeric token counts (pkg/sessions TokensFromStats /
+// testdata/fake-pi.mjs), and a board card's stats.tokens is the
+// map[string]float64 rollup of those per-session maps. Model-rate keys are
+// pi model ids (piconfig ModelSpec.ID) with the reserved "default" fallback;
+// rate fields are USD per 1M tokens. Compute rates apply to the session's
+// ResourceSummary: cpu_sec (seconds) × $/CPU-hour + peak_mem_bytes ×
+// $/GB-hour. Everything is derived at render time — nothing is ever written
+// back to sessions/tasks/jobs rows.
+
+// costRatesCache holds the resolved rate table (or null when unavailable);
+// costRatesPromise is the shared in-flight/settled fetch so every view
+// awaits the same request.
+let costRatesCache = null;
+let costRatesPromise = null;
+
+// costRatesReady resolves the rate table (null on any failure — rollups
+// fail closed by rendering no cost). force re-fetches (the settings editor
+// calls it after a save so the Factory/Flow/Metrics chips pick up new rates).
+function costRatesReady(force = false) {
+  if (force || !costRatesPromise) {
+    costRatesCache = null;
+    costRatesPromise = fetch("/api/settings/cost-rates")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        costRatesCache = j && j.success && j.cost_rates ? j.cost_rates : null;
+        return costRatesCache;
+      })
+      .catch(() => {
+        costRatesCache = null;
+        return null;
+      });
+  }
+  return costRatesPromise;
+}
+
+// costRatesFor resolves one model's rate entry: exact model-id match,
+// else the reserved "default" key. Null when rates are unavailable.
+function costRatesFor(rates, modelId) {
+  if (!rates || !rates.models) return null;
+  return rates.models[modelId] || rates.models.default || null;
+}
+
+// sessionModelId reads the pi model id off a session's model_config
+// (mirroring metricsModelKey's modelId usage).
+function sessionModelId(s) {
+  const mc = s && s.model_config;
+  return (mc && (mc.modelId || mc.model)) || "";
+}
+
+// estimateSessionCost derives one session's LLM $ and Compute $ from its
+// tokens map, ResourceSummary, model id, and the rate table. Returns
+// { llm, compute, total } or null when rates are unavailable.
+function estimateSessionCost(tokens, rs, modelId, rates) {
+  if (!rates || !rates.compute) return null;
+  const mr = costRatesFor(rates, modelId);
+  let llm = 0;
+  if (mr) {
+    const t = tokens || {};
+    llm = ((Number(t.input) || 0) * (Number(mr.input) || 0)
+      + (Number(t.output) || 0) * (Number(mr.output) || 0)
+      + (Number(t.cacheRead) || 0) * (Number(mr.cacheRead) || 0)
+      + (Number(t.cacheWrite) || 0) * (Number(mr.cacheWrite) || 0)) / 1e6;
+  }
+  const cpuSec = Number(rs && rs.cpu_sec) || 0;
+  const memGB = (Number(rs && rs.peak_mem_bytes) || 0) / 1073741824;
+  const compute = (cpuSec / 3600) * (Number(rates.compute.cpuPerHour) || 0)
+    + memGB * (Number(rates.compute.gbPerHour) || 0);
+  return { llm, compute, total: llm + compute };
+}
+
+// cardCostEstimate aggregates a board card's (task/card) sessions into one
+// LLM $ / Compute $ rollup. `sessions` optionally overrides card.sessions
+// (the board passes its already-archived-filtered visible session list).
+// Null when no session carries costable telemetry.
+function cardCostEstimate(card, rates, sessions) {
+  if (!rates) return null;
+  let llm = 0, compute = 0, any = false;
+  const list = sessions || (card && Array.isArray(card.sessions) ? card.sessions : []);
+  for (const s of list) {
+    const e = estimateSessionCost(s && s.tokens, s && s.resource_summary, sessionModelId(s), rates);
+    if (e) { any = true; llm += e.llm; compute += e.compute; }
+  }
+  if (!any) return null;
+  return { llm, compute, total: llm + compute };
+}
+
+// fmtCost formats a USD estimate: two decimals under $10, one under $100.
+function fmtCost(v) {
+  const n = Number(v);
+  if (!isFinite(n)) return "?";
+  if (n >= 100) return "$" + n.toFixed(0);
+  if (n >= 10) return "$" + n.toFixed(1);
+  return "$" + n.toFixed(2);
+}
+
 function applyView(view) {
   const factory = view === VIEWS.FACTORY;
   const metrics = view === VIEWS.METRICS;
