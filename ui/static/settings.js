@@ -98,9 +98,14 @@ function renderAdminUsersCard(root) {
   root.append(card);
 
   async function api(method, path, body) {
+    // The hub's transport gate rejects any non-GET/HEAD request whose
+    // Content-Type is not application/json (415), so bodyless mutations
+    // (DELETE) must send the header too — same pattern as egress.js.
     const opts = { method };
-    if (body !== undefined) {
+    if (method !== "GET" && method !== "HEAD") {
       opts.headers = { "Content-Type": "application/json" };
+    }
+    if (body !== undefined) {
       opts.body = JSON.stringify(body);
     }
     let r;

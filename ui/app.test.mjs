@@ -14840,7 +14840,7 @@ test("#settings users card: inline Add, Edit Role, and Remove drive /api/admin/u
   env.context.fetch = async (url, opts = {}) => {
     const method = opts.method || "GET";
     const body = opts.body ? JSON.parse(opts.body) : null;
-    mutations.push({ method, url, body });
+    mutations.push({ method, url, body, headers: opts.headers || {} });
     if (url === "/api/me") return { ok: true, json: async () => ({ user: "alice", role: "admin" }) };
     if (url === "/api/admin/users" && method === "GET") return { ok: true, json: async () => ({ success: true, users }) };
     if (url === "/api/admin/users" && method === "POST") {
@@ -14900,6 +14900,17 @@ test("#settings users card: inline Add, Edit Role, and Remove drive /api/admin/u
   removeBtns[0].click();
   await waitFor(() => mutations.some((m) => m.method === "DELETE"), { what: "DELETE" });
   assert.equal(mutations.find((m) => m.method === "DELETE").url, "/api/admin/users/u1");
+
+  // Every mutating call must send the JSON Content-Type the hub's transport
+  // gate requires (415 otherwise) — including the bodyless DELETE; GETs stay
+  // headerless (regression: bodyless Remove used to go out without headers).
+  for (const m of mutations.filter((m) => m.method !== "GET")) {
+    assert.equal(m.headers["Content-Type"], "application/json", `${m.method} ${m.url} sends application/json Content-Type`);
+  }
+  assert.ok(
+    mutations.some((m) => m.method === "GET" && !m.headers["Content-Type"]),
+    "GETs stay headerless",
+  );
 });
 
 test("#settings users card: network-level failures fail soft with a status line", async () => {
