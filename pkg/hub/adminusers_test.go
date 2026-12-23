@@ -431,3 +431,145 @@ func TestAdminUsersPatchConcurrentFields(t *testing.T) {
 	}
 	srv.WaitProvisions()
 }
+
+// TestAdminUsersLastAdminGuard pins the API-level issue #883 guard: two of
+// the hub's only two admins demoting each other concurrently must never
+// vacate the hub. Over repeated rounds each round lands at most one
+// demotion, the loser is 409 (the store's last-admin guard) or 403
+// (already demoted at the role gate), and at least one admin remains. The
+// deterministic ErrLastAdmin rejection is pinned in pkg/hub/state
+// (TestUserStoreConcurrentAdminDemotionParity).
+func TestAdminUsersLastAdminGuard(t *testing.T) {
+	t.Parallel()
+	srv, users := newRoleTestServer(t)
+	h := srv.Routes()
+
+	// Two runtime (non-bootstrap) admins; demote the seeded bootstrap
+	// admin so frank and gustav are the ONLY admins.
+	frank, err := users.CreateUser(context.Background(), &state.User{GitHubLogin: "frank", Role: state.UserRoleAdmin, AddedBy: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gustav, err := users.CreateUser(context.Background(), &state.User{GitHubLogin: "gustav", Role: state.UserRoleAdmin, AddedBy: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := users.LookupByGitHub(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRole := func(id string, role state.UserRole) {
+		t.Helper()
+		if _, err := users.UpdateUser(context.Background(), id, func(u *state.User) (*state.User, error) {
+			u.Role = role
+			return u, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRole(alice.ID, state.UserRoleMember)
+
+	for range 10 {
+		setRole(frank.ID, state.UserRoleAdmin)
+		setRole(gustav.ID, state.UserRoleAdmin)
+		// frank demotes gustav while gustav demotes frank, concurrently.
+		codes := make([]int, 2)
+		var wg sync.WaitGroup
+		for i, rc := range [2]struct{ caller, target string }{{"frank", gustav.ID}, {"gustav", frank.ID}} {
+			wg.Add(1)
+			go func(i int, rc struct{ caller, target string }) {
+				defer wg.Done()
+				codes[i] = doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+rc.target, rc.caller, `{"role":"member"}`).Code
+			}(i, rc)
+		}
+		wg.Wait()
+		succeeded := 0
+		for i, code := range codes {
+			switch code {
+			case http.StatusOK:
+				succeeded++
+			case http.StatusForbidden, http.StatusConflict: // loser: gate or last-admin guard
+			default:
+				t.Fatalf("demotion %d status = %d, want 200/403/409", i, code)
+			}
+		}
+		if succeeded > 1 {
+			t.Fatalf("%d demotions succeeded, want at most 1 (codes=%v)", succeeded, codes)
+		}
+		admins := 0
+		for _, id := range []string{frank.ID, gustav.ID} {
+			if got, err := users.GetUser(context.Background(), id); err == nil && got.Role == state.UserRoleAdmin {
+				admins++
+			}
+		}
+		if admins == 0 {
+			t.Fatal("both admins demoted — the hub was vacated")
+		}
+	}
+	srv.WaitProvisions()
+}
+
+// TestAdminUsersSlackUnlinkSurvivesReseed pins the issue #883 fix: a
+// bootstrap row's flag-seeded Slack id, unlinked or re-linked through the
+// admin API, keeps the runtime link across a simulated restart re-seed
+// (the API no longer returns 200 and then silently reverts), and an
+// invited user's Slack id is runtime-sourced from creation.
+func TestAdminUsersSlackUnlinkSurvivesReseed(t *testing.T) {
+	t.Parallel()
+	srv, users := newRoleTestServer(t)
+	h := srv.Routes()
+
+	// Seed the flag shape buildBootstrapUsers stamps: a --slack-user-map
+	// entry on an existing (bootstrap) row carries both identities.
+	seed := []state.User{{GitHubLogin: "carol", Role: state.UserRoleReadOnly, SlackUserID: "U0CAR0L01"}}
+	if err := users.UpsertBootstrapUsers(context.Background(), seed); err != nil {
+		t.Fatal(err)
+	}
+	carol, err := users.LookupByGitHub(context.Background(), "carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if carol.SlackUserID != "U0CAR0L01" || carol.SlackLinkSource != state.SlackLinkSourceFlag {
+		t.Fatalf("flag-seeded carol = %+v, want slack id with flag provenance", carol)
+	}
+
+	// Runtime unlink via the admin API: 200, and the re-seed must not
+	// re-apply the flag id.
+	if rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+carol.ID, "alice", `{"slack_user_id":""}`); rec.Code != http.StatusOK {
+		t.Fatalf("slack unlink status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if err := users.UpsertBootstrapUsers(context.Background(), seed); err != nil {
+		t.Fatal(err)
+	}
+	after, err := users.GetUser(context.Background(), carol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.SlackUserID != "" || after.SlackLinkSource != state.SlackLinkSourceRuntime {
+		t.Fatalf("restart re-seed clobbered the runtime unlink: %+v", after)
+	}
+
+	// A runtime re-link to a different id also survives the re-seed.
+	if rec := doAdminUsers(t, h, http.MethodPatch, "/api/admin/users/"+carol.ID, "alice", `{"slack_user_id":"U0RELINK1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("slack re-link status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if err := users.UpsertBootstrapUsers(context.Background(), seed); err != nil {
+		t.Fatal(err)
+	}
+	if relinked, err := users.GetUser(context.Background(), carol.ID); err != nil || relinked.SlackUserID != "U0RELINK1" {
+		t.Fatalf("restart re-seed clobbered the runtime re-link: %+v (%v)", relinked, err)
+	}
+
+	// An invited user's Slack id is runtime-sourced from creation.
+	if rec := doAdminUsers(t, h, http.MethodPost, "/api/admin/users", "alice", `{"github_login":"erin","slack_user_id":"U0ER1N001"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("POST invited user status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	erin, err := users.LookupByGitHub(context.Background(), "erin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if erin.SlackLinkSource != state.SlackLinkSourceRuntime {
+		t.Fatalf("invited user slack provenance = %q, want runtime", erin.SlackLinkSource)
+	}
+	srv.WaitProvisions()
+}

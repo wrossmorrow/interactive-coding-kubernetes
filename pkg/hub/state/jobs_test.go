@@ -96,8 +96,8 @@ func TestJobMigrationIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 17 {
-		t.Fatalf("embedded migration count = %d, want 17", len(migrations))
+	if len(migrations) != 18 {
+		t.Fatalf("embedded migration count = %d, want 18", len(migrations))
 	}
 	m := migrations[12]
 	if m.version != 13 || m.name != "013_jobs.sql" {
