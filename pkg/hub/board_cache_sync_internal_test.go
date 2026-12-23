@@ -1342,6 +1342,24 @@ func TestDecodePREnvelopeShapes(t *testing.T) {
 	if _, ok := decodePREnvelope([]byte(`"not-an-envelope"`)); ok {
 		t.Fatal("non-object payload must report no decodable envelope")
 	}
+
+	// An unreadable NON-files section (reviews here, #908) must decode with
+	// siblings recovered and be reported in the failed map like files, so
+	// the write-through preservation is not files-specific.
+	env, ok, failed := decodePREnvelopeDetailed([]byte(`{"pull":{"number":4,"head_sha":"s4"},` +
+		`"reviews":42,"notified":{"ready":true}}`))
+	if !ok || env.Pull == nil || env.Pull.Number != 4 {
+		t.Fatalf("unreadable reviews section must recover the pull: ok=%v pull=%+v", ok, env.Pull)
+	}
+	if len(env.Reviews) != 0 {
+		t.Fatalf("unreadable reviews section must decode empty, got %+v", env.Reviews)
+	}
+	if !env.Notified.Ready {
+		t.Fatalf("unreadable reviews section must not cost the watermark: %+v", env.Notified)
+	}
+	if raw, bad := failed["reviews"]; !bad || string(raw) != "42" {
+		t.Fatalf("unreadable non-files section not reported for preservation: bad=%v raw=%s", bad, raw)
+	}
 }
 
 // TestDecodePREnvelopeSectionAllOrNothing pins the #906 review fix: a
@@ -1647,5 +1665,213 @@ func TestUpsertPRCacheLocalFilesOverrideStored(t *testing.T) {
 	}
 	if len(env.Files) != 1 || env.Files[0].Filename != "fresh.go" {
 		t.Fatalf("fresh files section lost from stored row: %+v", env.Files)
+	}
+}
+
+// unreadableNonFilesRow is a PRCacheRecord.Data envelope whose reviews
+// section was written by a peer in a shape this binary cannot decode (#908:
+// the drift class generalizes beyond files). The per-section decode
+// recovers every other section (including the parseable files section) and
+// reports reviews as failed; a files-less write-through must preserve the
+// unreadable section verbatim.
+const unreadableNonFilesRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"reviews":42,` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true,` +
+	`"notified":{"opened":true,"merged":true}}`
+
+// unreadableNonFilesNoMarkRow is unreadableNonFilesRow without the notified
+// section (zero watermark), for exercising the plain rec-return write path.
+const unreadableNonFilesNoMarkRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merge_commit_sha":"deadbeef","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"files":[{"filename":"a.go","additions":1,"deletions":0}],` +
+	`"reviews":42,` +
+	`"checks":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}],` +
+	`"runs":[{"status":"completed","conclusion":"success",` +
+	`"created_at":"2026-01-02T03:04:05Z","name":"ci","path":".github/workflows/ci.yml"}],` +
+	`"runs_known":true}`
+
+// TestUpsertPRCacheUnreadableNonFilesSectionPreserved pins issue #908: the
+// write-through section preservation is no longer files-specific. A stored
+// row carrying an unreadable NON-files section (reviews here) must survive
+// a write-through on which this replica holds nothing of its own — on BOTH
+// the mergedEnv re-marshal path (stored watermark ahead of ours) and the
+// plain rec path (both marks zero) — re-emitted verbatim, while the
+// recovered sibling sections (pull, files, checks, runs, runs_known) land
+// in the written row alongside it.
+func TestUpsertPRCacheUnreadableNonFilesSectionPreserved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name         string
+		row          string
+		wantNotified bool
+	}{
+		// Stored notified {opened,merged} ahead of this replica's zero mark
+		// -> the mergedEnv re-marshal path.
+		{name: "unreadable reviews, mergedEnv path", row: unreadableNonFilesRow, wantNotified: true},
+		// Stored and local watermarks both zero -> the plain rec path.
+		{name: "unreadable reviews, plain rec path", row: unreadableNonFilesNoMarkRow},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryBoardCacheStore()
+			w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+
+			// Seed the shared row directly, as a peer replica would have;
+			// this replica has NOT applied it and holds no local state.
+			if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+				return state.PRCacheRecord{
+					Repo: "o/r", Forge: boardCacheForge, Number: 52,
+					Data: []byte(tc.row),
+				}
+			}); err != nil {
+				t.Fatalf("seed store row: %v", err)
+			}
+
+			if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+				t.Fatalf("upsertPRCacheErr: %v", err)
+			}
+
+			snap, err := store.LoadBoardCache(ctx)
+			if err != nil {
+				t.Fatalf("load board cache: %v", err)
+			}
+			var data []byte
+			for _, r := range snap.PRs {
+				if r.Repo == "o/r" && r.Number == 52 {
+					data = r.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("no PR row for o/r#52 in store")
+			}
+			env, ok, failed := decodePREnvelopeDetailed(data)
+			if !ok {
+				t.Fatal("written row does not decode as an envelope")
+			}
+			raw, bad := failed["reviews"]
+			if !bad || string(raw) != "42" {
+				t.Fatalf("unreadable non-files section not re-emitted verbatim: bad=%v raw=%s", bad, raw)
+			}
+			if _, bad := failed["files"]; bad {
+				t.Fatalf("sibling files section unexpectedly unreadable: %v", failed)
+			}
+			if env.Pull == nil || env.Pull.HeadSHA != "abc123" {
+				t.Fatalf("pull payload lost from written row: %+v", env.Pull)
+			}
+			if len(env.Files) != 1 || env.Files[0].Filename != "a.go" {
+				t.Fatalf("stored parseable files section not carried: %+v", env.Files)
+			}
+			if len(env.Checks) != 1 || env.Checks[0].Name != "ci" {
+				t.Fatalf("stored checks section not carried: %+v", env.Checks)
+			}
+			if len(env.Runs) != 1 || !env.RunsKnown {
+				t.Fatalf("stored runs/runs_known sections not carried: runs=%+v known=%v", env.Runs, env.RunsKnown)
+			}
+			if tc.wantNotified && (!env.Notified.Opened || !env.Notified.Merged) {
+				t.Fatalf("stored notified watermark not carried: %+v", env.Notified)
+			}
+		})
+	}
+}
+
+// unreadableNotifiedRow is a PRCacheRecord.Data envelope whose notified
+// section carries a shape this binary cannot decode (a bad last_review_id
+// type): the mark is unreadable-but-present, and a zero-mark local write-
+// through must not erase it (the #908 watermark class: dropping it would
+// risk re-notifying lifecycle events for a terminal merged PR that is never
+// re-polled).
+const unreadableNotifiedRow = `{"pull":{"number":52,"title":"T","state":"open",` +
+	`"head_sha":"abc123","merged":true,` +
+	`"merged_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"},` +
+	`"notified":{"opened":true,"last_review_id":"x"}}`
+
+// TestUpsertPRCacheUnreadableNotifiedPreserved pins the #908 watermark
+// class: a stored notified section this binary cannot parse is preserved
+// verbatim on a files-less write-through when the local mark is zero,
+// instead of being silently replaced by a zero envelope that would re-open
+// lifecycle re-notification. A local mark that is NOT zero wins per section
+// (the unreadable stored bytes cannot be merged into it).
+func TestUpsertPRCacheUnreadableNotifiedPreserved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Zero local mark: the stored raw mark must survive.
+	store := state.NewMemoryBoardCacheStore()
+	w := NewTaskWatcher(nil, nil, 0, WithBoardCache(store))
+	if err := store.UpdatePR(ctx, "o/r", 52, func(*state.PRCacheRecord) state.PRCacheRecord {
+		return state.PRCacheRecord{
+			Repo: "o/r", Forge: boardCacheForge, Number: 52,
+			Data: []byte(unreadableNotifiedRow),
+		}
+	}); err != nil {
+		t.Fatalf("seed store row: %v", err)
+	}
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("upsertPRCacheErr: %v", err)
+	}
+	snap, err := store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	var data []byte
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			data = r.Data
+		}
+	}
+	if data == nil {
+		t.Fatal("no PR row for o/r#52 in store")
+	}
+	env, ok, failed := decodePREnvelopeDetailed(data)
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	raw, bad := failed["notified"]
+	if !bad || string(raw) != `{"opened":true,"last_review_id":"x"}` {
+		t.Fatalf("unreadable notified section not re-emitted verbatim: bad=%v raw=%s", bad, raw)
+	}
+	if env.Notified != (prNotifyMark{}) {
+		t.Fatalf("unreadable notified section must decode to the zero mark, got %+v", env.Notified)
+	}
+	if env.Pull == nil || env.Pull.HeadSHA != "abc123" {
+		t.Fatalf("pull payload lost from written row: %+v", env.Pull)
+	}
+
+	// Non-zero local mark: local parsed data wins per section; the
+	// unreadable stored mark is dropped in favor of the mergeable local one.
+	w.mu.Lock()
+	w.prNotified["o/r#52"] = prNotifyMark{Opened: true}
+	w.mu.Unlock()
+	if err := w.upsertPRCacheErr(ctx, "o/r", 52); err != nil {
+		t.Fatalf("second upsertPRCacheErr: %v", err)
+	}
+	snap, err = store.LoadBoardCache(ctx)
+	if err != nil {
+		t.Fatalf("load board cache: %v", err)
+	}
+	data = nil
+	for _, r := range snap.PRs {
+		if r.Repo == "o/r" && r.Number == 52 {
+			data = r.Data
+		}
+	}
+	env, ok, failed = decodePREnvelopeDetailed(data)
+	if !ok {
+		t.Fatal("written row does not decode as an envelope")
+	}
+	if _, bad := failed["notified"]; bad {
+		t.Fatalf("local mark must win over the unreadable stored mark: %v", failed)
+	}
+	if !env.Notified.Opened {
+		t.Fatalf("local notified mark not persisted: %+v", env.Notified)
 	}
 }
