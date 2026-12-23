@@ -1440,11 +1440,25 @@ document.addEventListener("mousedown", (e) => {
   if (e.target.closest(".tb-menu-btn") || e.target.closest(".tb-menu")) return;
   closeTbMenu();
 });
+// Activating the other items opens their panel/modal (#tb-egress/#tb-events)
+// or toggles the theme (#tb-theme) via handlers owned by egress.js/
+// k8sevents.js/app.js; close the dropdown after their handler runs so the
+// menu never lingers open (hidden=false) behind #modal-backdrop (both
+// z-index 30) and Escape does not need a second press (#880 review).
+// #tb-settings already closes itself in its own onclick.
+for (const id of ["#tb-egress", "#tb-events", "#tb-theme"]) {
+  const item = $(id);
+  if (item) item.addEventListener("click", () => closeTbMenu());
+}
 
 // The trigger dot mirrors the egress/K8s-warning signals without touching
 // egress.js/k8sevents.js: boot() wraps their paint entry points so every
 // repaint (boot fetch, SSE refresh, modal poll) recomputes the dot from the
-// chips' own hidden/has-pending/has-warnings state.
+// chips' own hidden/has-pending/has-warnings state. hookUtilityChipPaints()
+// then repaints once immediately: k8sevents.js fires its boot check at its
+// own eval time (script 3 of 12), so a fetch resolving before boot() installs
+// the wrappers would otherwise leave the dot stale until some later wrapped
+// paint happens — which may never come in a browser (#880 review).
 function updateTbMenuDot() {
   const dot = $("#tb-menu-dot");
   const egress = $("#tb-egress");
@@ -1465,6 +1479,9 @@ function hookUtilityChipPaints() {
       globalThis[name] = wrapped;
     }
   }
+  // Sync the dot with the chips' current state now, not only on the next
+  // wrapped repaint, so the initial state is always reflected.
+  updateTbMenuDot();
 }
 
 // Collapse/expand the session sidebar (sessions view only); the state

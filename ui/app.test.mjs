@@ -1641,6 +1641,46 @@ test("pending egress and K8s warning counts surface on the trigger dot and menu 
   assert.equal(warnEnv.element("#tb-events").classList.contains("has-warnings"), true, "warning tone on the menu item");
 });
 
+test("hookUtilityChipPaints resyncs the trigger dot once at install time", async () => {
+  const env = await bootApp({ egressGrants: { enabled: true, grants: [] }, k8sEventsResponse: keEnabled([keWarn()]) });
+  await waitFor(() => env.element("#tb-menu-dot").hidden === false, { what: "K8s warnings arm the dot" });
+  // #880 review: a k8s repaint that commits before boot() installs the wrappers
+  // never re-arms the dot on its own (the poll loop only runs while a surface
+  // is open). Re-running the install must resync the dot from the chips' state
+  // even when no wrapped paint runs.
+  env.element("#tb-menu-dot").hidden = true;
+  vm.runInContext("hookUtilityChipPaints()", env.context);
+  assert.equal(env.element("#tb-menu-dot").hidden, false, "install-time repaint re-arms the dot");
+  // And the other direction: with the warning cleared, the install disarms it.
+  env.element("#tb-events").classList.remove("has-warnings");
+  env.element("#tb-menu-dot").hidden = false;
+  vm.runInContext("hookUtilityChipPaints()", env.context);
+  assert.equal(env.element("#tb-menu-dot").hidden, true, "install-time repaint disarms the dot");
+});
+
+test("tb-menu closes when activating the egress/events/theme items", async () => {
+  const env = await bootApp({ egressGrants: { enabled: true, grants: [] }, k8sEventsResponse: keEnabled([]) });
+  // #tb-theme toggles the palette AND closes the dropdown in one click.
+  env.element("#tb-menu-btn").click();
+  assert.equal(env.element("#tb-menu").hidden, false, "menu open");
+  env.element("#tb-theme").click();
+  assert.equal(env.element("#tb-menu").hidden, true, "#tb-theme closes the menu");
+  assert.equal(env.element("#tb-menu-btn").getAttribute("aria-expanded"), "false");
+  assert.equal(env.document.documentElement.getAttribute("data-theme"), "light", "theme toggle still applies");
+  // #tb-egress opens the panel; the menu must not linger behind the backdrop.
+  env.element("#tb-menu-btn").click();
+  env.element("#tb-egress").click();
+  await drainMicrotasks();
+  assert.equal(env.element("#egress-modal").hidden, false, "egress panel opened");
+  assert.equal(env.element("#tb-menu").hidden, true, "#tb-egress closes the menu");
+  // #tb-events likewise.
+  env.element("#tb-menu-btn").click();
+  env.element("#tb-events").click();
+  assert.equal(env.element("#k8s-events-modal").hidden, false, "events modal opened");
+  assert.equal(env.element("#egress-modal").hidden, true, "shared backdrop switched to the events modal");
+  assert.equal(env.element("#tb-menu").hidden, true, "#tb-events closes the menu");
+});
+
 test("Escape with an extension dialog open leaves it alone and does not abort", async () => {
   const env = await bootApp();
   env.fireSessionEvent({ type: "agent_start" });
