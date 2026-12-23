@@ -625,14 +625,23 @@ auth:
 #     platform default of 500m/2Gi. The defaults are applied by the
 #     template (hasKey-guarded) so operators can override the full map or
 #     render no resources block at all with oauth2Proxy.resources={}.
+#   - TLS/SSE hardening flags (issue #861) are rendered unconditionally:
+#     --reverse-proxy + --pass-host-header (the Deployment sits behind a
+#     TLS-terminating Envoy Gateway), --flush-interval=100ms so the hub's
+#     SSE stream (/api/events) is not buffered by the proxy's 1s default
+#     flush, plus explicit --cookie-httponly/--cookie-samesite=lax and
+#     --skip-provider-button (single-provider GitHub front end).
 # Point your ingress/gateway at the session-hub-oauth2-proxy Service (:4180),
 # not the hub Service.
 oauth2Proxy:
   enabled: false
   image:
     repository: quay.io/oauth2-proxy/oauth2-proxy
-    # Pin a version; empty uses the chart default tag.
+    # Pin a version; empty uses the chart default tag (v7.8.1).
     tag: ""
+  # Extra oauth2-proxy flags appended verbatim after the chart-computed
+  # args (issue #861) — layer operator flags without forking the template.
+  extraArgs: []
   # Name of an existing Secret with keys client-id, client-secret,
   # cookie-secret. REQUIRED when enabled (render fails otherwise).
   existingSecret: ""
@@ -653,6 +662,12 @@ oauth2Proxy:
   #   limits:
   #     cpu: 250m
   #     memory: 256Mi
+
+# (Issue #861 pairing with top-level publicUrl: when publicUrl is set, the
+# render adds --redirect-url=<publicUrl>/oauth2/callback and, for an
+# https:// origin only, --cookie-secure=true; http or empty publicUrl
+# leaves the Secure-cookie default. The GitHub OAuth App's Authorization
+# callback URL must include <publicUrl>/oauth2/callback exactly.)
 
 # Unified user onboarding list (issue #852): one entry per person replaces
 # hand-editing four independent flat fields across three shapes. Each entry
