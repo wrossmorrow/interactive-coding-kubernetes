@@ -3181,6 +3181,8 @@ networkPolicy:
 // oauth2Proxy.resources={} renders no resources block at all.
 func TestOauth2ProxyResources(t *testing.T) {
 	base := `
+auth:
+  mode: proxy-headers
 oauth2Proxy:
   enabled: true
   existingSecret: oauth2-creds
@@ -3385,6 +3387,8 @@ publicUrl: https://agents.example.com/
 	// scheme), so the secure-cookie check must be case-insensitive; the
 	// redirect-url keeps the operator's spelling.
 	out = renderChartValues(t, `
+auth:
+  mode: proxy-headers
 oauth2Proxy:
   enabled: true
   existingSecret: creds
