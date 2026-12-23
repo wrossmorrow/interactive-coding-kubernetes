@@ -1890,6 +1890,249 @@ func TestRootSummaryRawKeyGuardedBucketSurvivesStaleReroot(t *testing.T) {
 	}
 }
 
+// TestRootSummarySolveSideEventsAfterStaleRerootReachLiveRoot: a
+// stale-thread re-root in deliver() is followed SOLELY by solve-side
+// events (solve_started, pr_merged — no planner-side event re-canonicalizes
+// the session). Those events return the bullet's recorded owner directly
+// (no canonicalRootKey), so the re-root source must migrate the in-memory
+// bucket alongside the ThreadStore rows: otherwise updateRoot keeps
+// pushing to the dead (ch, ts), hits errStaleThread, and marks the DEAD
+// bucket rendered, stranding the freshly re-rooted root without a summary
+// (review on #894). The stub also rejects chat.update at the dead ts
+// (message_not_found), so a zombie push can never masquerade as success.
+func TestRootSummarySolveSideEventsAfterStaleRerootReachLiveRoot(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	var mu sync.Mutex
+	var paths []string
+	var bodies []map[string]any
+	arrived := make(chan struct{}, 128)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		mu.Lock()
+		paths = append(paths, req.URL.Path)
+		bodies = append(bodies, parsed)
+		mu.Unlock()
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, hasTS := parsed["thread_ts"]
+		switch {
+		case req.URL.Path == rootChatUpdatePath:
+			if ts, _ := parsed["ts"].(string); ts == tsAt(1) {
+				// The dead root is gone: a chat.update to it never succeeds.
+				_, _ = w.Write([]byte(`{"ok":false,"error":"message_not_found"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"` + tsAt(2) + `"}`))
+		case hasTS:
+			// The stored thread_ts is stale: reject the threaded post.
+			_, _ = w.Write([]byte(`{"ok":false,"error":"msg_ts"}`))
+		default:
+			// The re-root's fresh top-level post lands at tsAt(2).
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"` + tsAt(2) + `"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(context.Background(), "pl-1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	// needs-attention only: solve_started / pr_merged run root-summary
+	// maintenance only (no alert delivery); the session_updated is the
+	// re-root trigger.
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "needs-attention", func(c *Config) { c.ThreadStore = threads })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.Start(ctx)
+
+	textOf := func(m map[string]any) string { s, _ := m["text"].(string); return s }
+	waitUpdate := func(what string, match func(i int, path string, body map[string]any) bool) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			mu.Lock()
+			found := false
+			for i := range paths {
+				if match(i, paths[i], bodies[i]) {
+					found = true
+					break
+				}
+			}
+			mu.Unlock()
+			if found {
+				return
+			}
+			select {
+			case <-arrived:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	isUpdateAtTS := func(path string, body map[string]any, want string) bool {
+		return path == rootChatUpdatePath && body["ts"] == want
+	}
+
+	// Seed the canonical bucket under the original root: the doomed
+	// chat.update at tsAt(1) is the pre-re-root push.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "pl-1",
+		Payload: issueCreatedPayload(5, "Fifth", "pl-1", false, false)})
+	waitUpdate("the seeded bullet's chat.update", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(1)) && strings.Contains(textOf(body), "#5>")
+	})
+
+	// Stale-thread re-root: the threaded alert post is rejected, the fresh
+	// top-level root lands at tsAt(2), and the re-root source must migrate
+	// the bucket AND push the summary onto the live root immediately.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "session_updated", SessionID: "pl-1",
+		Payload: sessionUpdatedPayload(t, "pl-1", "needs-attention")})
+	waitUpdate("the re-rooted root's immediate summary push", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(2)) && strings.Contains(textOf(body), "#5>")
+	})
+
+	// Solve-side events only: solve_started flips the bullet to the solving
+	// emoji and pr_merged to done — both on the LIVE re-rooted ts.
+	mustPublish(t, ctx, evtLog, events.Event{Type: "solve_started", Repo: "o/r",
+		Payload: solveStartedPayload(5, "sv-1")})
+	waitUpdate("solve_started's summary push", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(2)) && strings.Contains(textOf(body), emojiSolving)
+	})
+	mustPublish(t, ctx, evtLog, events.Event{Type: "pr_merged", Repo: "o/r",
+		Payload: prHeadPayload(9, "merged", "bot/issue-5")})
+	waitUpdate("pr_merged's summary push", func(i int, path string, body map[string]any) bool {
+		return isUpdateAtTS(path, body, tsAt(2)) && strings.Contains(textOf(body), emojiDone)
+	})
+
+	// No zombie push: after the first chat.update to the live root, no
+	// chat.update may ever target the dead ts again.
+	mu.Lock()
+	liveIdx := -1
+	for i := range paths {
+		if isUpdateAtTS(paths[i], bodies[i], tsAt(2)) {
+			liveIdx = i
+			break
+		}
+	}
+	for i := liveIdx + 1; i < len(paths); i++ {
+		if isUpdateAtTS(paths[i], bodies[i], tsAt(1)) {
+			mu.Unlock()
+			t.Fatalf("chat.update to the dead ts %q after the re-root: %v", tsAt(1), bodies[i])
+		}
+	}
+	mu.Unlock()
+	// The bucket lives under the live canonical key only.
+	if got, _ := n.summaries.render(threadRootKey("C1", tsAt(1))); got != "" {
+		t.Errorf("dead-ts bucket must be empty after the re-root, holds %q", got)
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(2)) {
+		t.Errorf("keys = %v, want the single re-rooted canonical key", keys)
+	}
+}
+
+// TestRootSummaryStaleCanonicalChatUpdateRehomesOnce: the
+// belt-and-suspenders guard in updateRoot's errStaleThread branch (review
+// on #894) for a thread row re-Put by a writer OUTSIDE deliver's
+// stale-thread recovery. A solve-side event returns the dead canonical key
+// as the bullet owner; the chat.update to it is rejected as stale, but the
+// session's ThreadStore row now resolves to a fresh live root — updateRoot
+// must fold the bucket onto that key and retry the push exactly once,
+// instead of stranding the summary on the dead root.
+func TestRootSummaryStaleCanonicalChatUpdateRehomesOnce(t *testing.T) {
+	evtLog := events.NewMemoryEventLog(64)
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		mu.Lock()
+		bodies = append(bodies, parsed)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == rootChatUpdatePath {
+			if ts, _ := parsed["ts"].(string); ts == tsAt(1) {
+				// The original root is gone; only the re-homed live root
+				// accepts a chat.update.
+				_, _ = w.Write([]byte(`{"ok":false,"error":"message_not_found"}`))
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"1700000000.000100"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	threads := newMemoryThreadStore(DefaultThreadTTL, time.Now)
+	if err := threads.Put(context.Background(), "s1", "C1", tsAt(1), ""); err != nil {
+		t.Fatal(err)
+	}
+	// No Start(): drive applyRootEvent/updateRoot directly (the sibling
+	// guard test's style) so the external re-Put lands deterministically
+	// between the seed push and the solve-side event.
+	n := newBotTestNotifier(t, evtLog, srv.URL+"/api/", "", func(c *Config) { c.ThreadStore = threads })
+	ctx := context.Background()
+
+	// Seed the canonical bucket under the original root and push it: the
+	// chat.update at tsAt(1) is rejected stale, but the row still resolves
+	// there, so the guard correctly does NOT rehome — the body is marked
+	// rendered on the dead bucket.
+	key := n.applyRootEvent(ctx, events.Event{Type: "issue_created", Repo: "o/r", SessionID: "s1",
+		Payload: issueCreatedPayload(5, "Fifth", "s1", false, false)})
+	if key != threadRootKey("C1", tsAt(1)) {
+		t.Fatalf("applyRootEvent key = %q, want the canonical dead key", key)
+	}
+	n.updateRoot(ctx, key)
+	mu.Lock()
+	if len(bodies) != 1 || bodies[0]["ts"] != tsAt(1) {
+		mu.Unlock()
+		t.Fatalf("seed push bodies = %v, want a single chat.update at %q", bodies, tsAt(1))
+	}
+	mu.Unlock()
+
+	// An external writer (outside deliver's stale-thread recovery) re-Puts
+	// the thread row onto a fresh root.
+	if err := threads.Put(ctx, "s1", "C1", tsAt(9), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// A solve-side event returns the dead canonical key as the owner: the
+	// chat.update to tsAt(1) is rejected stale, and the guard must fold and
+	// retry exactly once onto tsAt(9) — bounded, no loop.
+	solveKey := n.applyRootEvent(ctx, events.Event{Type: "solve_started", Repo: "o/r",
+		Payload: solveStartedPayload(5, "sv-1")})
+	if solveKey != key {
+		t.Fatalf("solve_started owner = %q, want the dead canonical key %q", solveKey, key)
+	}
+	n.updateRoot(ctx, solveKey)
+
+	mu.Lock()
+	retries := 0
+	var retryText string
+	for _, b := range bodies {
+		if ts, _ := b["ts"].(string); ts == tsAt(9) {
+			retries++
+			retryText, _ = b["text"].(string)
+		}
+	}
+	mu.Unlock()
+	if retries != 1 {
+		t.Fatalf("rehome retry count = %d, want exactly 1 (bounded, no loop)", retries)
+	}
+	if !strings.Contains(retryText, emojiSolving) || !strings.Contains(retryText, "#5>") {
+		t.Fatalf("rehome retry body = %q, want the solving bullet", retryText)
+	}
+	if got, _ := n.summaries.render(threadRootKey("C1", tsAt(1))); got != "" {
+		t.Errorf("dead-ts bucket must fold away, holds %q", got)
+	}
+	if keys := n.summaries.keysWithBullets(); len(keys) != 1 || keys[0] != threadRootKey("C1", tsAt(9)) {
+		t.Errorf("keys = %v, want the single re-homed canonical key", keys)
+	}
+}
+
 // TestRootSummaryRejectsThreadShapedSessionID: POST /api/board/issues
 // accepts an arbitrary client-supplied session_id (only TrimSpace-
 // validated; unknown sessions pass through under enforceAuthz), so an

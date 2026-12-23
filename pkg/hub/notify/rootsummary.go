@@ -533,6 +533,28 @@ func (s *rootSummary) recordCanonical(sessionID, key string) (prev string, drift
 	return prev, drifted
 }
 
+// canonicalSessions returns the session ids whose last recorded canonical
+// key is key (issue #894 review): the re-root source's root-summary
+// migration re-homes the registrations still pointing at the dead key, and
+// updateRoot's errStaleThread guard uses it to find sessions that can
+// resolve the dead canonical key to a live root. Returns nil for an empty
+// key; the scan is bounded like the rest of the tracker and only runs on
+// the (rare) re-root / stale-canonical paths.
+func (s *rootSummary) canonicalSessions(key string) []string {
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var sids []string
+	for sid, k := range s.canonical {
+		if k == key {
+			sids = append(sids, sid)
+		}
+	}
+	return sids
+}
+
 // evictOldest drops the oldest tracked planner session and its bullet
 // index entries. Caller holds s.mu.
 func (s *rootSummary) evictOldest() {
@@ -861,13 +883,58 @@ func (n *Notifier) listRecentRootEvents(ctx context.Context, typ string) ([]even
 	return n.eventLog.List(ctx, events.EventFilter{Type: typ, Newest: true, Limit: rootReplayEventLimit})
 }
 
+// rootUpdateBody assembles the chat.update request body for one root
+// summary push (link unfurling disabled, issue #540), shared by the initial
+// push and updateRoot's bounded stale-canonical retry (issue #894 review)
+// so both attempts send the identical shape.
+func rootUpdateBody(ch, ts, text string) map[string]any {
+	return map[string]any{
+		"channel":      ch,
+		"ts":           ts,
+		"text":         text,
+		"unfurl_links": false,
+	}
+}
+
+// rehomeDeadCanonical is updateRoot's bounded stale-canonical-key recovery
+// (issue #894 review, belt-and-suspenders): deliver's stale-thread recovery
+// migrates the root-summary bucket at the re-root source, so a canonical
+// (thread:) key can only die here when a writer OUTSIDE deliver re-Put the
+// session's thread row (tests, an external tool, another hub replica).
+// When a session recorded against the dead key now resolves in ThreadStore
+// to a different live root, the dead bucket is folded onto that session's
+// live canonical key (foldCanonicalBucket re-records the registration, so
+// later folds follow the live row) and the first such candidate key is
+// returned for a single retry. Returns "" when no recorded session resolves
+// elsewhere — the root is truly gone and the caller falls back to marking
+// the body rendered. At most one candidate per call: no fold loop.
+func (n *Notifier) rehomeDeadCanonical(ctx context.Context, key string) (newKey, ch, ts string) {
+	if _, _, ok := splitThreadRootKey(key); !ok {
+		return "", "", ""
+	}
+	for _, sid := range n.summaries.canonicalSessions(key) {
+		liveCh, liveTS, _, liveOK, err := n.threads.Lookup(ctx, sid)
+		if err != nil || !liveOK || liveTS == "" {
+			continue
+		}
+		if candidate := threadRootKey(liveCh, liveTS); candidate != key {
+			n.foldCanonicalBucket(sid, candidate)
+			if newKey == "" {
+				newKey, ch, ts = candidate, liveCh, liveTS
+			}
+		}
+	}
+	return newKey, ch, ts
+}
+
 // updateRoot pushes the current summary body of one planner session to its
 // /plan root via chat.update (issue #574): it skips silently when the body
 // did not change (chat.update is not a per-event broadcast), when the
 // session has no thread mapping (no /plan root exists), and when Slack
-// rejects the stored ts as stale (the root is gone; the body is still
-// recorded as rendered so a vanished root stops re-attempting a doomed
-// update on every later event).
+// rejects the stored ts as stale (the root is gone; after one bounded
+// rehome-and-retry for an externally re-homed canonical key, the body is
+// still recorded as rendered so a vanished root stops re-attempting a
+// doomed update on every later event).
 func (n *Notifier) updateRoot(ctx context.Context, key string) {
 	text, changed := n.summaries.render(key)
 	if !changed {
@@ -907,22 +974,36 @@ func (n *Notifier) updateRoot(ctx context.Context, key string) {
 		}
 	}
 	// Disable link unfurling (issue #540), like post.
-	body, err := json.Marshal(map[string]any{
-		"channel":      ch,
-		"ts":           ts,
-		"text":         text,
-		"unfurl_links": false,
-	})
+	body, err := json.Marshal(rootUpdateBody(ch, ts, text))
 	if err != nil {
 		n.logRootErr("root summary marshal", err)
 		return
 	}
 	if err := n.chatUpdate(ctx, body); err != nil {
 		if errors.Is(err, errStaleThread) {
-			// The root is gone; record the body as rendered so a vanished
-			// root stops re-attempting a doomed chat.update on every later
-			// event (a new bullet still changes the body and retries once).
-			n.summaries.markRendered(key, text)
+			// Belt-and-suspenders (issue #894 review): the re-root source
+			// (deliver) migrates the bucket itself, so this canonical key
+			// can only die here when a writer OUTSIDE deliver re-Put the
+			// session's thread row. When a session recorded against the
+			// dead key now resolves to a different live root, fold the
+			// bucket onto it and retry the push exactly once (bounded —
+			// no loop); otherwise the body is recorded as rendered so a
+			// vanished root stops re-attempting a doomed chat.update on
+			// every later event (a new bullet still changes the body and
+			// retries once).
+			if retryKey, retryCh, retryTS := n.rehomeDeadCanonical(ctx, key); retryKey != "" {
+				if newText, changed := n.summaries.render(retryKey); changed {
+					key, ch, ts, text = retryKey, retryCh, retryTS, newText
+					if body, err = json.Marshal(rootUpdateBody(ch, ts, text)); err == nil {
+						err = n.chatUpdate(ctx, body)
+					}
+				}
+			}
+			if err == nil || errors.Is(err, errStaleThread) {
+				n.summaries.markRendered(key, text)
+				return
+			}
+			n.logRootErr("chat.update", err)
 			return
 		}
 		n.logRootErr("chat.update", err)

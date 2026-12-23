@@ -1574,6 +1574,21 @@ func (n *Notifier) deliver(ctx context.Context, ev events.Event, f fields, key s
 					// siblings' and issue:/pr: alias rows still point at the
 					// dead thread — migrate them onto the fresh root now.
 					n.migrateThreadSiblings(ctx, deadThreadCh, deadThreadTS, res.Channel, res.TS)
+					// Migrate the in-memory root-summary bucket alongside the
+					// ThreadStore rows (review on #894): solve_started,
+					// pr_merged, and solve-side session_updated return the
+					// bullet's recorded owner directly (no canonicalRootKey),
+					// so a bucket left under the dead (ch, ts) would keep
+					// chat.update'ing the dead root and stranding the
+					// re-rooted root without a summary.
+					n.migrateRootSummary(deadThreadCh, deadThreadTS, res.Channel, res.TS)
+					if n.botToken != "" && res.Channel != "" && res.TS != "" {
+						// Push the summary onto the freshly re-rooted root
+						// immediately: no planner-side event may ever follow
+						// (only solve-side events), and mergeKey's rendered
+						// reset only re-renders on the NEXT event.
+						n.updateRoot(ctx, threadRootKey(res.Channel, res.TS))
+					}
 				}
 				n.mirrorIssueThread(ctx, ev, f, res.Channel, res.TS, creator)
 			} else {
@@ -1789,6 +1804,32 @@ func (n *Notifier) logThreadErr(what string, err error) {
 	if !n.threadErrLogged {
 		n.threadErrLogged = true
 		log.Printf("notify: %s failed (continuing unthreaded): %v", what, err)
+	}
+}
+
+// migrateRootSummary folds the in-memory root-summary bucket accumulated
+// under the (channel, thread_ts) a stale-thread re-root just abandoned onto
+// the fresh root's canonical bucket key, and re-homes the canonical
+// registrations still pointing at the dead key (review on #894): the
+// ThreadStore migration (migrateThreadSiblings/recordThread) only covers
+// the persisted rows — solve_started, pr_merged, and solve-side
+// session_updated return the bullet's recorded owner directly (no
+// canonicalRootKey), so without this fold updateRoot would keep pushing to
+// the dead (ch, ts), hit errStaleThread, and markRendered the dead bucket,
+// leaving the re-rooted root without a summary whenever only solve-side
+// events follow a re-root. mergeKey resets the bucket's rendered body, so
+// the caller's follow-up updateRoot (or the next event) re-pushes. No-op on
+// empty or unchanged coordinates (mirrors migrateThreadSiblings' guard).
+func (n *Notifier) migrateRootSummary(deadChannel, deadTS, channel, ts string) {
+	if deadChannel == "" || deadTS == "" || channel == "" || ts == "" || (deadChannel == channel && deadTS == ts) {
+		return
+	}
+	oldKey, newKey := threadRootKey(deadChannel, deadTS), threadRootKey(channel, ts)
+	n.summaries.mergeKey(oldKey, newKey)
+	// Re-home the session registrations so a later fold (canonicalRootKey /
+	// rehomeDeadCanonical) sees prev == newKey instead of the dead key.
+	for _, sid := range n.summaries.canonicalSessions(oldKey) {
+		n.summaries.recordCanonical(sid, newKey)
 	}
 }
 
