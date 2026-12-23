@@ -1489,9 +1489,10 @@ function hookUtilityChipPaints() {
       wrapped.__tbMenuHooked = true;
       globalThis[name] = wrapped;
     } catch (err) {
-      // Reassignment can throw for a non-writable property, a getter/setter-
-      // less accessor binding, or a future lexical (const/let) scoping of the
-      // paint globals — surface that instead of silently shipping the dot dead.
+      // Reassignment throws in strict mode for a non-writable data property
+      // or an accessor property without a setter — surface that instead of
+      // silently shipping the dot dead. (const/let lexical scoping lands in
+      // the earlier typeof check above, not this catch block.)
       console.warn(`hookUtilityChipPaints: failed to wrap globalThis.${name}: ${err}`);
     }
   }
