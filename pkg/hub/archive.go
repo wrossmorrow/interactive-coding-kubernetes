@@ -106,31 +106,39 @@ var errLateActiveClosed = errors.New("session is already closed; ignoring late a
 
 // agentrunnerArchiveMetadata mirrors agentrunner/pkg/review.SessionArchiveMetadata.
 type agentrunnerArchiveMetadata struct {
-	SessionID       string                    `json:"session_id"`
-	SessionKind     string                    `json:"session_kind"`
-	SessionName     string                    `json:"session_name"`
-	Repo            string                    `json:"repo,omitempty"`
-	PRNumber        int                       `json:"pr_number,omitempty"`
-	IssueNumber     int                       `json:"issue_number,omitempty"`
-	RunID           string                    `json:"run_id,omitempty"`
-	RunAttempt      int                       `json:"run_attempt,omitempty"`
-	HeadSHA         string                    `json:"head_sha,omitempty"`
-	BaseRef         string                    `json:"base_ref,omitempty"`
-	Tag             string                    `json:"tag,omitempty"`
-	Provider        string                    `json:"provider,omitempty"`
-	Model           string                    `json:"model,omitempty"`
-	Mode            string                    `json:"mode,omitempty"`
-	Output          string                    `json:"output,omitempty"`
-	Verdict         string                    `json:"verdict,omitempty"`
-	Findings        int                       `json:"findings"`
-	Turns           int                       `json:"turns"`
-	EndReason       string                    `json:"end_reason"`
-	Error           string                    `json:"error,omitempty"`
-	ExitCode        int                       `json:"exit_code,omitempty"`
-	Status          string                    `json:"status,omitempty"`
-	StartedAt       time.Time                 `json:"started_at"`
-	EndedAt         time.Time                 `json:"ended_at"`
-	Stats           map[string]any            `json:"stats,omitempty"`
+	SessionID   string         `json:"session_id"`
+	SessionKind string         `json:"session_kind"`
+	SessionName string         `json:"session_name"`
+	Repo        string         `json:"repo,omitempty"`
+	PRNumber    int            `json:"pr_number,omitempty"`
+	IssueNumber int            `json:"issue_number,omitempty"`
+	RunID       string         `json:"run_id,omitempty"`
+	RunAttempt  int            `json:"run_attempt,omitempty"`
+	HeadSHA     string         `json:"head_sha,omitempty"`
+	BaseRef     string         `json:"base_ref,omitempty"`
+	Tag         string         `json:"tag,omitempty"`
+	Provider    string         `json:"provider,omitempty"`
+	Model       string         `json:"model,omitempty"`
+	Mode        string         `json:"mode,omitempty"`
+	Output      string         `json:"output,omitempty"`
+	Verdict     string         `json:"verdict,omitempty"`
+	Findings    int            `json:"findings"`
+	Turns       int            `json:"turns"`
+	EndReason   string         `json:"end_reason"`
+	Error       string         `json:"error,omitempty"`
+	ExitCode    int            `json:"exit_code,omitempty"`
+	Status      string         `json:"status,omitempty"`
+	StartedAt   time.Time      `json:"started_at"`
+	EndedAt     time.Time      `json:"ended_at"`
+	Stats       map[string]any `json:"stats,omitempty"`
+	// PodGeneration is decoded solely so the fresh-path drop below (issue
+	// #939) is explicit and testable: the current agentrunner archive schema
+	// carries no pod_generation field (json.Unmarshal silently drops unknown
+	// keys), but a sink-crafted or future payload value must never seed the
+	// hub-owned generation stamp — the fresh path (existing == nil) drops it
+	// unconditionally and updates overwrite it from the stored record, so
+	// only the hub's spawn/rejoin stamp ever owns the value.
+	PodGeneration   int64                     `json:"pod_generation,omitempty"`
 	WipPatchBaseSHA string                    `json:"wip_patch_base_sha,omitempty"`
 	ResourceSummary *sessions.ResourceSummary `json:"resource_summary,omitempty"`
 	// PodRequests optionally carries the sandbox pod's total resource
@@ -307,6 +315,10 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		Tokens:        sessions.TokensFromStats(in.Stats),
 		ToolCalls:     sessions.ToolCallsFromStats(in.Stats),
 		MessageCounts: sessions.MessageCountsFromStats(in.Stats),
+		// Carried from the payload only so the fresh-path drop in the Update
+		// closure below has a real value to drop (issue #939); see the field
+		// comment on agentrunnerArchiveMetadata.
+		PodGeneration: in.PodGeneration,
 	}
 	if len(patchBytes) > 0 {
 		meta.WipPatchBaseSHA = strings.TrimSpace(in.WipPatchBaseSHA)
@@ -423,7 +435,15 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// invariant for PodGeneration (issue #923): the archive payload never
 		// carries it, so an archive update must not reset the hub-stamped
 		// generation to 0 — a dropped stamp would neuter the stale-generation
-		// flush guard in handleInternalPutObject for the record.
+		// flush guard in handleInternalPutObject for the record. Issue #939
+		// makes the invariant unconditional on the fresh path as well: a
+		// first archive (existing == nil) must not seed the stamp from a
+		// payload-supplied pod_generation either — mirror the SubmittedDrafts/
+		// TaskID first-flush drops in handleInternalFlush — so only the hub's
+		// spawn/rejoin stamp ever owns the value.
+		if existing == nil {
+			meta.PodGeneration = 0
+		}
 		if existing != nil {
 			meta.PodGeneration = existing.PodGeneration
 			if meta.PodRequests == nil {

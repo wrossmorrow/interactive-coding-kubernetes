@@ -7,20 +7,38 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// PodGenerationHeader carries the daemon's hub-stamped sandbox generation
+// (SESSION_POD_GENERATION, issue #923) on object PUTs and the resume-rebase
+// POST so session-hub can fence writes that arrive late from a dead pod
+// generation (issue #939), mirroring the generation echoed on metadata
+// flushes. Sent only
+// when the store carries a positive generation; an absent header (archive
+// sink metrics uploads, legacy clients) leaves the hub's last-writer-wins
+// behavior untouched.
+const PodGenerationHeader = "X-Session-Pod-Generation"
 
 // HTTPStore implements Store for pi-sessiond by shipping objects over HTTP to
 // session-hub's /internal/sessions/{id}/objects/* and /compose endpoints using
 // a per-session scoped bearer token. Sandbox pods therefore hold zero cloud
 // storage credentials.
 type HTTPStore struct {
-	baseURL    string
-	sessionID  string
-	token      string
-	httpClient *http.Client
+	baseURL       string
+	sessionID     string
+	token         string
+	podGeneration int64
+	httpClient    *http.Client
 }
+
+// SetPodGeneration records the hub-stamped sandbox generation this daemon
+// was spawned with (SESSION_POD_GENERATION, issue #923). Object PUTs then
+// echo it via PodGenerationHeader so the hub can reject writes from a dead
+// pod generation (issue #939). 0 = do not echo (legacy behavior).
+func (h *HTTPStore) SetPodGeneration(gen int64) { h.podGeneration = gen }
 
 // NewHTTPStore returns an HTTPStore scoped to sessionID against hubBaseURL.
 func NewHTTPStore(hubBaseURL, sessionID, token string) *HTTPStore {
@@ -60,6 +78,9 @@ func (h *HTTPStore) Put(ctx context.Context, key string, data []byte, contentTyp
 	}
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	if h.podGeneration > 0 {
+		req.Header.Set(PodGenerationHeader, strconv.FormatInt(h.podGeneration, 10))
 	}
 	resp, err := h.httpClient.Do(req)
 	if err != nil {
@@ -182,6 +203,14 @@ func (h *HTTPStore) RebaseBase(ctx context.Context, key string, gzippedBase []by
 	req.Header.Set("Content-Type", PartContentType)
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	// Echo the daemon's hub-stamped generation so the hub can fence a
+	// resume-rebase from a dead pod generation the same way it fences the
+	// object-PUT path (issue #939): a stale rebase swaps compacted.jsonl.gz
+	// to a shorter base and deletes at/above-base parts the live generation
+	// wrote.
+	if h.podGeneration > 0 {
+		req.Header.Set(PodGenerationHeader, strconv.FormatInt(h.podGeneration, 10))
 	}
 	resp, err := h.httpClient.Do(req)
 	if err != nil {

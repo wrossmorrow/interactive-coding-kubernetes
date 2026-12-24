@@ -1361,3 +1361,43 @@ func TestAgentrunnerArchivePreservesPodGeneration(t *testing.T) {
 		t.Fatalf("PodGeneration after close = %d, want the stored 3", got)
 	}
 }
+
+// TestAgentrunnerArchiveFreshPathDropsPodGeneration verifies issue #939:
+// the hub-owned pod generation stamp (issue #923) is dropped
+// unconditionally on the fresh archive path (existing == nil), mirroring
+// the SubmittedDrafts/TaskID first-flush drops in handleInternalFlush — a
+// sink-supplied pod_generation on a first archive must never seed the
+// stamp. (The existing-row carry-over from #929 is covered by
+// TestAgentrunnerArchivePreservesPodGeneration.)
+func TestAgentrunnerArchiveFreshPathDropsPodGeneration(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	fresh := archiveMeta("ar-gen-fresh", "closed")
+	fresh["pod_generation"] = 99
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveMultipart(t, "sink-secret-token", fresh, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("fresh archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	data, err := store.Get(context.Background(), sessions.MetadataKey("ar-gen-fresh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.PodGeneration != 0 {
+		t.Fatalf("PodGeneration on a fresh archive = %d, want 0 (a sink-supplied pod_generation must not seed the hub-owned stamp)", m.PodGeneration)
+	}
+}

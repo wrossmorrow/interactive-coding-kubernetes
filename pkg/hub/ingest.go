@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -216,7 +217,76 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	if err := s.store.Put(r.Context(), key, body, ct); err != nil {
+	// Issue #939: extend the stale-generation fence (#923) beyond
+	// metadata.json to every other object upload (_closed, workspace.bundle,
+	// compacted.jsonl.gz, metrics.jsonl.gz, parts): a late object PUT from a
+	// dead pod generation must not overwrite the live generation's
+	// transcript/compact/workspace objects or stamp the _closed marker onto a
+	// running session. pi-sessiond echoes its SESSION_POD_GENERATION on object
+	// PUTs (sessions.PodGenerationHeader); an echoed generation strictly older
+	// than the stored one is rejected 409 (echo 0 against a stamped record is
+	// stale too — a live pod always echoes >= 1, mirroring the metadata-path
+	// echo-0 rule). An absent header (archive-sink metrics uploads, legacy
+	// clients) or a legacy record (stored generation 0) keeps today's exact
+	// last-writer-wins behavior, mirroring the existing.PodGeneration > 0
+	// gate above.
+	//
+	// The fence runs INSIDE the state layer's Update lock (mirroring
+	// handleInternalRebase): the check and the object Put are one atomic
+	// step, so a rejoin generation bump (which commits under the same lock)
+	// cannot slip between a pre-check and the write the way a lockless
+	// check-then-act would allow — a dead pod's in-flight PUT can never
+	// land after a rejoin commit and overwrite the live generation's
+	// objects. The trade-off is deliberate: holding the lock across the
+	// network store.Put serializes concurrent Updates (flushes, rebase,
+	// compose) behind object-upload latency for fenced uploads; the atomic
+	// fence is worth the serialization here. Fail-open on state load errors
+	// is preserved: when the Update load fails before the closure runs
+	// (BlobStateStore.Update short-circuits non-ErrNotFound read errors),
+	// the write falls back to an unguarded Put rather than failing the
+	// upload — the fence only tightens, a degraded state read never breaks
+	// object uploads.
+	var (
+		gen        int64
+		hasGen     bool
+		fenceStale bool
+		storedGen  int64
+	)
+	if hdr := strings.TrimSpace(r.Header.Get(sessions.PodGenerationHeader)); hdr != "" {
+		if g, perr := strconv.ParseInt(hdr, 10, 64); perr == nil {
+			gen, hasGen = g, true
+		}
+	}
+	if hasGen {
+		fnRan := false
+		var uerr error
+		_, uerr = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			fnRan = true
+			if existing != nil && existing.PodGeneration > 0 && gen < existing.PodGeneration {
+				fenceStale, storedGen = true, existing.PodGeneration
+				return nil, nil // reject: object-level write only, no metadata change
+			}
+			if err := s.store.Put(r.Context(), key, body, ct); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		})
+		if fenceStale {
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": fmt.Sprintf("stale pod generation %d (stored generation %d)", gen, storedGen)})
+			return
+		}
+		if uerr != nil && !fnRan {
+			// Fail-open fallback: the state layer failed to load before the
+			// fence ran, so put the object unguarded (today's behavior).
+			if perr := s.store.Put(r.Context(), key, body, ct); perr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": perr.Error()})
+				return
+			}
+		} else if uerr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
+			return
+		}
+	} else if err := s.store.Put(r.Context(), key, body, ct); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
@@ -572,7 +642,29 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	baseLen := int64(len(base))
+	// Issue #939: extend the stale-generation fence (#923) to the resume
+	// rebase: a late rebase from a dead pod generation (echoed generation
+	// strictly older than the stored one; echo 0 against a stamped record is
+	// stale too, mirroring the object-PUT fence) would swap compacted.jsonl.gz
+	// to the stale, shorter base and delete every stored part at/above the
+	// stale baseLen — exactly the parts the live generation wrote. The check
+	// runs INSIDE the state Update lock (mirroring composeSessionLocked), so
+	// a rejoin stamp landing after the handler started cannot slip between a
+	// pre-check and the swap. An absent header (legacy clients) or a legacy
+	// record (stored generation 0) keeps today's unfenced behavior.
+	var gen int64
+	hasGen := false
+	if hdr := strings.TrimSpace(r.Header.Get(sessions.PodGenerationHeader)); hdr != "" {
+		if g, perr := strconv.ParseInt(hdr, 10, 64); perr == nil {
+			gen, hasGen = g, true
+		}
+	}
+	var staleGen bool
 	_, uerr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if hasGen && existing != nil && existing.PodGeneration > 0 && gen < existing.PodGeneration {
+			staleGen = true
+			return nil, nil
+		}
 		if err := s.store.Put(r.Context(), sessions.CompactedKey(id), body, sessions.PartContentType); err != nil {
 			return nil, err
 		}
@@ -600,6 +692,10 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 	})
 	if uerr != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
+		return
+	}
+	if staleGen {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": fmt.Sprintf("stale pod generation %d cannot rebase the live generation", gen)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})

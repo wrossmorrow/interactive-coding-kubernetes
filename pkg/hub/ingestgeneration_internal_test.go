@@ -1,13 +1,20 @@
 package hub
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
-	"net/http/httptest"
 )
 
 // TestStaleGenerationFlushSkipsSettleAfterRejoin covers issue #923: after a
@@ -421,5 +428,524 @@ func TestMergeHubMetadataPreservesPodGeneration(t *testing.T) {
 	mergeHubMetadata(incoming, existing, false)
 	if incoming.PodGeneration != 3 {
 		t.Fatalf("PodGeneration = %d, want the stored 3 (hub-owned echo)", incoming.PodGeneration)
+	}
+}
+
+// putObjectGen PUTs an object on the internal object route with an optional
+// X-Session-Pod-Generation echo header (empty gen = no header) and returns
+// the response status code and body.
+func putObjectGen(t *testing.T, url, id, rel string, body []byte, tok, gen string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, url+"/internal/sessions/"+id+"/objects/"+rel, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if gen != "" {
+		req.Header.Set(sessions.PodGenerationHeader, gen)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// TestStaleGenerationObjectUploadRejectedAfterRejoin covers issue #939: the
+// stale-generation fence (#923) extends beyond metadata.json to every other
+// object upload. After a rejoin stamps a fresh generation, an object PUT
+// whose echoed generation is strictly older than the stored one (including
+// echo 0, mirroring the metadata-path echo-0 rule) is rejected 409 and
+// never lands — a dead pod cannot overwrite the live generation's
+// transcript/compact/workspace objects or stamp _closed onto the running
+// session. Current-generation and header-less (legacy/sink) writes are
+// unaffected.
+func TestStaleGenerationObjectUploadRejectedAfterRejoin(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A live record post-rejoin: active with an open interval, generation 2.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-obj",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	// Mark the session running so the REST view's status normalization
+	// (normalizeSessionStatus) does not downgrade the live record's active
+	// status to paused for an "unmanaged" session.
+	sp.mu.Lock()
+	sp.running["sess-gen-obj"] = true
+	sp.mu.Unlock()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-obj"
+	tok := srv.tokens.Issue(id)
+	gz, err := sessions.GzipBytes([]byte("{}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stale := []struct {
+		rel  string
+		body []byte
+	}{
+		{"_closed", []byte("{}")},
+		{"workspace.bundle", []byte("bundle-bytes")},
+		{"compacted.jsonl.gz", gz},
+		{"metrics.jsonl.gz", gz},
+		{"parts/part-000000000001.jsonl.gz", gz},
+	}
+	for _, tc := range stale {
+		// Dead-generation echo (generation 1) is rejected.
+		if code, _ := putObjectGen(t, ts.URL, id, tc.rel, tc.body, tok, "1"); code != http.StatusConflict {
+			t.Fatalf("PUT %s with generation 1 = %d, want 409", tc.rel, code)
+		}
+		// Echo 0 against a stamped record is stale too (mirror the
+		// metadata-path echo-0 rule).
+		if code, _ := putObjectGen(t, ts.URL, id, tc.rel, tc.body, tok, "0"); code != http.StatusConflict {
+			t.Fatalf("PUT %s with generation 0 = %d, want 409", tc.rel, code)
+		}
+		if _, gerr := store.Get(context.Background(), "sessions/"+id+"/"+tc.rel); !errors.Is(gerr, sessions.ErrNotFound) {
+			t.Fatalf("PUT %s from the dead generation landed in the store: %v", tc.rel, gerr)
+		}
+	}
+
+	// The live record is untouched: still active with the open interval.
+	m := getSessionMeta(t, ts.URL, id)
+	if m.Status != sessions.StatusActive || m.ResumedAt == "" {
+		t.Fatalf("stale object PUTs disturbed the live record: status=%q ResumedAt=%q", m.Status, m.ResumedAt)
+	}
+
+	// Current-generation writes succeed and land.
+	if code, _ := putObjectGen(t, ts.URL, id, "_closed", []byte("{}"), tok, "2"); code != http.StatusOK {
+		t.Fatalf("PUT _closed with generation 2 = %d, want 200", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+id+"/_closed"); gerr != nil {
+		t.Fatalf("current-generation _closed write did not land: %v", gerr)
+	}
+	if code, _ := putObjectGen(t, ts.URL, id, "metrics.jsonl.gz", gz, tok, "2"); code != http.StatusOK {
+		t.Fatalf("PUT metrics.jsonl.gz with generation 2 = %d, want 200", code)
+	}
+
+	// A header-less write (archive-sink metrics uploads, legacy clients)
+	// keeps today's last-writer-wins behavior.
+	if code, _ := putObjectGen(t, ts.URL, id, "workspace.bundle", []byte("legacy-bytes"), tok, ""); code != http.StatusOK {
+		t.Fatalf("PUT workspace.bundle without a generation header = %d, want 200", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+id+"/workspace.bundle"); gerr != nil {
+		t.Fatalf("header-less workspace.bundle write did not land: %v", gerr)
+	}
+}
+
+// TestLegacyGenerationObjectUploadsUnfenced verifies backward compatibility
+// for issue #939: records with no stored generation (legacy rows, or no
+// record at all) keep today's exact object-write behavior even when the
+// daemon echoes a generation.
+func TestLegacyGenerationObjectUploadsUnfenced(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-gen-legacy-obj",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-legacy-obj"
+	tok := srv.tokens.Issue(id)
+	if code, _ := putObjectGen(t, ts.URL, id, "_closed", []byte("{}"), tok, "1"); code != http.StatusOK {
+		t.Fatalf("legacy-row PUT _closed = %d, want 200 (stored generation 0 keeps last-writer-wins)", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+id+"/_closed"); gerr != nil {
+		t.Fatalf("legacy-row _closed write did not land: %v", gerr)
+	}
+	if code, _ := putObjectGen(t, ts.URL, id, "workspace.bundle", []byte("bytes"), tok, "9"); code != http.StatusOK {
+		t.Fatalf("legacy-row PUT workspace.bundle = %d, want 200", code)
+	}
+
+	// No stored record at all: same unfenced behavior.
+	const nid = "sess-gen-norecord"
+	ntok := srv.tokens.Issue(nid)
+	if code, _ := putObjectGen(t, ts.URL, nid, "_closed", []byte("{}"), ntok, "5"); code != http.StatusOK {
+		t.Fatalf("no-record PUT _closed = %d, want 200", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+nid+"/_closed"); gerr != nil {
+		t.Fatalf("no-record _closed write did not land: %v", gerr)
+	}
+}
+
+// postRebaseGen POSTs the resume-rebase endpoint with an optional
+// X-Session-Pod-Generation echo header (empty gen = no header) and returns
+// the response status code and body.
+func postRebaseGen(t *testing.T, url, id string, body []byte, tok, gen string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url+"/internal/sessions/"+id+"/rebase", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if gen != "" {
+		req.Header.Set(sessions.PodGenerationHeader, gen)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// TestStaleGenerationRebaseRejectedAfterRejoin covers the issue #939 review
+// follow-up: the stale-generation fence (#923) must also cover the
+// resume-rebase write path, which is strictly more destructive than the
+// object-PUT path it fences — a late rebase from a dead pod generation swaps
+// compacted.jsonl.gz to the stale (shorter) base and deletes every stored
+// part with offset >= the stale baseLen, i.e. exactly the parts the live
+// generation wrote. After a rejoin stamps a fresh generation, a rebase whose
+// echoed generation is strictly older than the stored one (including echo 0,
+// mirroring the object-PUT rule) is rejected 409 and changes nothing.
+// Current-generation and header-less (legacy) rebases are unaffected.
+func TestStaleGenerationRebaseRejectedAfterRejoin(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// A live record post-rejoin: active with an open interval, generation 2.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-rebase",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	// Mark the session running so the REST view's status normalization
+	// (normalizeSessionStatus) does not downgrade the live record's active
+	// status to paused for an "unmanaged" session.
+	sp.mu.Lock()
+	sp.running["sess-gen-rebase"] = true
+	sp.mu.Unlock()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-rebase"
+	tok := srv.tokens.Issue(id)
+
+	// Seed the live compacted base and two live parts (offsets 5 and 10).
+	liveBase := []byte("live base line\n")
+	liveBaseGz, err := sessions.GzipBytes(liveBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, sessions.CompactedKey(id), liveBaseGz, sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int64{5, 10} {
+		gz, gerr := sessions.GzipBytes([]byte("live part line\n"))
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if err := store.Put(ctx, sessions.PartKey(id, off), gz, sessions.PartContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A stale rebase base ("s", 1 decompressed byte): applying it would swap
+	// the base AND delete both live parts (offsets >= 1).
+	staleGz, err := sessions.GzipBytes([]byte("s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dead-generation echo (generation 1) is rejected and changes nothing.
+	if code, _ := postRebaseGen(t, ts.URL, id, staleGz, tok, "1"); code != http.StatusConflict {
+		t.Fatalf("rebase with generation 1 = %d, want 409", code)
+	}
+	// Echo 0 against a stamped record is stale too (mirror the object-PUT
+	// and metadata-path echo-0 rules).
+	if code, _ := postRebaseGen(t, ts.URL, id, staleGz, tok, "0"); code != http.StatusConflict {
+		t.Fatalf("rebase with generation 0 = %d, want 409", code)
+	}
+	gotBase, gerr := store.Get(ctx, sessions.CompactedKey(id))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if !bytes.Equal(gotBase, liveBaseGz) {
+		t.Fatalf("compacted.jsonl.gz changed under a stale rebase; want the live base preserved")
+	}
+	keys, lerr := store.List(ctx, sessions.PartsPrefix(id))
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("stored parts = %v, want the 2 live parts preserved under stale rebases", keys)
+	}
+
+	// Current-generation rebase succeeds and applies.
+	if code, body := postRebaseGen(t, ts.URL, id, staleGz, tok, "2"); code != http.StatusOK {
+		t.Fatalf("rebase with generation 2 = %d (%s), want 200", code, body)
+	}
+	gotBase, gerr = store.Get(ctx, sessions.CompactedKey(id))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if bytes.Equal(gotBase, liveBaseGz) {
+		t.Fatal("compacted.jsonl.gz unchanged after the current-generation rebase")
+	}
+	keys, lerr = store.List(ctx, sessions.PartsPrefix(id))
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("stored parts = %v, want the at/above-base parts deleted by the rebase", keys)
+	}
+}
+
+// TestLegacyGenerationRebaseUnfenced verifies backward compatibility for
+// issue #939: records with no stored generation (legacy rows) keep the
+// unfenced rebase behavior even when the daemon echoes a generation.
+func TestLegacyGenerationRebaseUnfenced(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-gen-legacy-rebase",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		// No stored generation: legacy row.
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-legacy-rebase"
+	tok := srv.tokens.Issue(id)
+	gz, err := sessions.GzipBytes([]byte("legacy base\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := postRebaseGen(t, ts.URL, id, gz, tok, "1"); code != http.StatusOK {
+		t.Fatalf("legacy-row rebase = %d (%s), want 200 (stored generation 0 keeps the unfenced path)", code, body)
+	}
+	if _, gerr := store.Get(ctx, sessions.CompactedKey(id)); gerr != nil {
+		t.Fatalf("legacy-row rebase base did not land: %v", gerr)
+	}
+}
+
+// blockingPutStore wraps a sessions.Store and blocks the first Put of
+// blockKey until release is closed, signaling entry via entered. It lets a
+// test hold an in-flight object PUT (and the state-layer lock the fenced
+// object-PUT path runs under) open while it attempts a concurrent write.
+type blockingPutStore struct {
+	sessions.Store
+	blockKey string
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (b *blockingPutStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if key == b.blockKey {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return b.Store.Put(ctx, key, data, contentType)
+}
+
+// TestObjectPutFenceSerializesWithRejoinBump covers the issue #939 review
+// follow-up: the object-PUT stale-generation fence must be atomic with the
+// object write, not a lockless check-then-act. A fenced PUT that has passed
+// the fence check and holds the state-layer Update lock (writing its object)
+// must block a concurrent rejoin generation bump — the bump commits under the
+// same lock, so it cannot land mid-write the way a pre-check + later Put
+// would allow. A lockless fence would let the bump commit while the object
+// write is still in flight.
+func TestObjectPutFenceSerializesWithRejoinBump(t *testing.T) {
+	t.Parallel()
+	base, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "sess-gen-race"
+	const rel = "parts/part-000000000001.jsonl.gz"
+	gated := &blockingPutStore{
+		Store:    base,
+		blockKey: "sessions/" + id + "/" + rel,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	seedMeta(t, base, sessions.Metadata{
+		SessionID:     id,
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: gated, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	tok := srv.tokens.Issue(id)
+	gz, err := sessions.GzipBytes([]byte("{}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Always release the blocked write on cleanup so a failed assertion
+	// cannot wedge the in-flight request (and ts.Close) behind it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gated.release) }) }
+	defer release()
+
+	putDone := make(chan int, 1)
+	go func() {
+		code, _ := putObjectGen(t, ts.URL, id, rel, gz, tok, "2")
+		putDone <- code
+	}()
+
+	// Wait until the fenced PUT is blocked inside its object write (the
+	// check already passed and the state-layer lock is held).
+	select {
+	case <-gated.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fenced PUT never reached its object write")
+	}
+
+	// A rejoin generation bump now: it must wait for the in-flight fenced
+	// write to finish, not commit behind it.
+	bumpDone := make(chan error, 1)
+	go func() {
+		_, err := srv.state.Update(context.Background(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			existing.PodGeneration = 3
+			return existing, nil
+		})
+		bumpDone <- err
+	}()
+	select {
+	case err := <-bumpDone:
+		t.Fatalf("rejoin bump committed while the fenced object Put was in flight (%v); the fence is not atomic with the write", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Release the in-flight write; the PUT succeeds and the bump then
+	// commits on top of it.
+	release()
+	if code := <-putDone; code != http.StatusOK {
+		t.Fatalf("fenced PUT at the current generation = %d, want 200", code)
+	}
+	if err := <-bumpDone; err != nil {
+		t.Fatalf("rejoin bump after the fenced write: %v", err)
+	}
+}
+
+// failingUpdateStateStore simulates a state layer whose Update load fails
+// before the closure runs (mirroring BlobStateStore.Update short-circuiting
+// on a non-ErrNotFound read error).
+type failingUpdateStateStore struct {
+	state.SessionStateStore
+	err   error
+	calls int
+}
+
+func (f *failingUpdateStateStore) Update(_ context.Context, _ string, _ func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	f.calls++
+	return nil, f.err
+}
+
+// TestObjectPutFenceFailsOpenOnStateLoadError covers the issue #939 review
+// follow-up's semantic decision: the atomic (Update-lock) fence keeps the
+// pre-lock fence's fail-open contract. When the state layer fails to load the
+// record, the closure never runs and the object write falls back to an
+// unguarded Put instead of failing the upload — the fence only tightens when
+// the state layer is healthy.
+func TestObjectPutFenceFailsOpenOnStateLoadError(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "sess-gen-loadfail"
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     id,
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	fs := &failingUpdateStateStore{SessionStateStore: srv.state, err: errors.New("state load down")}
+	srv.state = fs
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	tok := srv.tokens.Issue(id)
+	ctx := context.Background()
+
+	// Current generation: the fence cannot run (state load fails), so the
+	// unguarded fallback lands the object.
+	if code, _ := putObjectGen(t, ts.URL, id, "_closed", []byte("{}"), tok, "2"); code != http.StatusOK {
+		t.Fatalf("fenced PUT with a failing state layer = %d, want 200 (fail-open)", code)
+	}
+	if _, gerr := store.Get(ctx, "sessions/"+id+"/_closed"); gerr != nil {
+		t.Fatalf("fail-open _closed write did not land: %v", gerr)
+	}
+	// A stale generation also fails open: without a readable state layer the
+	// hub cannot tell stale from live, and the fence only tightens.
+	if code, _ := putObjectGen(t, ts.URL, id, "workspace.bundle", []byte("bytes"), tok, "1"); code != http.StatusOK {
+		t.Fatalf("stale-gen PUT with a failing state layer = %d, want 200 (fail-open)", code)
+	}
+	if _, gerr := store.Get(ctx, "sessions/"+id+"/workspace.bundle"); gerr != nil {
+		t.Fatalf("fail-open workspace.bundle write did not land: %v", gerr)
+	}
+	if fs.calls == 0 {
+		t.Fatal("failing Update was never consulted; the fence did not run")
+	}
+
+	// The record itself is untouched by object writes (the fence closure
+	// makes no metadata change, even on the fail-open path).
+	data, gerr := store.Get(ctx, sessions.MetadataKey(id))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.PodGeneration != 2 || m.Status != sessions.StatusActive {
+		t.Fatalf("object PUTs disturbed the record: generation=%d status=%q", m.PodGeneration, m.Status)
 	}
 }
