@@ -1054,7 +1054,10 @@ func TestReleaseWatchStalePreCutDeploymentRecordDoesNotSettle(t *testing.T) {
 // ANY tag must not settle the watch on its own when the repo is
 // deploy-tracking (a second release, or a chart/container deploy of another
 // tag, landed in the window): without a post-cut record for THIS tag the
-// watch holds the settle and reaches the timeout instead.
+// watch holds the settle and reaches the timeout instead. A tagged no-op
+// row (skipped/neutral) or a tagged stale_queued reaper row likewise cannot
+// supply the tag-scoped evidence for an untagged positive (issue #946 — see
+// TestReleaseWatchTaggedNoOpDoesNotCrossCorroborate).
 func TestReleaseWatchOtherTagDeploymentDoesNotSettleUntaggedLedger(t *testing.T) {
 	t.Parallel()
 	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
@@ -1440,6 +1443,233 @@ func TestReleaseWatchDecideNoOpWeighting(t *testing.T) {
 	for _, c := range []string{"", "cancelled", "success", "failure", "timed_out", "stale_queued"} {
 		if jobConclusionIsNoOp(c) {
 			t.Errorf("jobConclusionIsNoOp(%q) = true, want false", c)
+		}
+	}
+}
+
+// TestReleaseWatchTaggedNoOpDoesNotCrossCorroborate pins the #946 settle
+// rule: for a deploy-tracking repo the positive observation must itself be
+// tag-attributable — a tagged skipped no-op (the #927 corroboration shape)
+// plus an untagged post-cut succeeded row (the #934 positive shape) is
+// corroboration and positive evidence from DIFFERENT cuts and must not
+// settle; the watch lands TIMEOUT instead.
+func TestReleaseWatchTaggedNoOpDoesNotCrossCorroborate(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	// Tagged skipped no-op: the tag-scoped evidence under the old counting.
+	seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, "skipped", releaseWatchCut().Add(time.Second), releaseWatchTag)
+	// Untagged post-cut succeeded row: the positive under the old rule.
+	seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+	// Deploy-tracking: the repo posts a deployment record — for another tag.
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         "v9.9.9",
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	p := daemon.lastPrompt()
+	if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeSettled)) {
+		t.Fatalf("a tagged no-op plus an untagged success from a different cut must not settle:\n%s", p)
+	}
+	if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeFailed)) {
+		t.Fatalf("a skipped no-op must not fast-fail:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeTimeout)) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchStaleQueuedReaperRowIsNonObservation pins the #946
+// stale_queued rule: the reaper's provisional cancellation (issue #831) is
+// not an observation of the run — it never fast-fails (a phantom queued row
+// the reaper reclaimed must not deliver FAILED as if a release artifact had
+// been cancelled), never counts as the positive observation, and never
+// supplies tag-scoped corroboration — while genuinely cancelled artifact
+// rows keep the FAILED fast-fail and the marker still ages out (terminal,
+// counts toward the quiet window) beside a real positive observation.
+func TestReleaseWatchStaleQueuedReaperRowIsNonObservation(t *testing.T) {
+	t.Run("stale_queued alone is neither failure nor positive evidence", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+		seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, state.JobConclusionStaleQueued, releaseWatchCut().Add(time.Second), releaseWatchTag)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want exactly 1 TIMEOUT (only the budget can deliver)", n)
+		}
+		p := daemon.lastPrompt()
+		if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeFailed)) {
+			t.Fatalf("a stale_queued reaper row must not fast-fail:\n%s", p)
+		}
+		if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeSettled)) {
+			t.Fatalf("a stale_queued reaper row is not a positive observation:\n%s", p)
+		}
+		if !strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeTimeout)) {
+			t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+		}
+	})
+
+	t.Run("tagged stale_queued does not corroborate an untagged success", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+		// Tagged reaper cancellation: under the old counting this supplied
+		// the tag-scoped evidence an untagged success lacked.
+		seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, state.JobConclusionStaleQueued, releaseWatchCut().Add(time.Second), releaseWatchTag)
+		seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+		seedDeploymentRecords(t, srv, DeploymentRecord{
+			Repo:        releaseWatchRepo,
+			Tag:         "v9.9.9",
+			Environment: "production",
+			Status:      DeploymentStatusVerified,
+			UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+		})
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want exactly 1", n)
+		}
+		p := daemon.lastPrompt()
+		if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeSettled)) {
+			t.Fatalf("a stale_queued reaper row must not supply the tag-scoped corroboration or the positive observation:\n%s", p)
+		}
+		if !strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeTimeout)) {
+			t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+		}
+	})
+
+	t.Run("genuinely cancelled artifact row still fast-fails", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+		srv.releaseWatchTiming = releaseWatchTiming{
+			grace:   time.Hour,
+			quiet:   time.Hour,
+			timeout: time.Hour,
+			poll:    time.Millisecond,
+		}
+		// A cancelled row carrying a non-marker, non-no-op conclusion (the
+		// concurrency-supersession / operator re-push shape) is genuinely
+		// cancelled artifact work and keeps the FAILED fast-fail.
+		seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, "cancelled", releaseWatchCut().Add(time.Second), releaseWatchTag)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want 1 (a genuinely cancelled row must fast-fail past grace)", n)
+		}
+		if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeFailed) {
+			t.Fatalf("fast-fail prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeFailed, p)
+		}
+	})
+
+	t.Run("stale_queued ages out beside a real positive observation", func(t *testing.T) {
+		t.Parallel()
+		srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+		// Ledger-only repo (no deployment records): the marker stays terminal
+		// and counts toward the quiet window, and the watch settles on the
+		// succeeded row as before.
+		seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, state.JobConclusionStaleQueued, releaseWatchCut().Add(time.Second), releaseWatchTag)
+		seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+		armReleaseWatchForCut(t, srv)
+		waitReleaseWatches(t, srv)
+
+		if n := daemon.promptCount(); n != 1 {
+			t.Fatalf("daemon prompts = %d, want exactly 1 on settle", n)
+		}
+		p := daemon.lastPrompt()
+		if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeFailed)) {
+			t.Fatalf("a stale_queued reaper row must not fast-fail a healthy cut:\n%s", p)
+		}
+		if !strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeSettled)) {
+			t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
+		}
+	})
+}
+
+// TestReleaseWatchDecideTagScopedPositive pins the #946 settle rule in the
+// pure verdict step: for a deploy-tracking repo the positive observation must
+// itself be tag-attributable — tag-scoped corroboration or a tag-scoped no-op
+// row cannot settle alongside an untagged positive from a different cut —
+// while the ledger-only fallback (no deployment records) is unchanged.
+func TestReleaseWatchDecideTagScopedPositive(t *testing.T) {
+	t.Parallel()
+	cut := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := &releaseWatch{
+		repo:  releaseWatchRepo,
+		tag:   releaseWatchTag,
+		cutAt: cut,
+		timing: releaseWatchTiming{
+			grace:   10 * time.Second,
+			quiet:   10 * time.Second,
+			timeout: time.Minute,
+			poll:    time.Millisecond,
+		},
+	}
+	at := func(d time.Duration) time.Time { return cut.Add(d) }
+	tagScopedSucceeded := releaseWatchObservation{Label: "release/containers.yml=succeeded", Terminal: true, TagScoped: true, UpdatedAt: at(5 * time.Second)}
+	untaggedSucceeded := releaseWatchObservation{Label: "release/containers.yml=succeeded", Terminal: true, UpdatedAt: at(5 * time.Second)}
+	tagScopedNoOp := releaseWatchObservation{Label: "release/lint.yml=cancelled", Terminal: true, NoOp: true, TagScoped: true, UpdatedAt: at(5 * time.Second)}
+	// Deploy-tracking with tag-scoped corroboration (TagRecords) on the table.
+	deployTracking := releaseWatchScope{RepoRecords: 1, TagRecords: 1}
+
+	// An untagged positive never settles a deploy-tracking repo, even past
+	// grace and quiet with the settle corroborated.
+	if d := releaseWatchDecide(w, []releaseWatchObservation{untaggedSucceeded}, deployTracking, at(16*time.Second)); d.Done {
+		t.Fatalf("decide(untagged positive, deploy-tracking) = %+v, want no verdict", d)
+	}
+	// ...nor does a tag-scoped NO-OP row supply the evidence: corroboration
+	// and positive from different cuts never cross-settle.
+	if d := releaseWatchDecide(w, []releaseWatchObservation{tagScopedNoOp, untaggedSucceeded}, deployTracking, at(16*time.Second)); d.Done {
+		t.Fatalf("decide(tagged no-op + untagged positive) = %+v, want no verdict", d)
+	}
+	// The tag-scoped positive settles.
+	if d := releaseWatchDecide(w, []releaseWatchObservation{tagScopedNoOp, tagScopedSucceeded}, deployTracking, at(16*time.Second)); d.Outcome != releaseWatchOutcomeSettled || !d.Done {
+		t.Fatalf("decide(tag-scoped positive) = %+v, want SETTLED", d)
+	}
+	// The ledger-only fallback is unchanged: an untagged positive with a
+	// no-op row settles (issue #934 behavior preserved).
+	if d := releaseWatchDecide(w, []releaseWatchObservation{tagScopedNoOp, untaggedSucceeded}, releaseWatchScope{}, at(16*time.Second)); d.Outcome != releaseWatchOutcomeSettled || !d.Done {
+		t.Fatalf("decide(ledger-only, untagged positive) = %+v, want SETTLED", d)
+	}
+}
+
+// TestJobRowIsNonObservation pins the row-vocabulary test behind both
+// non-observation weightings (issues #934, #946): only CANCELLED rows carrying
+// the gated no-op conclusions or the stale_queued reaper marker are non-
+// observations; every other conclusion (and every other status) is an
+// observation of the run.
+func TestJobRowIsNonObservation(t *testing.T) {
+	t.Parallel()
+	for _, c := range []string{"skipped", " Skipped ", "NEUTRAL", "neutral", state.JobConclusionStaleQueued, " stale_queued "} {
+		if !jobRowIsNonObservation(state.JobStatusCancelled, c) {
+			t.Errorf("jobRowIsNonObservation(cancelled, %q) = false, want true", c)
+		}
+	}
+	for _, c := range []string{"", "cancelled", "success", "failure", "timed_out", "action_required"} {
+		if jobRowIsNonObservation(state.JobStatusCancelled, c) {
+			t.Errorf("jobRowIsNonObservation(cancelled, %q) = true, want false", c)
+		}
+	}
+	// The marker/vocabulary weight only on cancelled rows: a stale_queued or
+	// skipped conclusion on any other status is not a reaper/no-op artifact.
+	for _, st := range []state.JobStatus{state.JobStatusQueued, state.JobStatusRunning, state.JobStatusSucceeded, state.JobStatusFailed} {
+		for _, c := range []string{"skipped", "neutral", state.JobConclusionStaleQueued} {
+			if jobRowIsNonObservation(st, c) {
+				t.Errorf("jobRowIsNonObservation(%s, %q) = true, want false", st, c)
+			}
 		}
 	}
 }

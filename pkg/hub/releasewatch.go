@@ -23,9 +23,14 @@ package hub
 //     conclusion of an incidental workflow (lint, scorecard, pages) never
 //     did any work and is recorded as a no-op observation — it is NOT
 //     fast-fail evidence, but it is terminal and still counts toward the
-//     quiet window; a cancelled row carrying any other conclusion (a
-//     superseded concurrency run, an operator re-push) is treated as
-//     cancelled artifact work and still fast-fails.
+//     quiet window; the stale-queued reaper's provisional cancellation
+//     (`stale_queued` conclusion, issue #831) is likewise not an
+//     observation of the run and is weighted the same way (issue #946:
+//     a phantom queued row the reaper reclaimed must never deliver FAILED
+//     as if a release artifact had been cancelled); a cancelled row
+//     carrying any other conclusion (a superseded concurrency run, an
+//     operator re-push) is treated as cancelled artifact work and still
+//     fast-fails.
 //   - settled: at least one release/deploy observation, all terminal, at
 //     least one positive observation (a succeeded job or a non-failed
 //     terminal deployment record — a skipped/neutral no-op row alone is no
@@ -39,7 +44,14 @@ package hub
 //     dispatch cuts) or git ref (ExternalRef.Ref) equals it (issues #927,
 //     #933) — so
 //     a second release in the same repo (or a deploy of another tag) cannot
-//     supply the observation that settles this tag's watch; a zero-workflow
+//     supply the observation that settles this tag's watch; and the
+//     positive observation must itself be tag-attributable for such a
+//     deploy-tracking repo (issue #946), so a tagged skipped no-op cannot
+//     corroborate an untagged post-cut success from a different cut — the
+//     ledger's tag-scoped count (releaseWatchScope.TagJobRows) likewise
+//     excludes non-observation rows (skipped/neutral no-ops and stale_queued
+//     reaper cancellations) so they can never supply the tag-scoped evidence
+//     alone; a zero-workflow
 //     miss still lands TIMEOUT. A repo that posts no deployment records at
 //     all has no tag-scoped corroboration demanded, so its settles fall
 //     back to the ledger-only rule — the documented v1 limitation;
@@ -151,16 +163,24 @@ func (t releaseWatchTiming) withDefaults() releaseWatchTiming {
 // releaseWatchObservation is one hub-side fact about the cut: a ledger job
 // row or a deployment record. terminal reports that the fact will not change
 // any more, failed reports a hard failure (a failed job, a genuinely
-// cancelled job, or a failed/rolled-back deployment record), and noOp marks a
-// cancelled row whose conclusion is the gated no-op vocabulary ("skipped" /
-// "neutral", issue #934): it never did any work, so it is neither fast-fail
-// evidence nor positive artifact evidence — but it is terminal and counts
-// toward the quiet window.
+// cancelled job, or a failed/rolled-back deployment record), noOp marks a
+// cancelled ledger row that is NOT an observation of the run's outcome — the
+// gated no-op vocabulary ("skipped" / "neutral", issue #934) or the
+// stale-queued reaper's provisional cancellation ("stale_queued", issue
+// #946): it never did (or was never observed doing) any work, so it is
+// neither fast-fail evidence nor positive artifact evidence — but it is
+// terminal and counts toward the quiet window — and tagScoped marks the
+// observation as attributable to the watched tag (a ledger row whose
+// jobRowTag equals it, or a deployment record for it): under issue #946 the
+// positive observation that settles a deploy-tracking repo's watch must
+// itself be tag-scoped, so evidence from two different cuts can never
+// corroborate each other.
 type releaseWatchObservation struct {
 	Label     string
 	Terminal  bool
 	Failed    bool
 	NoOp      bool
+	TagScoped bool
 	UpdatedAt time.Time
 }
 
@@ -187,6 +207,10 @@ type releaseWatch struct {
 //     for rows written before that field, its git ref (ExternalRef.Ref).
 //     The scan's own created_at >= cutAt cutoff keeps a pre-cut row for a
 //     re-cut tag out of the count: it is not evidence about this cut.
+//     Non-observation rows (skipped/neutral no-ops, stale_queued reaper
+//     cancellations — issue #946) are excluded too: they are not evidence
+//     about any run, so a tagged skipped row can never supply the tag-scoped
+//     corroboration on its own.
 //   - RepoRecords counts every deployment record the repo posts (any tag):
 //     a non-zero count means the repo is deploy-tracking, so settles demand
 //     tag-scoped corroboration (TagRecords or TagJobRows) instead of trusting
@@ -228,6 +252,15 @@ func (sc releaseWatchScope) corroboratesSettle() bool {
 	return sc.TagRecords > 0 || sc.TagJobRows > 0
 }
 
+// deployTracking reports whether the repo posts deployment records at all:
+// a deploy-tracking repo's settles demand tag-attributable evidence —
+// corroboration (corroboratesSettle) AND a positive observation that is
+// itself tag-scoped (issue #946) — while a repo that posts none keeps the
+// ledger-only fallback.
+func (sc releaseWatchScope) deployTracking() bool {
+	return sc.RepoRecords > 0
+}
+
 // releaseWatchDecision is the watcher's verdict for one poll.
 type releaseWatchDecision struct {
 	Done    bool
@@ -244,7 +277,11 @@ type releaseWatchDecision struct {
 //     the false-SETTLED guard for issue #934: a ledger whose only rows are
 //     skipped/neutral no-ops is not artifact-success evidence), nothing
 //     updated within the quiet window, and the settle corroborated by the
-//     tag-scoped sources (releaseWatchScope), the release settles;
+//     tag-scoped sources (releaseWatchScope) — and, when the repo is
+//     deploy-tracking, the positive observation itself tag-scoped (issue
+//     #946: the corroborating and the positive evidence must come from the
+//     SAME cut, so a tagged no-op cannot settle alongside an untagged
+//     post-cut success), the release settles;
 //   - past the timeout, deliver TIMEOUT (nothing terminal, an uncorroborated
 //     or all-no-op settle candidate, or a chain that keeps producing rows
 //     past the budget).
@@ -266,18 +303,26 @@ func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, scope re
 	var latest time.Time
 	terminal := true
 	positive := false
+	positiveTagScoped := false
 	for _, o := range obs {
 		if !o.Terminal {
 			terminal = false
 		}
 		if o.Terminal && !o.Failed && !o.NoOp {
 			positive = true
+			if o.TagScoped {
+				positiveTagScoped = true
+			}
 		}
 		if o.UpdatedAt.After(latest) {
 			latest = o.UpdatedAt
 		}
 	}
-	if terminal && positive && scope.corroboratesSettle() && !now.Before(latest.Add(w.timing.quiet)) {
+	// Issue #946: for a deploy-tracking repo the positive observation must
+	// be the corroborating one — a tagged skipped no-op plus an untagged
+	// post-cut success from a different cut must never settle.
+	positiveOK := !scope.deployTracking() || positiveTagScoped
+	if terminal && positive && positiveOK && scope.corroboratesSettle() && !now.Before(latest.Add(w.timing.quiet)) {
 		return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeSettled}
 	}
 	if !now.Before(w.cutAt.Add(w.timing.timeout)) {
@@ -317,6 +362,21 @@ func jobConclusionIsNoOp(c string) bool {
 		return true
 	}
 	return false
+}
+
+// jobRowIsNonObservation reports whether a ledger row is terminal-shaped but
+// NOT an observation of the run's outcome (issue #946, extending #934's
+// vocabulary test): a cancelled row carrying the gated no-op conclusion
+// vocabulary ("skipped"/"neutral" — it never did any work) or the stale-queued
+// reaper's provisional cancellation marker ("stale_queued" — its real outcome
+// was never delivered and a later lifecycle delivery may re-open the row).
+// Both weight as no-ops in the release watch: never fast-fail evidence, never
+// the positive observation, but terminal and counted toward the quiet window.
+func jobRowIsNonObservation(status state.JobStatus, conclusion string) bool {
+	if status != state.JobStatusCancelled {
+		return false
+	}
+	return jobConclusionIsNoOp(conclusion) || strings.TrimSpace(conclusion) == state.JobConclusionStaleQueued
 }
 
 // releaseWatchForkPromptSuffix is appended to the prompt when it is delivered
@@ -517,27 +577,37 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			// ref. The scan's own created_at >= cutAt cutoff keeps
 			// pre-cut rows for a re-cut tag out of both the observation
 			// set and this count, so the cut pin holds by construction.
-			if jobRowTag(j.ExternalRef) == w.tag {
-				scope.TagJobRows++
-			}
-			// Issue #934 weighting of the non-failure terminal
+			// Issue #946: non-observation rows are excluded from the
+			// count too — a tagged skipped/neutral no-op or a stale_queued
+			// reaper cancellation is not evidence about any run, so it
+			// can never supply the tag-scoped corroboration on its own.
+			//
+			// #934/#946 weighting of the non-failure terminal
 			// conclusion: a cancelled row carrying the gated no-op
 			// conclusion vocabulary ("skipped"/"neutral" — what
 			// workflowRunJobStatus maps onto JobStatusCancelled) never
-			// did any work, so under the #925 catch-all population
-			// it is recorded as a no-op observation instead of
-			// fast-fail evidence; any other cancelled row (concurrency
+			// did any work, and a cancelled row carrying the stale-queued
+			// reaper marker ("stale_queued", issue #831) is a provisional
+			// close whose real outcome was never delivered — neither is an
+			// observation of the run, so under the #925 catch-all
+			// population both are recorded as no-op observations instead
+			// of fast-fail evidence (and neither counts as the positive
+			// observation); any other cancelled row (concurrency
 			// supersession, operator re-push) is genuinely cancelled
 			// artifact work and still counts as failure evidence. The
-			// no-op row stays terminal and counts toward the quiet
-			// window, but cannot be the positive observation that
-			// settles the watch (releaseWatchDecide).
-			noOp := j.Status == state.JobStatusCancelled && jobConclusionIsNoOp(j.Conclusion)
+			// no-op rows stay terminal and count toward the quiet
+			// window, but cannot settle the watch (releaseWatchDecide).
+			nonObs := jobRowIsNonObservation(j.Status, j.Conclusion)
+			tagScoped := jobRowTag(j.ExternalRef) == w.tag
+			if tagScoped && !nonObs {
+				scope.TagJobRows++
+			}
 			obs = append(obs, releaseWatchObservation{
 				Label:     label,
 				Terminal:  jobStatusIsTerminal(j.Status),
-				Failed:    j.Status == state.JobStatusFailed || (j.Status == state.JobStatusCancelled && !noOp),
-				NoOp:      noOp,
+				Failed:    j.Status == state.JobStatusFailed || (j.Status == state.JobStatusCancelled && !nonObs),
+				NoOp:      nonObs,
+				TagScoped: tagScoped,
 				UpdatedAt: j.UpdatedAt,
 			})
 		}
@@ -571,7 +641,11 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 				Terminal: rec.Status != DeploymentStatusDeploying,
 				// rolled_back is the deploy system explicitly signaling
 				// failure: it fast-fails like any failed record.
-				Failed:    rec.Status == DeploymentStatusFailed || rec.Status == DeploymentStatusRolledBack,
+				Failed: rec.Status == DeploymentStatusFailed || rec.Status == DeploymentStatusRolledBack,
+				// The record is for the watched tag (rec.Tag == w.tag is
+				// the branch guard above), so it is tag-scoped evidence
+				// for the issue #946 positive-observation rule.
+				TagScoped: true,
 				UpdatedAt: updatedAt,
 			})
 		}
