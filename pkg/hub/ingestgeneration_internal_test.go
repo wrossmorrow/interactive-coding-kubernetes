@@ -137,6 +137,63 @@ func TestStaleGenerationClosedFlushDoesNotStampTerminalMarkers(t *testing.T) {
 	}
 }
 
+// TestEchoZeroFlushAgainstStampedGenerationIsStale covers the review
+// follow-up for issue #923: a rejoin after a force-deleted pre-#923 pod
+// stamps a fresh stored generation, and the deleted pod's in-flight or
+// retried CloseSession/pause PUT can land after the commit echoing no
+// generation (it never saw the SESSION_POD_GENERATION env). The guard must
+// treat echo 0 as stale once a generation is stored — a live pod always
+// echoes >= 1 — so the dead pod's late flush cannot settle the new pod's
+// open interval or project its terminal markers onto the live record.
+func TestEchoZeroFlushAgainstStampedGenerationIsStale(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Post-rejoin record: fresh generation 1 stamped, interval re-opened.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-echo0",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 1,
+	})
+
+	sp := newPodCostSpawner()
+	// Mark the session running so the REST view's status normalization
+	// does not downgrade the live record's active status to paused for an
+	// "unmanaged" session.
+	sp.mu.Lock()
+	sp.running["sess-gen-echo0"] = true
+	sp.mu.Unlock()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// A late paused flush from the pre-upgrade pod: no echoed generation.
+	putDaemonMeta(t, ts.URL, "sess-gen-echo0", sessions.Metadata{
+		SessionID:   "sess-gen-echo0",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+	}, srv.tokens.Issue("sess-gen-echo0"))
+
+	m := getSessionMeta(t, ts.URL, "sess-gen-echo0")
+	if m.Status != sessions.StatusActive {
+		t.Fatalf("status = %q, want active (the echo-0 flush from a replaced pre-upgrade pod must not transition)", m.Status)
+	}
+	if m.ResumedAt == "" {
+		t.Fatal("ResumedAt cleared by the echo-0 flush, want the fresh interval preserved")
+	}
+	if m.ActiveSec != 0 {
+		t.Fatalf("ActiveSec = %v, want 0 (the echo-0 flush must not accrue the new interval)", m.ActiveSec)
+	}
+	if m.PodGeneration != 1 {
+		t.Fatalf("PodGeneration = %d, want the stored 1 preserved (hub-owned echo)", m.PodGeneration)
+	}
+}
+
 // TestCurrentGenerationFlushSettles verifies the generation guard is
 // additive: a flush whose echoed generation matches the stored one still
 // drives the daemon-driven pause settle exactly as before issue #923.

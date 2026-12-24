@@ -144,9 +144,15 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					// fields per the merge rules below, but skip the
 					// daemon-driven status transition and the interval settle
 					// so the new generation's open interval survives.
+					// A missing echo (generation 0) against a stamped record is
+					// also stale: live pods always echo >= 1 once the hub has
+					// stamped a generation (adoption never bumps, and every bump
+					// implies a fresh pod whose env equals the stored value), so
+					// echo 0 can only come from a pre-#923 pod that never saw the
+					// env — the exact dead-pod class this guard fences.
 					// Legacy rows (stored generation 0) keep the pre-generation
 					// behavior exactly.
-					staleGeneration := existing.PodGeneration > 0 && incoming.PodGeneration > 0 && incoming.PodGeneration < existing.PodGeneration
+					staleGeneration := existing.PodGeneration > 0 && incoming.PodGeneration < existing.PodGeneration
 					storedStatus := existing.Status
 					mergeHubMetadata(&incoming, existing, s.enforceAuthz)
 					if staleGeneration {
