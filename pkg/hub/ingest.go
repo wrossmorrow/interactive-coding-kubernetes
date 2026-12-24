@@ -237,15 +237,16 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 	// cannot slip between a pre-check and the write the way a lockless
 	// check-then-act would allow — a dead pod's in-flight PUT can never
 	// land after a rejoin commit and overwrite the live generation's
-	// objects. The trade-off is deliberate: holding the lock across the
-	// network store.Put serializes concurrent Updates (flushes, rebase,
-	// compose) behind object-upload latency for fenced uploads; the atomic
-	// fence is worth the serialization here. Fail-open on state load errors
-	// is preserved: when the Update load fails before the closure runs
-	// (BlobStateStore.Update short-circuits non-ErrNotFound read errors),
-	// the write falls back to an unguarded Put rather than failing the
-	// upload — the fence only tightens, a degraded state read never breaks
-	// object uploads.
+	// objects. The lock is per-session (issue #948: BlobStateStore shards its
+	// Update lock by session id), so holding it across the network store.Put
+	// serializes only the same session's other Updates behind object-upload
+	// latency — a burst of large workspace.bundle uploads no longer stalls
+	// the whole control plane, and PostgresStateStore already serializes
+	// per-id the same way. Fail-open on state load errors is preserved: when
+	// the Update load fails before the closure runs (BlobStateStore.Update
+	// short-circuits non-ErrNotFound read errors), the write falls back to an
+	// unguarded Put rather than failing the upload — the fence only
+	// tightens, a degraded state read never breaks object uploads.
 	var (
 		gen        int64
 		hasGen     bool
@@ -650,8 +651,10 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 	// stale baseLen — exactly the parts the live generation wrote. The check
 	// runs INSIDE the state Update lock (mirroring composeSessionLocked), so
 	// a rejoin stamp landing after the handler started cannot slip between a
-	// pre-check and the swap. An absent header (legacy clients) or a legacy
-	// record (stored generation 0) keeps today's unfenced behavior.
+	// pre-check and the swap. The lock is per-session (issue #948), so this
+	// serialization holds only within the session — other sessions' Updates
+	// never wait behind a rebase. An absent header (legacy clients) or a
+	// legacy record (stored generation 0) keeps today's unfenced behavior.
 	var gen int64
 	hasGen := false
 	if hdr := strings.TrimSpace(r.Header.Get(sessions.PodGenerationHeader)); hdr != "" {

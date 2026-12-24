@@ -41,8 +41,9 @@ type SessionStateStore interface {
 	// saving, for broadcasts and responses.
 	Save(ctx context.Context, meta *sessions.Metadata) error
 	// Update atomically loads the metadata for id (or nil when absent),
-	// runs fn under a single serialization lock, and saves the metadata fn
-	// returns when it is non-nil:
+	// runs fn under that session's serialization lock (sharded by session
+	// id, issue #948: Updates on different sessions never block on each
+	// other), and saves the metadata fn returns when it is non-nil:
 	//   - sessions.ErrNotFound on load → fn(nil);
 	//   - any other load error → returned without calling fn;
 	//   - an fn error → returned without saving (or writing);
@@ -99,10 +100,19 @@ func WithHydrationCooldown(d time.Duration) Option {
 type BlobStateStore struct {
 	store sessions.Store
 
-	// mu serializes the load → fn → save sequence of Update. It is never
-	// taken by Get/Save/List (they are serialized through the index lock
-	// alone), mirroring the former metaMu/indexMu split in the hub Server.
-	mu sync.Mutex
+	// updateMu guards updateLocks, the per-session serialization locks of
+	// Update (issue #948). Update holds its session's lock across the
+	// load → fn → save sequence, so a fenced upload on one session (the
+	// stale-generation fence runs its network store writes under the lock)
+	// can no longer stall Updates on every other session — the serialization
+	// is per-session, mirroring PostgresStateStore's per-id advisory lock.
+	// The lock is never taken by Get/Save/List (they are serialized through
+	// the index lock alone), mirroring the former metaMu/indexMu split in
+	// the hub Server. Entries are created on first use and retained for the
+	// process lifetime (one mutex per session ever Updated, like the index
+	// map itself).
+	updateMu    sync.Mutex
+	updateLocks map[string]*sync.Mutex
 
 	indexMu    sync.RWMutex
 	index      map[string]sessions.Metadata
@@ -115,9 +125,10 @@ type BlobStateStore struct {
 // NewBlobStateStore creates a BlobStateStore over store.
 func NewBlobStateStore(store sessions.Store, opts ...Option) *BlobStateStore {
 	b := &BlobStateStore{
-		store:    store,
-		index:    map[string]sessions.Metadata{},
-		cooldown: defaultHydrationCooldown,
+		store:       store,
+		index:       map[string]sessions.Metadata{},
+		updateLocks: map[string]*sync.Mutex{},
+		cooldown:    defaultHydrationCooldown,
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -185,11 +196,20 @@ func (b *BlobStateStore) Save(ctx context.Context, meta *sessions.Metadata) erro
 
 // Update implements SessionStateStore.
 func (b *BlobStateStore) Update(ctx context.Context, id string, fn func(existing *sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
-	// Hold the serialization lock across load → fn → save so concurrent
-	// Update callers (and the check-then-act sequences built on them) are
-	// ordered. fn may perform raw store writes under this lock.
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	// Hold this session's serialization lock across load → fn → save so
+	// concurrent Update callers for the same session (and the check-then-act
+	// sequences built on them) are ordered. fn may perform raw store writes
+	// under this lock. Updates for different sessions take different locks
+	// and never block on each other (issue #948).
+	b.updateMu.Lock()
+	mu := b.updateLocks[id]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		b.updateLocks[id] = mu
+	}
+	b.updateMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
 	existing, err := b.Get(ctx, id)
 	if err != nil {
 		if !errors.Is(err, sessions.ErrNotFound) {
