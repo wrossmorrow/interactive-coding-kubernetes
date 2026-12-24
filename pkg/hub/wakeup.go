@@ -404,6 +404,11 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 					cur.Status = sessions.StatusActive
 				} else {
 					cur.Status = sessions.StatusPaused
+					// Issue #913 review: this persisted needs-attention →
+					// paused flip targets a pod that is not running — settle
+					// the open interval so the downtime gap never folds into
+					// ActiveSec on the next settle.
+					settleActiveInterval(&cur, time.Now())
 				}
 			}
 			cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -427,6 +432,10 @@ func (w *WakeWatcher) maybeLinkOpenPR(ctx context.Context, meta *sessions.Metada
 				cur.Status = sessions.StatusActive
 			} else {
 				cur.Status = sessions.StatusPaused
+				// Issue #913 review: settle the open interval on this
+				// persisted needs-attention → paused flip (pod not running),
+				// mirroring the unlink path above.
+				settleActiveInterval(&cur, time.Now())
 			}
 		}
 		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)

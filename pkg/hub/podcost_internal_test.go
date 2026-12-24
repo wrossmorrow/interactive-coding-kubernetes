@@ -651,3 +651,188 @@ func TestReconcileStartingSurvivorStampsPodRequests(t *testing.T) {
 		t.Fatalf("PodRequests = %+v, want the spawner-reported stamp", m.PodRequests)
 	}
 }
+
+// TestReconcileActiveSweepSettlesNeedsAttentionDanglingInterval verifies the
+// pod-gone sweep settles the dangling interval of needs-attention sessions
+// whose pod disappeared without a daemon flush (SIGKILL/eviction/node loss):
+// the badge is kept, the interval is settled, and a repeated sweep is an
+// idempotent no-op (no per-tick churn).
+func TestReconcileActiveSweepSettlesNeedsAttentionDanglingInterval(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-na-podgone",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusNeedsAttention,
+		StartedAt:   time.Now().UTC().Add(-3 * time.Hour).Format(time.RFC3339),
+		ResumedAt:   time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+	})
+
+	sp := newPodCostSpawner() // no live pods
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	srv.ReconcileActiveSandboxes(0)
+
+	m := getSessionMeta(t, ts.URL, "sess-na-podgone")
+	if m.Status != sessions.StatusNeedsAttention {
+		t.Fatalf("status = %q, want the needs-attention badge kept", m.Status)
+	}
+	if m.ResumedAt != "" {
+		t.Fatalf("ResumedAt = %q, want cleared by the pod-gone sweep", m.ResumedAt)
+	}
+	if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+		t.Fatalf("ActiveSec = %v, want ~3600 (the hour before the pod vanished)", m.ActiveSec)
+	}
+
+	// Second sweep: the interval is already closed — idempotent, no churn.
+	before := getSessionMeta(t, ts.URL, "sess-na-podgone")
+	srv.ReconcileActiveSandboxes(0)
+	after := getSessionMeta(t, ts.URL, "sess-na-podgone")
+	if after.ActiveSec != before.ActiveSec || after.UpdatedAt != before.UpdatedAt {
+		t.Fatalf("repeat sweep churned the record: ActiveSec %v→%v, UpdatedAt %q→%q", before.ActiveSec, after.ActiveSec, before.UpdatedAt, after.UpdatedAt)
+	}
+}
+
+// TestReconcileActiveSweepDowngradesActiveSession verifies the pre-existing
+// active → paused downgrade still settles and downgrades after the
+// needs-attention sweep extension.
+func TestReconcileActiveSweepDowngradesActiveSession(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-active-podgone",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		StartedAt:   time.Now().UTC().Add(-3 * time.Hour).Format(time.RFC3339),
+		ResumedAt:   time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+	})
+
+	sp := newPodCostSpawner() // no live pods
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	srv.ReconcileActiveSandboxes(0)
+
+	m := getSessionMeta(t, ts.URL, "sess-active-podgone")
+	if m.Status != sessions.StatusPaused {
+		t.Fatalf("status = %q, want paused", m.Status)
+	}
+	if m.ResumedAt != "" || m.ActiveSec < 7199 || m.ActiveSec > 7201 {
+		t.Fatalf("interval not settled: ResumedAt=%q ActiveSec=%v, want cleared and ~7200", m.ResumedAt, m.ActiveSec)
+	}
+}
+
+// TestCommitRejoinRestampsDanglingInterval verifies the post-Spawn rejoin
+// commit (freshPod) re-stamps an interval a crashed pod left dangling, while
+// the live-pod fast path keeps an already-open interval.
+func TestCommitRejoinRestampsDanglingInterval(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := "2026-01-01T00:00:00Z"
+	for _, sess := range []sessions.Metadata{
+		{SessionID: "sess-rejoin-fresh", SessionKind: sessions.KindInteractive, Status: sessions.StatusNeedsAttention, StartedAt: "2025-12-31T00:00:00Z", ResumedAt: stale},
+		{SessionID: "sess-rejoin-fast", SessionKind: sessions.KindInteractive, Status: sessions.StatusActive, StartedAt: "2025-12-31T00:00:00Z", ResumedAt: stale},
+	} {
+		seedMeta(t, store, sess)
+	}
+	srv := NewServer(Config{Store: store, Spawner: newPodCostSpawner(), Catalog: piconfig.DefaultCatalog()})
+	ctx := context.Background()
+
+	fresh, err := srv.commitRejoinActive(ctx, "sess-rejoin-fresh", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.ResumedAt == stale || fresh.ResumedAt == "" {
+		t.Fatalf("fresh-pod rejoin ResumedAt = %q, want re-stamped (not the dangling %q)", fresh.ResumedAt, stale)
+	}
+	if fresh.Status != sessions.StatusActive || !fresh.Running {
+		t.Fatalf("rejoin did not commit the active transition: %+v", fresh)
+	}
+
+	fast, err := srv.commitRejoinActive(ctx, "sess-rejoin-fast", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fast.ResumedAt != stale {
+		t.Fatalf("live-pod fast path ResumedAt = %q, want the already-open interval %q preserved", fast.ResumedAt, stale)
+	}
+}
+
+// TestSettingsRetargetSettlesNeedsAttentionInterval verifies the persisted
+// needs-attention → paused flips in handleUpdateSettings (the linkage-only
+// repo retarget and the full-path PR retarget) settle the open interval when
+// the pod is not running, so the downtime gap is never folded into ActiveSec.
+func TestSettingsRetargetSettlesNeedsAttentionInterval(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		id   string
+		body map[string]any
+		seed func(startedAt, resumedAt string) sessions.Metadata
+	}{
+		{
+			name: "linkage-only repo retarget",
+			id:   "sess-retarget-repo",
+			body: map[string]any{"repo": "o/new"},
+			seed: func(startedAt, resumedAt string) sessions.Metadata {
+				return sessions.Metadata{SessionID: "sess-retarget-repo", SessionKind: sessions.KindInteractive, Status: sessions.StatusNeedsAttention, Repo: "o/old", StartedAt: startedAt, ResumedAt: resumedAt}
+			},
+		},
+		{
+			name: "full-path PR retarget",
+			id:   "sess-retarget-pr",
+			body: map[string]any{"pr_number": float64(42)},
+			seed: func(startedAt, resumedAt string) sessions.Metadata {
+				return sessions.Metadata{SessionID: "sess-retarget-pr", SessionKind: sessions.KindInteractive, Status: sessions.StatusNeedsAttention, Repo: "o/repo", PRNumber: 7, StartedAt: startedAt, ResumedAt: resumedAt}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedMeta(t, store, tc.seed(
+				time.Now().UTC().Add(-3*time.Hour).Format(time.RFC3339),
+				time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+			))
+
+			sp := newPodCostSpawner() // pod not running
+			srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+			ts := httptest.NewServer(srv.Routes())
+			defer ts.Close()
+
+			resp := postJSONRaw(t, ts.URL+"/api/sessions/"+tc.id+"/settings", tc.body)
+			if resp.StatusCode != http.StatusOK {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				t.Fatalf("settings status = %d (body %s)", resp.StatusCode, b)
+			}
+			_ = resp.Body.Close()
+
+			m := getSessionMeta(t, ts.URL, tc.id)
+			if m.Status != sessions.StatusPaused {
+				t.Fatalf("status = %q, want paused", m.Status)
+			}
+			if m.ResumedAt != "" {
+				t.Fatalf("ResumedAt = %q, want cleared by the retarget settle", m.ResumedAt)
+			}
+			if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+				t.Fatalf("ActiveSec = %v, want ~3600 (the hour before the pod vanished)", m.ActiveSec)
+			}
+		})
+	}
+}

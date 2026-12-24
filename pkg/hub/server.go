@@ -2012,6 +2012,12 @@ func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 // UpdatedAt is newer than minAge are left alone so a restarting web replica
 // does not race a peer that is still provisioning (or a pod still
 // materializing right after its spawn settled). 0 settles everything.
+//
+// needs-attention sessions are swept too (issue #913 review): a pod that
+// disappears without a daemon flush (SIGKILL / eviction / node loss) leaves
+// the needs-attention badge — and, worse, an open pod-running interval — in
+// place, so the sweep settles that dangling interval without downgrading the
+// badge.
 func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 	if s.spawner == nil {
 		return
@@ -2032,8 +2038,9 @@ func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 		running = s.runningSet(ctx, metas)
 	}
 	downgraded := 0
+	settled := 0
 	for i := range metas {
-		if metas[i].Status != sessions.StatusActive || metas[i].SessionKind.IsAutomated() {
+		if (metas[i].Status != sessions.StatusActive && metas[i].Status != sessions.StatusNeedsAttention) || metas[i].SessionKind.IsAutomated() {
 			continue
 		}
 		if running[metas[i].SessionID] {
@@ -2046,7 +2053,7 @@ func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 		}
 		id := metas[i].SessionID
 		updated, err := s.state.Update(context.WithoutCancel(ctx), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
-			if existing == nil || existing.Status != sessions.StatusActive || existing.SessionKind.IsAutomated() {
+			if existing == nil || (existing.Status != sessions.StatusActive && existing.Status != sessions.StatusNeedsAttention) || existing.SessionKind.IsAutomated() {
 				return nil, nil
 			}
 			// Liveness is re-checked inside the guarded update: the listing above
@@ -2055,6 +2062,19 @@ func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 			// probe is cheap because it only runs for the few candidates.
 			if s.spawner.Running(existing.SessionID) {
 				return nil, nil
+			}
+			if existing.Status == sessions.StatusNeedsAttention {
+				// Issue #913 review: keep the badge but close the dangling
+				// pod-running interval — the pod is gone without a daemon
+				// flush, so a later pause/close/finalize settle must not
+				// accrue the whole downtime gap. Skip records with nothing
+				// open to settle (no churn on every sweep tick).
+				if existing.ResumedAt == "" && (existing.ActiveSec > 0 || existing.StartedAt == "") {
+					return nil, nil
+				}
+				settleActiveInterval(existing, time.Now())
+				existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				return existing, nil
 			}
 			existing.Status = sessions.StatusPaused
 			// Issue #913: the sandbox is gone — settle the open pod-running
@@ -2070,13 +2090,22 @@ func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 		if updated == nil {
 			continue
 		}
-		s.tokens.Revoke(id)
 		updated.Running = false
 		s.broadcastSessionUpdate(updated)
+		if updated.Status == sessions.StatusNeedsAttention {
+			// Badge kept: publish the settled record without revoking tokens
+			// (a rejoin against a fresh pod reissues what it needs).
+			settled++
+			continue
+		}
+		s.tokens.Revoke(id)
 		downgraded++
 	}
 	if downgraded > 0 {
 		log.Printf("hub reconcile: downgraded %d active session(s) whose sandbox is no longer running", downgraded)
+	}
+	if settled > 0 {
+		log.Printf("hub reconcile: settled the dangling pod interval of %d needs-attention session(s) whose sandbox is no longer running", settled)
 	}
 }
 
@@ -2322,7 +2351,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 			// flipping the in-memory snapshot, so concurrent metadata
 			// writes survive and a row closed under the lock is not
 			// resurrected.
-			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec))
+			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), false)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -2373,7 +2402,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
 	// aborts — stopping the orphaned sandbox — instead of writing
 	// Status=active back over the closed row.
-	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec))
+	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), true)
 	if err != nil {
 		var re *rejoinError
 		if errors.As(err, &re) {
@@ -2403,8 +2432,12 @@ const rejoinShutdownGrace = 5 * time.Second
 // rejoin aborts with 409 instead of being resurrected. Shared by the
 // post-Spawn commit and the already-running fast path. pr is the
 // spawner-reported pod resource requests for the rejoin's spec (issue #913),
-// or nil when the spawner does not report them.
-func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions.PodRequests) (*sessions.Metadata, error) {
+// or nil when the spawner does not report them. freshPod marks the
+// post-Spawn commit: the pod being attached to is a fresh one, so the
+// interval is re-stamped unconditionally (issue #913 review) — an interval
+// left open by a crashed pod (SIGKILL/eviction: no daemon flush ever
+// settled it) must not bill the new pod from the pre-crash stamp.
+func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions.PodRequests, freshPod bool) (*sessions.Metadata, error) {
 	updatedAt := time.Now().UTC().Format(time.RFC3339)
 	return s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
@@ -2419,8 +2452,10 @@ func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions
 		// Issue #913: open the fresh active pod interval (paused → rejoin;
 		// the pause transition cleared ResumedAt) or keep an already-open
 		// interval open (live-pod fast path), and re-stamp the pod's
-		// resource requests.
-		if existing.ResumedAt == "" {
+		// resource requests. The post-Spawn commit (freshPod) always
+		// re-stamps: a non-empty ResumedAt there is an interval a crashed
+		// pod left dangling, not the fast path's live pod.
+		if freshPod || existing.ResumedAt == "" {
 			existing.ResumedAt = updatedAt
 		}
 		if pr != nil {
@@ -2537,6 +2572,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 								meta.Status = sessions.StatusActive
 							} else {
 								meta.Status = sessions.StatusPaused
+								// Issue #913 review: this persists the
+								// needs-attention → paused flip for a pod
+								// that is not running — settle the open
+								// interval here so the downtime gap is never
+								// folded into ActiveSec by a later
+								// pause/close/finalize settle.
+								settleActiveInterval(meta, time.Now())
 							}
 						}
 					}
@@ -2651,6 +2693,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 					meta.Status = sessions.StatusActive
 				} else {
 					meta.Status = sessions.StatusPaused
+					// Issue #913 review: settle the open interval on the
+					// persisted needs-attention → paused flip for a pod that
+					// is not running (mirrors the linkage-only retarget path).
+					settleActiveInterval(meta, time.Now())
 				}
 			}
 		}
