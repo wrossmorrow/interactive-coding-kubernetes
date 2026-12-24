@@ -3,8 +3,10 @@ package hub
 // Release watch tests (issue #850): a release cut from an audit session arms
 // a hub-side watcher over the release/deploy ledger rows and the deployment
 // records for the tag, and the watcher wakes the audit session on settle (all
-// observations terminal + quiet window), on fast-fail (a failed/cancelled job
-// or a failed deployment record — grace never blocks it), or on timeout
+// observations terminal + at least one positive observation + quiet window),
+// on fast-fail (a failed job, a genuinely cancelled job — a skipped/neutral
+// no-op cancelled row is NOT failure evidence, issue #934 — or a failed
+// deployment record; grace never blocks it), or on timeout
 // (nothing terminal by the budget, which catches both a ghost-wedged run and
 // a silent zero-workflow miss). Delivery reuses the wave wrap-up's
 // split-topology-safe path (active → prompt, paused → resume-then-prompt,
@@ -130,17 +132,27 @@ func seedReleaseJobAt(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKi
 // at the given time.
 func seedReleaseJobAtRef(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKind, status state.JobStatus, updatedAt time.Time, ref string) {
 	t.Helper()
+	seedReleaseJobConclusion(t, jobs, kind, status, "", updatedAt, ref)
+}
+
+// seedReleaseJobConclusion creates one ledger row with the given terminal
+// conclusion and git ref (ExternalRef.Ref), last updated at the given time —
+// the shape a webhook-delivered row carries when the run completed (issue
+// #822/#934: a skipped no-op is a cancelled row with conclusion "skipped").
+func seedReleaseJobConclusion(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKind, status state.JobStatus, conclusion string, updatedAt time.Time, ref string) {
+	t.Helper()
 	releaseWatchJobRunsMu.Lock()
 	releaseWatchJobRuns++
 	n := releaseWatchJobRuns
 	releaseWatchJobRunsMu.Unlock()
 	if _, err := jobs.CreateJob(context.Background(), &state.Job{
-		Repo:      releaseWatchRepo,
-		Kind:      kind,
-		Status:    status,
-		Summary:   "seeded " + string(status),
-		CreatedAt: updatedAt,
-		UpdatedAt: updatedAt,
+		Repo:       releaseWatchRepo,
+		Kind:       kind,
+		Status:     status,
+		Conclusion: conclusion,
+		Summary:    "seeded " + string(status),
+		CreatedAt:  updatedAt,
+		UpdatedAt:  updatedAt,
 		ExternalRef: &state.JobExternalRef{
 			Provider: string(state.JobProviderGitHubActions),
 			RunID:    strconv.Itoa(n),
@@ -202,8 +214,10 @@ func TestReleaseWatchSettledDelivers(t *testing.T) {
 	}
 }
 
-// TestReleaseWatchFastFailDeliversImmediately: a failed (or cancelled — a
-// skipped/gated pipeline that never produced artifacts) ledger row delivers
+// TestReleaseWatchFastFailDeliversImmediately: a failed ledger row — or a
+// genuinely cancelled one (a concurrency supersession / operator re-push,
+// the shape that carries no skipped/neutral no-op conclusion; issue #934
+// exempts only the no-op vocabulary from the cancelled fast-fail) — delivers
 // right away; with the grace and timeout windows an hour out, the FAILED
 // verdict is the only path that could have fired.
 func TestReleaseWatchFastFailDeliversImmediately(t *testing.T) {
@@ -1198,6 +1212,143 @@ type failingDeploymentStore struct {
 
 func (failingDeploymentStore) List(ctx context.Context, repo string) ([]state.DeploymentRecordDoc, error) {
 	return nil, errors.New("deployment store unavailable")
+}
+
+// releaseWatchVerdictHint is the backtick-quoted verdict-hint form the
+// delivered prompt embeds ("...hub-side verdict: `SETTLED` (cut at ...)");
+// the instruction text also mentions the literal strings RELEASE VERIFIED /
+// RELEASE FAILED / RELEASE INCOMPLETE, so absence/presence assertions on a
+// bare outcome word would false-positive — the quoted form pins the actual
+// hub-side verdict.
+func releaseWatchVerdictHint(outcome string) string { return "`" + outcome + "`" }
+
+// TestReleaseWatchSkippedNoOpDoesNotFastFailOrBlockSettle: under the #925
+// catch-all population, an `if:`-gated skipped run (#822) or a neutral
+// conclusion of an incidental workflow in tag context is a gated no-op, not
+// failure evidence (issue #934): it does not fast-fail a healthy cut, and
+// the watch still settles with SETTLED once the succeeded pipeline's row has
+// had its quiet window.
+func TestReleaseWatchSkippedNoOpDoesNotFastFailOrBlockSettle(t *testing.T) {
+	t.Parallel()
+	for _, conclusion := range []string{"skipped", "neutral"} {
+		t.Run(conclusion, func(t *testing.T) {
+			t.Parallel()
+			srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+			seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, conclusion, releaseWatchCut().Add(time.Second), releaseWatchTag)
+			seedReleaseJob(t, jobs, state.JobKindRelease, state.JobStatusSucceeded)
+
+			armReleaseWatchForCut(t, srv)
+			waitReleaseWatches(t, srv)
+
+			if n := daemon.promptCount(); n != 1 {
+				t.Fatalf("daemon prompts = %d, want exactly 1 on settle", n)
+			}
+			p := daemon.lastPrompt()
+			if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeFailed)) {
+				t.Fatalf("a %q no-op row must not fast-fail a healthy cut:\n%s", conclusion, p)
+			}
+			if !strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeSettled)) {
+				t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
+			}
+		})
+	}
+}
+
+// TestReleaseWatchNoOpOnlyLedgerNeverSettles: a watch whose ONLY observations
+// are non-failure no-op rows must not settle as verified (issue #934's
+// false-SETTLED guard): the no-op rows are terminal and count toward the
+// quiet window, but with no positive artifact observation the settle is held
+// and the watch lands TIMEOUT — the right verdict for a cut whose artifact
+// pipelines never fired.
+func TestReleaseWatchNoOpOnlyLedgerNeverSettles(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   10 * time.Millisecond,
+		quiet:   10 * time.Millisecond,
+		timeout: 100 * time.Millisecond,
+		poll:    time.Millisecond,
+	}
+	seedReleaseJobConclusion(t, jobs, state.JobKindRelease, state.JobStatusCancelled, "skipped", releaseWatchCut().Add(time.Second), releaseWatchTag)
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	p := daemon.lastPrompt()
+	if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeSettled)) {
+		t.Fatalf("an all-no-op ledger must never settle as verified:\n%s", p)
+	}
+	if strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeFailed)) {
+		t.Fatalf("an all-no-op ledger must not fast-fail:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchVerdictHint(releaseWatchOutcomeTimeout)) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchDecideNoOpWeighting pins the pure verdict step of the
+// issue #934 rule: a genuinely cancelled row still fast-fails past grace;
+// a no-op row is terminal and counts toward the quiet window but is neither
+// fast-fail evidence nor the positive observation that settles a watch; an
+// all-no-op ledger never settles and lands TIMEOUT at the budget.
+func TestReleaseWatchDecideNoOpWeighting(t *testing.T) {
+	t.Parallel()
+	cut := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := &releaseWatch{
+		repo:  releaseWatchRepo,
+		tag:   releaseWatchTag,
+		cutAt: cut,
+		timing: releaseWatchTiming{
+			grace:   10 * time.Second,
+			quiet:   10 * time.Second,
+			timeout: time.Minute,
+			poll:    time.Millisecond,
+		},
+	}
+	at := func(d time.Duration) time.Time { return cut.Add(d) }
+	noOp := releaseWatchObservation{Label: "release/lint.yml=cancelled", Terminal: true, NoOp: true, UpdatedAt: at(5 * time.Second)}
+	succeeded := releaseWatchObservation{Label: "release/containers.yml=succeeded", Terminal: true, UpdatedAt: at(5 * time.Second)}
+	cancelled := releaseWatchObservation{Label: "release/containers.yml=cancelled", Terminal: true, Failed: true, UpdatedAt: at(5 * time.Second)}
+
+	// A genuinely cancelled row fast-fails immediately — grace does not
+	// block it, and a co-present no-op row changes nothing.
+	if d := releaseWatchDecide(w, []releaseWatchObservation{noOp, cancelled}, releaseWatchScope{}, at(time.Second)); d.Outcome != releaseWatchOutcomeFailed || !d.Done {
+		t.Fatalf("decide(cancelled) = %+v, want immediate FAILED", d)
+	}
+
+	// A no-op row is terminal and holds the quiet window: the healthy cut
+	// is not settled before quiet elapses from the LAST update...
+	if d := releaseWatchDecide(w, []releaseWatchObservation{noOp, succeeded}, releaseWatchScope{}, at(12*time.Second)); d.Done {
+		t.Fatalf("decide within quiet = %+v, want no verdict yet", d)
+	}
+	// ...and settles once it has, past grace.
+	if d := releaseWatchDecide(w, []releaseWatchObservation{noOp, succeeded}, releaseWatchScope{}, at(16*time.Second)); d.Outcome != releaseWatchOutcomeSettled || !d.Done {
+		t.Fatalf("decide(quiet elapsed) = %+v, want SETTLED", d)
+	}
+
+	// An all-no-op ledger is never a settle candidate even past quiet and
+	// grace: it stays undecided until the timeout budget expires.
+	if d := releaseWatchDecide(w, []releaseWatchObservation{noOp}, releaseWatchScope{}, at(30*time.Second)); d.Done {
+		t.Fatalf("decide(all-no-op) = %+v, want no verdict before the budget", d)
+	}
+	if d := releaseWatchDecide(w, []releaseWatchObservation{noOp}, releaseWatchScope{}, at(61*time.Second)); d.Outcome != releaseWatchOutcomeTimeout || !d.Done {
+		t.Fatalf("decide(all-no-op, budget expired) = %+v, want TIMEOUT", d)
+	}
+
+	// The no-op conclusion vocabulary itself.
+	for _, c := range []string{"skipped", " Skipped ", "NEUTRAL", "neutral"} {
+		if !jobConclusionIsNoOp(c) {
+			t.Errorf("jobConclusionIsNoOp(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []string{"", "cancelled", "success", "failure", "timed_out", "stale_queued"} {
+		if jobConclusionIsNoOp(c) {
+			t.Errorf("jobConclusionIsNoOp(%q) = true, want false", c)
+		}
+	}
 }
 
 // TestReleaseWatchPartialSourceFailureVerdicts pins the partial-read
