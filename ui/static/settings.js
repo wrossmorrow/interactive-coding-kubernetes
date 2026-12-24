@@ -328,19 +328,18 @@ function renderCostRatesCard(root, isAdmin) {
         // pending form. The reserved "default" key stays locked so a stored
         // table can never price every session at $0 (the hub's
         // CostRates.Normalize re-adds it on save regardless).
-        if (isAdmin) {
-          if (k !== "default") {
-            const td = el("td", "settings-users-actions");
-            const removeBtn = el("button", "mini-btn", "Remove");
-            removeBtn.type = "button";
-            removeBtn.onclick = () => { delete form.models[k]; status.textContent = ""; draw(); };
-            td.append(removeBtn);
-            tr.append(td);
-          }
+        if (isAdmin && k !== "default") {
+          const td = el("td", "settings-users-actions");
+          const removeBtn = el("button", "mini-btn", "Remove");
+          removeBtn.type = "button";
+          removeBtn.onclick = () => { delete form.models[k]; status.textContent = ""; draw(); };
+          td.append(removeBtn);
+          tr.append(td);
         } else {
-          // Non-admin rows carry no action, but the header still has the
-          // trailing action <th>: emit an empty trailing cell so the
-          // read-only row aligns with the header (issue #940).
+          // Header always carries the trailing action <th>; rows without an
+          // action (non-admins, and admins on the reserved "default" model)
+          // emit an empty trailing cell so every row aligns with the header
+          // (issue #940).
           tr.append(el("td"));
         }
         table.append(tr);

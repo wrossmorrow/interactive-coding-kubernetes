@@ -15750,6 +15750,25 @@ test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-ra
   const inputs = settingsByClass(view, "settings-cost-num");
   assert.equal(inputs.length, 7, "4 token-rate fields + 3 compute fields for the one model");
 
+  // Column alignment (issue #940): every model-rates row aligns with the
+  // header, including the reserved "default" row which stays locked against
+  // Remove — the admin branch still emits the trailing empty cell.
+  const adminTables = settingsByClass(view, "settings-users-table");
+  const adminModelTable = adminTables.find((t) => settingsTexts(t).includes("Input $/1M"));
+  assert.ok(adminModelTable, "model-rates table renders for admins");
+  const adminRows = adminModelTable.children.filter((c) => c.tagName === "TR");
+  assert.ok(adminRows.length >= 2, "model-rates table has a header + at least one row");
+  assert.equal(adminRows[0].children.length, 6, "model-rates header carries the trailing action <th>");
+  for (const row of adminRows.slice(1)) {
+    assert.equal(row.children.length, 6, "admin row column count aligns with the header");
+    if (settingsTexts(row).includes("default")) {
+      assert.ok(
+        !settingsButton(row, "Remove"),
+        "reserved default model row stays locked against Remove"
+      );
+    }
+  }
+
   // Edit the output rate, then Save PUTs { models, compute }.
   inputs[1].value = "20"; // fields order: input, output, cacheRead, cacheWrite
   inputs[1].oninput();
