@@ -118,7 +118,18 @@ class FakeElement {
       this.children.push(n instanceof FakeElement ? n : { text: String(n) });
     }
   }
-  remove() {}
+  // Real-DOM fidelity (issue #915): remove() detaches the element from its
+  // parent so pruned transcript blocks actually leave the tree that
+  // textTree/findChildrenByClass walk. Stale references report isConnected
+  // === false, mirroring the browser.
+  remove() {
+    if (this.parentNode instanceof FakeElement) {
+      const i = this.parentNode.children.indexOf(this);
+      if (i >= 0) this.parentNode.children.splice(i, 1);
+    }
+    this.parentNode = null;
+    this._detached = true;
+  }
   replaceChildren(...nodes) {
     for (const c of this.children) if (c instanceof FakeElement) c._detached = true;
     this.children = [];
@@ -202,6 +213,11 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
   // (appended to transcriptFetchGates, in issue order). releaseTranscriptFetch(i)
   // resolves gate i individually so tests can resolve concurrent fetches out of order.
   let transcriptFetchGates = null;
+  // When armed, every /api/cmd get_messages (resyncActive's snapshot read)
+  // awaits its gate until releaseResyncMessages() resolves it, so a test can
+  // hold one resync in flight and fire a second overlapping one (issue #915
+  // generation-guard test).
+  let messagesGate = null;
   // When an id is armed here, the /api/sessions/{id} fetch awaits its gate
   // (used to resolve the restore / explicit-selection fetches out of order).
   // When armed, the /s/{id}/api/metrics fetch waits on the gate until
@@ -620,7 +636,9 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       if (body && body.type === "get_messages") {
         // Resync replays messages via get_messages; serve the configured
         // transcriptResponses body (issue #314) so the audit trackers can be
-        // re-derived from replayed history.
+        // re-derived from replayed history. When armed, wait on the
+        // messagesGate first (issue #915 overlapping-resync test).
+        if (messagesGate) await messagesGate.promise;
         const tb = transcriptBodies && transcriptBodies.length > 1
           ? transcriptBodies.shift()
           : transcriptBodies && transcriptBodies.length === 1
@@ -890,6 +908,20 @@ function makeEnv({ metaOverride = {}, transcriptResponses = null, secondMeta = n
       let resolve;
       const promise = new Promise((r) => { resolve = r; });
       sessionGates.set(id, { promise, resolve });
+    },
+    // Issue #915: hold /api/cmd get_messages responses so two resyncActive()
+    // calls overlap and the generation guard is exercised.
+    holdResyncMessages() {
+      if (messagesGate) return;
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      messagesGate = { promise, resolve };
+    },
+    releaseResyncMessages() {
+      if (!messagesGate) return;
+      const g = messagesGate;
+      messagesGate = null;
+      g.resolve();
     },
     releaseSessionFetch(id) {
       const g = sessionGates.get(id);
@@ -14110,16 +14142,24 @@ test("copy falls back to execCommand when navigator.clipboard is unavailable (no
   // Simulate a non-localhost http:// origin: no navigator.clipboard at all.
   env.context.navigator = {};
   const execCalls = [];
-  env.document.execCommand = (cmd) => { execCalls.push(cmd); return true; };
+  // Capture the fallback textarea while execCommand runs: writeClipboard
+  // detaches it afterwards (real-DOM remove(), issue #915), so it is gone
+  // from <body> by the time the copy confirms.
+  let capturedTa = null;
+  env.document.execCommand = (cmd) => {
+    execCalls.push(cmd);
+    capturedTa = env.document.body.children.find((c) => c instanceof FakeElement && c.tagName === "TEXTAREA");
+    return true;
+  };
   await waitFor(() => findChildrenByClass(env.element("#transcript"), "tool").length === 1, { what: "tool view painted" });
   const tool = findChildrenByClass(env.element("#transcript"), "tool")[0];
   const btn = findChildrenByClass(tool, "mini-btn")[0];
   btn.click();
   await waitFor(() => btn.title === "copied", { what: "fallback copy confirms" });
   assert.deepEqual(execCalls, ["copy"], "execCommand('copy') fallback ran");
-  const ta = env.document.body.children.find((c) => c instanceof FakeElement && c.tagName === "TEXTAREA");
-  assert.ok(ta, "fallback textarea created on <body>");
-  assert.equal(ta.value, "ok  \tpkg/test  0.2s\nPASS", "textarea held the exact output");
+  assert.ok(capturedTa, "fallback textarea created on <body>");
+  assert.equal(capturedTa.value, "ok  \tpkg/test  0.2s\nPASS", "textarea held the exact output");
+  assert.ok(capturedTa._detached || capturedTa.parentNode == null, "textarea detached after the copy (real-DOM remove())");
 });
 
 test("copy reports failed only when both the clipboard API and execCommand fail", async () => {
@@ -15747,4 +15787,127 @@ test("#settings boot with sessions present never restores a session (issue #877 
   assert.equal(env.location.hash, "settings", "clicking Settings with no session selected keeps #settings");
   assert.equal(env.element("#tb-title").textContent, "", "Settings entry selects no session");
   assert.equal(env.element("#view-bubble-label").textContent, "settings", "settings view is active after the click");
+});
+
+// ── Issue #915: live SSE transcript streaming glitches (duplicated turns, orphaned blocks) ──
+
+function countOccurrences(haystack, needle) {
+  let n = 0, i = 0;
+  while ((i = haystack.indexOf(needle, i)) !== -1) { n++; i += needle.length; }
+  return n;
+}
+
+const liveSessionEs = (env) => env.eventSources.filter((e) => e.url.startsWith("/s/") && e.url.endsWith("/api/events"));
+
+test("#915: repeated text_start/thinking_start on one contentIndex render exactly one cell (no orphan)", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "message_start", message: { role: "assistant" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "plan" } });
+  // Repeated thinking_start on the same index: reuse the live block, never
+  // append a second node the blocks map would abandon.
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "hel" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "hello" } });
+  await new Promise((r) => setTimeout(r, 20)); // let the markDirty flush paint
+  assert.equal(uniqueCells(env, "thinking").length, 1, "repeated thinking_start reuses the live thinking cell");
+  assert.equal(uniqueCells(env, "md").length, 1, "repeated text_start reuses the live text cell");
+  assert.equal(uniqueCells(env, "md").filter((c) => textTree(c).includes("hello")).length, 1, "the reset text cell streams the new text");
+  // Finalize with the same content shape: still exactly one cell per block.
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "hello" }] } });
+  assert.equal(uniqueCells(env, "thinking").length, 1, "one thinking cell after finalization");
+  assert.equal(uniqueCells(env, "md").length, 1, "one text cell after finalization");
+  assert.ok(!textTree(env.element("#transcript")).includes("thinking…"), "no orphaned live thinking label survives");
+});
+
+test("#915: finalizeAssistant prunes live blocks the final content no longer includes", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "message_start", message: { role: "assistant" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "answer" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 1 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 1, delta: "scratch notes" } });
+  // Final content drops the thinking block entirely (different shape): the
+  // unmatched keep entry must be pruned from the DOM, not left orphaned.
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "answer" }] } });
+  assert.equal(uniqueCells(env, "thinking").length, 0, "the unmatched thinking block is pruned from the DOM");
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(!tree.includes("scratch notes"), "no orphaned thought text survives finalization");
+  assert.ok(tree.includes("answer"), "the text block survives");
+});
+
+test("#915: overlapping resyncActive calls replay exactly once and keep buffered events", async () => {
+  const env = await bootApp({
+    transcriptResponses: [{ messages: [userMsg("turn one"), { role: "assistant", content: [{ type: "text", text: "reply one" }] }] }],
+  });
+  env.holdResyncMessages();
+  const es = env.eventSources[env.eventSources.length - 1];
+  es.onopen(); // generation 1 — snapshot fetch held in flight
+  es.onopen(); // generation 2 — supersedes generation 1, inherits its buffer
+  // Buffered while both generations are in flight: lands in generation 2's
+  // buffer and must survive (the superseded generation must not drop it).
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "buffered turn" }] } });
+  env.releaseResyncMessages();
+  await waitFor(() => textTree(env.element("#transcript")).includes("buffered turn"), { what: "buffered event applied after the losing generation bails" });
+  // The fake DOM's append() pushes rather than moves (real DOM), so count
+  // unique md cells per text instead of raw textTree occurrences.
+  const mdCells = uniqueCells(env, "md");
+  assert.equal(mdCells.filter((c) => textTree(c).includes("reply one")).length, 1, "the assistant turn replays exactly once");
+  assert.equal(mdCells.filter((c) => textTree(c).includes("buffered turn")).length, 1, "the buffered event applied exactly once");
+  assert.equal(countOccurrences(textTree(env.element("#transcript")), "turn one"), 1, "the snapshot replays exactly once");
+});
+
+test("#915: mid-stream resync renders the finalized turn exactly once (no duplicated assistant turn)", async () => {
+  const full = "Hello there — this message streamed to completion.";
+  const env = await bootApp({
+    // The snapshot captures the in-flight assistant message with PARTIAL text.
+    transcriptResponses: [{ messages: [userMsg("kick off"), { role: "assistant", content: [{ type: "text", text: "Hello there" }] }] }],
+  });
+  const es = env.eventSources[env.eventSources.length - 1];
+  es.onopen(); // resyncActive snapshots the partial text; deltas/end buffer
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " — this message streamed to completion." } });
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: full }] } });
+  await new Promise((r) => setTimeout(r, 60));
+  // The fake DOM's append() pushes rather than moves (real DOM), so count
+  // unique md cells instead of raw textTree occurrences: the finalized turn
+  // must be a single cell carrying the FULL text (the partial snapshot copy
+  // upgraded in place, not duplicated alongside it).
+  const mdCells = uniqueCells(env, "md").filter((c) => textTree(c).trim() !== "");
+  assert.equal(mdCells.length, 1, "exactly one non-empty text cell after the mid-stream resync");
+  assert.equal(textTree(mdCells[0]).trim(), full, "the cell carries the finalized full text");
+  assert.ok(textTree(env.element("#transcript")).includes("kick off"), "the snapshot user turn still renders");
+});
+
+test("#915: message_start with an unfinalized in-flight entry does not orphan it", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "message_start", message: { role: "assistant" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "orphan partial" } });
+  // A second message_start arrives without the first message_end (e.g. a
+  // reconnect that missed it): the in-flight entry must not stay orphaned.
+  env.fireSessionEvent({ type: "message_start", message: { role: "assistant" } });
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(!tree.includes("orphan partial"), "the superseded in-flight entry is discarded");
+  assert.equal(findChildrenByClass(env.element("#transcript"), "assistant").length, 1, "exactly one assistant entry remains");
+});
+
+test("#915: selectSession racing the starting→live flip keeps at most one session EventSource", async () => {
+  const env = await bootApp(startingOpts());
+  const openEs = () => liveSessionEs(env).filter((e) => e.readyState !== 2);
+  assert.equal(liveSessionEs(env).length, 0, "no session EventSource while starting");
+  // Hold a re-selection fetch in flight, then deliver the starting→live flip:
+  // the hub path attaches the session stream while selectSession still waits.
+  // Detach H.currentMeta from the shared meta object first so the mutation
+  // below (which the held fetch will serve) cannot flip wasStarting.
+  env.holdSessionFetch("sess_1");
+  void env.context.selectSession("sess_1", true);
+  vm.runInContext("H.currentMeta = { ...H.currentMeta }", env.context);
+  Object.assign(env.meta, { status: "active", running: true });
+  env.fireHubEvent({ type: "session_updated", session: { ...env.meta, status: "active", running: true, updated_at: "2025-01-01T00:00:05Z" } });
+  await waitFor(() => liveSessionEs(env).length === 1, { what: "session EventSource from the hub flip" });
+  env.releaseSessionFetch("sess_1");
+  await waitFor(() => liveSessionEs(env).length === 2, { what: "the racing second connect to run" });
+  assert.equal(openEs().length, 1, "connectActiveSession closed the superseded connection");
 });
