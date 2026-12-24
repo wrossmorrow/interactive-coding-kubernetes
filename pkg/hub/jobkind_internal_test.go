@@ -87,6 +87,7 @@ func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
 		// Pages on a version tag: site publishing of a release cut is part
 		// of the cut (deliberate issue #925 flip).
 		{".github/workflows/pages.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/pages.yml", "", "release", "", state.JobKindRelease, true},
 		// Housekeeping is never release evidence, even on a tag.
 		{".github/workflows/agent-sync-prs.yml", "", "release", "v1.0.0", "", false},
 		{".github/workflows/agent-chain-issues.yml", "", "release", "v1.0.0", "", false},
