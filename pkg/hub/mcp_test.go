@@ -2511,24 +2511,26 @@ func TestMCPGetReleaseStatus(t *testing.T) {
 	}
 
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	seedJob := func(runID string, kind state.JobKind, status state.JobStatus, createdAt time.Time, workflow string) {
+	seedJob := func(runID string, kind state.JobKind, status state.JobStatus, createdAt time.Time, workflow, ref string) {
 		if _, err := jobs.CreateJob(ctx, &state.Job{
 			Repo: repoA, Kind: kind, Status: status, Conclusion: "success",
 			CreatedAt: createdAt, UpdatedAt: createdAt, StartedAt: &createdAt,
 			ExternalRef: &state.JobExternalRef{
 				Provider: "github_actions", RunID: runID, Attempt: 2,
 				Workflow: workflow, URL: "https://github.com/runs/" + runID,
+				Ref: ref,
 			},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	seedJob("8001", state.JobKindRelease, state.JobStatusSucceeded, base.Add(2*time.Hour), ".github/workflows/release.yml")
-	seedJob("8002", state.JobKindCI, state.JobStatusSucceeded, base.Add(time.Hour), ".github/workflows/ci.yml")
+	seedJob("8001", state.JobKindRelease, state.JobStatusSucceeded, base.Add(2*time.Hour), ".github/workflows/release.yml", "v1.2.3")
+	// Branch-triggered row: Ref carries the branch, so it is not tag-matched.
+	seedJob("8002", state.JobKindCI, state.JobStatusSucceeded, base.Add(time.Hour), ".github/workflows/ci.yml", "main")
 	// Before the since cutoff below: excluded when since is given.
-	seedJob("8003", state.JobKindDeploy, state.JobStatusSucceeded, base.Add(10*time.Minute), ".github/workflows/deploy.yml")
+	seedJob("8003", state.JobKindDeploy, state.JobStatusSucceeded, base.Add(10*time.Minute), ".github/workflows/deploy.yml", "v1.2.3")
 	// Non-release kind: never reported.
-	seedJob("8004", state.JobKindSolve, state.JobStatusSucceeded, base.Add(3*time.Hour), ".github/workflows/agent-solve-issue.yml")
+	seedJob("8004", state.JobKindSolve, state.JobStatusSucceeded, base.Add(3*time.Hour), ".github/workflows/agent-solve-issue.yml", "main")
 
 	seedDeployment := func(tag, version, environment, status string) {
 		doc, _ := json.Marshal(hub.DeploymentRecord{
@@ -2619,15 +2621,18 @@ func TestMCPGetReleaseStatus(t *testing.T) {
 		t.Fatalf("get_release_status unexpected error: %s", txt)
 	}
 	var resp struct {
-		Repo string `json:"repo"`
-		Tag  string `json:"tag"`
-		Jobs []struct {
-			Kind      string `json:"kind"`
-			Workflow  string `json:"workflow"`
-			Status    string `json:"status"`
-			Attempt   int    `json:"attempt"`
-			URL       string `json:"url"`
-			StartedAt string `json:"started_at"`
+		Repo           string `json:"repo"`
+		Tag            string `json:"tag"`
+		JobsTagMatched int    `json:"jobs_tag_matched"`
+		Jobs           []struct {
+			Kind       string `json:"kind"`
+			Workflow   string `json:"workflow"`
+			Status     string `json:"status"`
+			Attempt    int    `json:"attempt"`
+			URL        string `json:"url"`
+			Ref        string `json:"ref"`
+			TagMatched bool   `json:"tag_matched"`
+			StartedAt  string `json:"started_at"`
 		} `json:"jobs"`
 		Deployments []struct {
 			Tag         string `json:"tag"`
@@ -2660,6 +2665,21 @@ func TestMCPGetReleaseStatus(t *testing.T) {
 		if j.Workflow == "" || j.Status == "" || j.Attempt != 2 || j.URL == "" || j.StartedAt == "" {
 			t.Errorf("job row missing projected field: %+v", j)
 		}
+		// Tag attribution (issue #927): only the release row carries the
+		// requested tag as its git ref; the branch-triggered ci row does not.
+		switch j.Kind {
+		case "release":
+			if j.Ref != "v1.2.3" || !j.TagMatched {
+				t.Errorf("tag-triggered release row must be tag_matched with ref v1.2.3: %+v", j)
+			}
+		case "ci":
+			if j.Ref != "main" || j.TagMatched {
+				t.Errorf("branch-triggered ci row must not be tag_matched: %+v", j)
+			}
+		}
+	}
+	if resp.JobsTagMatched != 1 {
+		t.Errorf("jobs_tag_matched = %d, want 1 (only the release row carries ref v1.2.3): %s", resp.JobsTagMatched, txt)
 	}
 	if len(resp.Deployments) != 2 {
 		t.Fatalf("want 2 deployment records (tag match + version match), got %d: %s", len(resp.Deployments), txt)
@@ -2730,7 +2750,7 @@ func TestMCPGetReleaseStatus(t *testing.T) {
 	// repo busy enough to push them past the newest-limit rows).
 	for i := 0; i < 30; i++ {
 		seedJob(fmt.Sprintf("81%02d", i), state.JobKindSolve, state.JobStatusSucceeded,
-			base.Add(6*time.Hour), ".github/workflows/agent-solve-issue.yml")
+			base.Add(6*time.Hour), ".github/workflows/agent-solve-issue.yml", "main")
 	}
 	txt, isErr = call(6, map[string]any{"repo": repoA, "tag": "v1.2.3"})
 	if isErr {
