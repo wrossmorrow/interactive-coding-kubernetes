@@ -324,6 +324,18 @@ function renderCostRatesCard(root, isAdmin) {
           }
           tr.append(td);
         }
+        // Per-row Remove (issue #924): drops just this model's key from the
+        // pending form. The reserved "default" key stays locked so a stored
+        // table can never price every session at $0 (the hub's
+        // CostRates.Normalize re-adds it on save regardless).
+        if (isAdmin && k !== "default") {
+          const td = el("td", "settings-users-actions");
+          const removeBtn = el("button", "mini-btn", "Remove");
+          removeBtn.type = "button";
+          removeBtn.onclick = () => { delete form.models[k]; status.textContent = ""; draw(); };
+          td.append(removeBtn);
+          tr.append(td);
+        }
         table.append(tr);
       }
       wrap.append(table);
@@ -377,6 +389,19 @@ function renderCostRatesCard(root, isAdmin) {
           } else {
             td.textContent = String(f.toForm(pr[f.key]));
           }
+          tr.append(td);
+        }
+        // Per-row Remove (issue #924): row-scoped delete so removing a kind
+        // no longer requires "Reset to defaults" (which discards every other
+        // pending rate edit). Any kind is removable, including the reserved
+        // "default" — a stored table without it (or with no rows at all)
+        // simply falls back to the UI size presets, like a nil map.
+        if (isAdmin) {
+          const td = el("td", "settings-users-actions");
+          const removeBtn = el("button", "mini-btn", "Remove");
+          removeBtn.type = "button";
+          removeBtn.onclick = () => { delete form.defaultPodRequests[k]; status.textContent = ""; draw(); };
+          td.append(removeBtn);
           tr.append(td);
         }
         prTable.append(tr);
