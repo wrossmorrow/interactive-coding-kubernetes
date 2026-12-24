@@ -1830,6 +1830,10 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 	}
 	cancel()
 
+	// Issue #913: pod resource requests for reservation-based costing. Nil
+	// when the spawner does not implement PodRequestsProvider (LocalSpawner).
+	pr := s.podRequestsFor(spec)
+
 	// The guarded update runs on a context that outlives the spawn: in the
 	// wedged-spawn case this timeout exists for, the deadline has already
 	// fired and cancelled ctx, and a ctx-aware store path (e.g.
@@ -1849,6 +1853,14 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 			// the broadcast below finalizes it — instead of a user exit whose
 			// sandbox must be stopped.
 			if err == nil && existing.Status == sessions.StatusActive && s.spawner != nil && s.spawner.Running(id) {
+				// Issue #913: the pod is live — open the active interval and
+				// stamp pod requests if the settle has not run yet.
+				if existing.ResumedAt == "" {
+					existing.ResumedAt = time.Now().UTC().Format(time.RFC3339)
+				}
+				if pr != nil {
+					existing.PodRequests = pr
+				}
 				existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 				return existing, nil
 			}
@@ -1860,6 +1872,13 @@ func (s *Server) provisionSession(spec SpawnSpec) {
 			existing.Error = err.Error()
 		} else {
 			existing.Status = sessions.StatusActive
+			// Issue #913: the pod is now running — open the active pod
+			// interval (settled on the pause/close transitions) and stamp the
+			// pod's total resource requests.
+			existing.ResumedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+		if pr != nil {
+			existing.PodRequests = pr
 		}
 		existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		return existing, nil
@@ -1921,6 +1940,16 @@ func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 			}
 			if s.spawner != nil && s.spawner.Running(existing.SessionID) {
 				existing.Status = sessions.StatusActive
+				// Issue #913: the pod survived the restart and is running —
+				// open the active interval at the session's start (the pod
+				// has been up since creation; nothing recorded a ResumedAt).
+				if existing.ResumedAt == "" {
+					if existing.StartedAt != "" {
+						existing.ResumedAt = existing.StartedAt
+					} else {
+						existing.ResumedAt = time.Now().UTC().Format(time.RFC3339)
+					}
+				}
 			} else {
 				existing.Status = sessions.StatusPaused
 				existing.Error = "hub restarted while the session was provisioning; sandbox not running"
@@ -2017,6 +2046,9 @@ func (s *Server) ReconcileActiveSandboxes(minAge time.Duration) {
 				return nil, nil
 			}
 			existing.Status = sessions.StatusPaused
+			// Issue #913: the sandbox is gone — settle the open pod-running
+			// interval so the downgrade never bills paused pod time.
+			settleActiveInterval(existing, time.Now())
 			existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 			return existing, nil
 		})
@@ -2247,6 +2279,30 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	case meta.Status == sessions.StatusStarting:
 		return nil, &rejoinError{status: http.StatusConflict, msg: "session is still provisioning; wait for it to become active or paused"}
 	}
+	provider, _ := meta.ModelConfig["provider"].(string)
+	modelID, _ := meta.ModelConfig["modelId"].(string)
+	thinkingLevel, _ := meta.ModelConfig["thinkingLevel"].(string)
+	if provider == "" {
+		provider = s.catalog.DefaultProvider
+	}
+	if modelID == "" {
+		modelID = s.catalog.DefaultModel
+	}
+	// The spawn spec is built up-front (credentials attached just before
+	// Spawn below) so the live-pod fast path can also resolve the pod's
+	// resource requests for the PodRequests stamp (issue #913).
+	spec := SpawnSpec{
+		SessionID:     id,
+		SessionName:   meta.SessionName,
+		SessionKind:   meta.SessionKind,
+		Repo:          meta.Repo,
+		Branch:        meta.Branch,
+		Toolchain:     meta.Toolchain,
+		Size:          meta.Size,
+		Provider:      provider,
+		Model:         modelID,
+		ThinkingLevel: thinkingLevel,
+	}
 	if s.spawner.Running(id) {
 		if meta.Status != sessions.StatusPaused {
 			// Live and healthy (active, or needs-attention with a live
@@ -2255,7 +2311,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 			// flipping the in-memory snapshot, so concurrent metadata
 			// writes survive and a row closed under the lock is not
 			// resurrected.
-			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id)
+			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec))
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -2276,15 +2332,6 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 			return nil, &rejoinError{status: http.StatusServiceUnavailable, msg: "session is paused while its sandbox shuts down; try again shortly"}
 		}
 	}
-	provider, _ := meta.ModelConfig["provider"].(string)
-	modelID, _ := meta.ModelConfig["modelId"].(string)
-	thinkingLevel, _ := meta.ModelConfig["thinkingLevel"].(string)
-	if provider == "" {
-		provider = s.catalog.DefaultProvider
-	}
-	if modelID == "" {
-		modelID = s.catalog.DefaultModel
-	}
 
 	tok := s.tokens.Issue(id)
 	var analystTok string
@@ -2295,22 +2342,11 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	if meta.SessionKind == sessions.KindPlanner {
 		mcpTok = s.issuePlannerMCPToken(meta.SessionID, meta.Repo)
 	}
-	if _, err := s.spawner.Spawn(ctx, SpawnSpec{
-		SessionID:     id,
-		SessionName:   meta.SessionName,
-		SessionKind:   meta.SessionKind,
-		Repo:          meta.Repo,
-		Branch:        meta.Branch,
-		Toolchain:     meta.Toolchain,
-		Size:          meta.Size,
-		Provider:      provider,
-		Model:         modelID,
-		HubURL:        s.hubBaseURL,
-		HubToken:      tok,
-		AnalystToken:  analystTok,
-		McpToken:      mcpTok,
-		ThinkingLevel: thinkingLevel,
-	}); err != nil {
+	spec.HubURL = s.hubBaseURL
+	spec.HubToken = tok
+	spec.AnalystToken = analystTok
+	spec.McpToken = mcpTok
+	if _, err := s.spawner.Spawn(ctx, spec); err != nil {
 		return nil, err
 	}
 
@@ -2326,7 +2362,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
 	// aborts — stopping the orphaned sandbox — instead of writing
 	// Status=active back over the closed row.
-	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id)
+	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec))
 	if err != nil {
 		var re *rejoinError
 		if errors.As(err, &re) {
@@ -2354,8 +2390,10 @@ const rejoinShutdownGrace = 5 * time.Second
 // state layer's guarded read-modify-write Update (PR #635 review): fields
 // committed concurrently survive, and a session closed underneath the
 // rejoin aborts with 409 instead of being resurrected. Shared by the
-// post-Spawn commit and the already-running fast path.
-func (s *Server) commitRejoinActive(ctx context.Context, id string) (*sessions.Metadata, error) {
+// post-Spawn commit and the already-running fast path. pr is the
+// spawner-reported pod resource requests for the rejoin's spec (issue #913),
+// or nil when the spawner does not report them.
+func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions.PodRequests) (*sessions.Metadata, error) {
 	updatedAt := time.Now().UTC().Format(time.RFC3339)
 	return s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
@@ -2367,6 +2405,16 @@ func (s *Server) commitRejoinActive(ctx context.Context, id string) (*sessions.M
 		existing.Status = sessions.StatusActive
 		existing.Running = true
 		existing.UpdatedAt = updatedAt
+		// Issue #913: open the fresh active pod interval (paused → rejoin;
+		// the pause transition cleared ResumedAt) or keep an already-open
+		// interval open (live-pod fast path), and re-stamp the pod's
+		// resource requests.
+		if existing.ResumedAt == "" {
+			existing.ResumedAt = updatedAt
+		}
+		if pr != nil {
+			existing.PodRequests = pr
+		}
 		return existing, nil
 	})
 }
@@ -2718,6 +2766,22 @@ func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
 		waitCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		s.spawner.WaitExit(waitCtx, id)
 		cancel()
+		// Issue #913: the pod stopped — settle the open pod-running
+		// interval. The daemon's paused flush settles it again via ingest;
+		// clearing ResumedAt here first keeps both idempotent. Only settle
+		// once the sandbox is actually gone (a WaitExit timeout must not
+		// close a still-running interval).
+		if !s.spawner.Running(id) {
+			if _, serr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+				if existing == nil {
+					return nil, nil
+				}
+				settleActiveInterval(existing, time.Now())
+				return existing, nil
+			}); serr != nil {
+				log.Printf("hub pause %s: active-interval settle failed: %v", id, serr)
+			}
+		}
 	}
 	meta, err := s.loadMetadata(r.Context(), id)
 	if err != nil {
@@ -2754,6 +2818,21 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		waitCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		s.spawner.WaitExit(waitCtx, id)
 		cancel()
+		// Issue #913: the daemon-close path settled by the pod exiting —
+		// close the open pod-running interval here too (only once the pod
+		// is actually gone); a late daemon closed flush is idempotent
+		// (ResumedAt already cleared).
+		if !s.spawner.Running(id) {
+			if _, serr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+				if existing == nil {
+					return nil, nil
+				}
+				settleActiveInterval(existing, time.Now())
+				return existing, nil
+			}); serr != nil {
+				log.Printf("hub close %s: active-interval settle failed: %v", id, serr)
+			}
+		}
 	} else {
 		// Session is already paused/stopped: finalize directly in hub without booting a pod.
 		// The state layer serializes load+mutate+save inside Update, so a late
@@ -2770,6 +2849,9 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 			existing.UpdatedAt = now
 			existing.EndedAt = now
 			existing.EndReason = "closed"
+			// Issue #913: closing settles the open pod-running interval
+			// (no-op when the pod-stop already settled it).
+			settleActiveInterval(existing, time.Now())
 			return existing, nil
 		})
 		if err != nil {
@@ -3067,6 +3149,28 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		meta.Running = false
 		_ = s.saveMetadata(ctx, meta)
 		return nil, &forkError{status: http.StatusBadGateway, msg: err.Error()}
+	}
+	// Issue #913: the fork's pod is running — open the active interval and
+	// stamp the pod resource requests on the new record (best-effort: a
+	// failed stamp never fails the fork).
+	forkSpec := SpawnSpec{
+		SessionID:     newID,
+		SessionName:   meta.SessionName,
+		SessionKind:   kind,
+		Repo:          meta.Repo,
+		Branch:        meta.Branch,
+		Toolchain:     toolchain,
+		Size:          size,
+		Provider:      provider,
+		Model:         modelID,
+		ThinkingLevel: thinkingLevel,
+	}
+	meta.ResumedAt = time.Now().UTC().Format(time.RFC3339)
+	if pr := s.podRequestsFor(forkSpec); pr != nil {
+		meta.PodRequests = pr
+	}
+	if err := s.saveMetadata(ctx, meta); err != nil {
+		log.Printf("fork %s: failed to stamp active interval: %v", newID, err)
 	}
 	s.broadcastSessionUpdate(meta)
 	return meta, nil

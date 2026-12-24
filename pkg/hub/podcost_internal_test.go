@@ -1,0 +1,504 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
+)
+
+// podCostSpawner implements Spawner + PodRequestsProvider (issue #913) with a
+// caller-controlled running set: Spawn marks the session running, Stop clears
+// it. PodRequests reports a fixed reservation-shaped profile so tests can
+// assert the stamp end to end.
+type podCostSpawner struct {
+	mu      sync.Mutex
+	running map[string]bool
+	epoch   atomic.Int64
+	// endpoint overrides the URL returned by Endpoint (e.g. a fake daemon
+	// httptest server); empty means a dead address.
+	endpoint string
+}
+
+func newPodCostSpawner() *podCostSpawner {
+	return &podCostSpawner{running: map[string]bool{}}
+}
+
+func (f *podCostSpawner) Spawn(_ context.Context, spec SpawnSpec) (string, error) {
+	f.mu.Lock()
+	f.running[spec.SessionID] = true
+	f.mu.Unlock()
+	f.epoch.Add(1)
+	return fmt.Sprintf("http://127.0.0.1:%d", 9000+f.epoch.Load()%1000), nil
+}
+
+func (f *podCostSpawner) Endpoint(id string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.running[id] {
+		if f.endpoint == "" {
+			return "http://127.0.0.1:9", true
+		}
+		return f.endpoint, true
+	}
+	return "", false
+}
+
+func (f *podCostSpawner) Running(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running[id]
+}
+
+func (f *podCostSpawner) RunningSet(_ context.Context) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]bool, len(f.running))
+	for id, r := range f.running {
+		if r {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+func (f *podCostSpawner) WaitExit(context.Context, string) {}
+
+func (f *podCostSpawner) Stop(_ context.Context, id string) error {
+	f.mu.Lock()
+	delete(f.running, id)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *podCostSpawner) CloseAll() error { return nil }
+
+func (f *podCostSpawner) PodRequests(SpawnSpec) sessions.PodRequests {
+	return sessions.PodRequests{CPUMillis: 1550, MemBytes: 2<<30 + 64<<20, EphemeralBytes: 4 << 30}
+}
+
+// TestMergeHubMetadataPreservesPodCostFields verifies PodRequests/ActiveSec/
+// ResumedAt are hub-owned across daemon flushes: a flush may neither forge
+// requests nor wipe (or re-open) the active-lifetime ledger.
+func TestMergeHubMetadataPreservesPodCostFields(t *testing.T) {
+	t.Parallel()
+	existing := &sessions.Metadata{
+		SessionID:   "sess-913",
+		Status:      sessions.StatusActive,
+		StartedAt:   "2026-01-01T00:00:00Z",
+		PodRequests: &sessions.PodRequests{CPUMillis: 2050, MemBytes: 4 << 30, EphemeralBytes: 8 << 30},
+		ActiveSec:   120.5,
+		ResumedAt:   "2026-01-01T01:00:00Z",
+	}
+	incoming := &sessions.Metadata{
+		SessionID:   "sess-913",
+		Status:      sessions.StatusActive,
+		PodRequests: &sessions.PodRequests{CPUMillis: 1, MemBytes: 1, EphemeralBytes: 1},
+		ActiveSec:   999,
+		ResumedAt:   "2026-02-02T00:00:00Z",
+	}
+	mergeHubMetadata(incoming, existing, false)
+	if incoming.PodRequests == nil || incoming.PodRequests.CPUMillis != 2050 || incoming.PodRequests.MemBytes != 4<<30 || incoming.PodRequests.EphemeralBytes != 8<<30 {
+		t.Fatalf("PodRequests = %+v, want the hub-stamped record", incoming.PodRequests)
+	}
+	if incoming.ActiveSec != 120.5 {
+		t.Fatalf("ActiveSec = %v, want the hub-accrued ledger preserved", incoming.ActiveSec)
+	}
+	if incoming.ResumedAt != "2026-01-01T01:00:00Z" {
+		t.Fatalf("ResumedAt = %q, want the hub-stamped interval start preserved", incoming.ResumedAt)
+	}
+}
+
+// TestSettleActiveInterval covers the pod-running interval accounting:
+// ResumedAt-path accrual, the one-shot StartedAt fallback for legacy
+// sessions, idempotence against duplicate pause/close signals, the
+// negative-interval clamp, and the unparseable-stamp drop.
+func TestSettleActiveInterval(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("resumed path accrues and clears", func(t *testing.T) {
+		m := &sessions.Metadata{ActiveSec: 10, ResumedAt: now.Add(-2 * time.Hour).Format(time.RFC3339)}
+		settleActiveInterval(m, now)
+		if m.ActiveSec != 10+7200 {
+			t.Fatalf("ActiveSec = %v, want 7210", m.ActiveSec)
+		}
+		if m.ResumedAt != "" {
+			t.Fatalf("ResumedAt = %q, want cleared", m.ResumedAt)
+		}
+		// Idempotent: a duplicate signal (late daemon flush + hub handler)
+		// is a no-op once ResumedAt is cleared and no new interval opened.
+		settleActiveInterval(m, now.Add(time.Hour))
+		if m.ActiveSec != 10+7200 {
+			t.Fatalf("ActiveSec after duplicate settle = %v, want unchanged 7210", m.ActiveSec)
+		}
+	})
+
+	t.Run("legacy StartedAt fallback accrues once", func(t *testing.T) {
+		m := &sessions.Metadata{StartedAt: now.Add(-time.Hour).Format(time.RFC3339)}
+		settleActiveInterval(m, now)
+		if m.ActiveSec != 3600 {
+			t.Fatalf("ActiveSec = %v, want 3600 (StartedAt fallback)", m.ActiveSec)
+		}
+		settleActiveInterval(m, now.Add(time.Hour))
+		if m.ActiveSec != 3600 {
+			t.Fatalf("ActiveSec after duplicate settle = %v, want unchanged 3600 (fallback is one-shot)", m.ActiveSec)
+		}
+	})
+
+	t.Run("negative interval clamps to zero", func(t *testing.T) {
+		m := &sessions.Metadata{ResumedAt: now.Add(time.Hour).Format(time.RFC3339)}
+		settleActiveInterval(m, now)
+		if m.ActiveSec != 0 {
+			t.Fatalf("ActiveSec = %v, want 0 (clamped)", m.ActiveSec)
+		}
+		if m.ResumedAt != "" {
+			t.Fatalf("ResumedAt = %q, want cleared", m.ResumedAt)
+		}
+	})
+
+	t.Run("unparseable stamp is dropped without accruing", func(t *testing.T) {
+		m := &sessions.Metadata{ResumedAt: "not-a-timestamp"}
+		settleActiveInterval(m, now)
+		if m.ActiveSec != 0 || m.ResumedAt != "" {
+			t.Fatalf("meta = %+v, want dropped stamp and zero accrual", m)
+		}
+	})
+
+	t.Run("nil meta is a no-op", func(t *testing.T) {
+		settleActiveInterval(nil, now)
+	})
+}
+
+// waitForStatus polls GET /api/sessions/{id} until the status matches want.
+func waitForStatus(t *testing.T, url, id string, want sessions.Status) sessions.Metadata {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var m sessions.Metadata
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(url + "/api/sessions/" + id)
+		if err == nil {
+			_ = json.NewDecoder(resp.Body).Decode(&m)
+			_ = resp.Body.Close()
+			if m.Status == want {
+				return m
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for session %s status %q (last %q)", id, want, m.Status)
+	return m
+}
+
+func getSessionMeta(t *testing.T, url, id string) sessions.Metadata {
+	t.Helper()
+	resp, err := http.Get(url + "/api/sessions/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var m sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func putDaemonMeta(t *testing.T, url, id string, meta sessions.Metadata, tok string) {
+	t.Helper()
+	b, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodPut, url+"/internal/sessions/"+id+"/objects/metadata.json", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("daemon flush status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestPodRequestsAndActiveIntervalLifecycle exercises the full hub-side
+// costing flow over the HTTP surface: spawn stamps PodRequests + ResumedAt,
+// daemon flushes preserve them, pause settles the interval, rejoin re-opens
+// it, and close settles again without double-counting.
+func TestPodRequestsAndActiveIntervalLifecycle(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := newPodCostSpawner()
+
+	// Fake daemon: /api/pause and /api/close "exit" the sandbox by clearing
+	// the spawner's running set, mirroring the real daemon shutdown. Close
+	// additionally flushes closed metadata through the hub's ingest surface
+	// (like the real daemon's terminal upload).
+	var hubBase string
+	var srv *Server
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/pause" || r.URL.Path == "/api/close" {
+			sp.mu.Lock()
+			var ids []string
+			for k := range sp.running {
+				ids = append(ids, k)
+				delete(sp.running, k)
+			}
+			sp.mu.Unlock()
+			if r.URL.Path == "/api/close" {
+				for _, id := range ids {
+					b, serr := store.Get(context.Background(), sessions.MetadataKey(id))
+					if serr != nil {
+						continue
+					}
+					var sess sessions.Metadata
+					if json.Unmarshal(b, &sess) != nil {
+						continue
+					}
+					sess.Status = sessions.StatusClosed
+					sess.EndedAt = time.Now().UTC().Format(time.RFC3339)
+					out, _ := json.Marshal(&sess)
+					req, _ := http.NewRequest(http.MethodPut, hubBase+"/internal/sessions/"+id+"/objects/metadata.json", bytes.NewReader(out))
+					req.Header.Set("Authorization", "Bearer "+srv.tokens.Issue(id))
+					req.Header.Set("Content-Type", "application/json")
+					if resp, perr := http.DefaultClient.Do(req); perr == nil {
+						_ = resp.Body.Close()
+					}
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer daemon.Close()
+	sp.endpoint = daemon.URL
+
+	srv = NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+	hubBase = ts.URL
+
+	// 1. CREATE → provision stamps PodRequests + opens the interval.
+	resp := postJSONRaw(t, ts.URL+"/api/sessions", map[string]any{"name": "costing", "toolchain": "golang"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d", resp.StatusCode)
+	}
+	var created sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	id := created.SessionID
+	waitForStatus(t, ts.URL, id, sessions.StatusActive)
+
+	m := getSessionMeta(t, ts.URL, id)
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 1550 || m.PodRequests.MemBytes != 2<<30+64<<20 || m.PodRequests.EphemeralBytes != 4<<30 {
+		t.Fatalf("spawn did not stamp PodRequests: %+v", m.PodRequests)
+	}
+	if m.ResumedAt == "" {
+		t.Fatal("spawn did not stamp ResumedAt")
+	}
+	resumedAfterSpawn := m.ResumedAt
+
+	// 2. A daemon flush may not forge or wipe the hub-owned fields.
+	tok := srv.tokens.Issue(id)
+	putDaemonMeta(t, ts.URL, id, sessions.Metadata{
+		SessionID: id, Status: sessions.StatusActive,
+		PodRequests: &sessions.PodRequests{CPUMillis: 1}, ActiveSec: 4242, ResumedAt: "2020-01-01T00:00:00Z",
+	}, tok)
+	m = getSessionMeta(t, ts.URL, id)
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 1550 {
+		t.Fatalf("daemon flush forged PodRequests: %+v", m.PodRequests)
+	}
+	if m.ResumedAt != resumedAfterSpawn {
+		t.Fatalf("ResumedAt = %q, want the hub stamp %q preserved", m.ResumedAt, resumedAfterSpawn)
+	}
+
+	// 3. PAUSE settles the interval: wait past the second boundary so the
+	// accrual is visible at RFC3339 (second) precision.
+	time.Sleep(1100 * time.Millisecond)
+	if r := postJSONRaw(t, ts.URL+"/api/sessions/"+id+"/pause", map[string]any{}); r.StatusCode != http.StatusOK {
+		bb, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		t.Fatalf("pause status = %d: %s", r.StatusCode, string(bb))
+	} else {
+		_ = r.Body.Close()
+	}
+	m = getSessionMeta(t, ts.URL, id)
+	if m.ResumedAt != "" {
+		t.Fatalf("ResumedAt = %q, want cleared after pause", m.ResumedAt)
+	}
+	if m.ActiveSec < 1 {
+		t.Fatalf("ActiveSec = %v, want >= 1 after pause", m.ActiveSec)
+	}
+	activeAfterPause := m.ActiveSec
+
+	// 4. REJOIN re-opens a fresh interval without touching the ledger.
+	if r := postJSONRaw(t, ts.URL+"/api/sessions/"+id+"/rejoin", map[string]any{}); r.StatusCode != http.StatusOK {
+		t.Fatalf("rejoin status = %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+	waitForStatus(t, ts.URL, id, sessions.StatusActive)
+	m = getSessionMeta(t, ts.URL, id)
+	if m.ResumedAt == "" {
+		t.Fatal("rejoin did not stamp ResumedAt")
+	}
+	if m.ActiveSec != activeAfterPause {
+		t.Fatalf("ActiveSec = %v, want unchanged %v after rejoin", m.ActiveSec, activeAfterPause)
+	}
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 1550 {
+		t.Fatalf("rejoin lost PodRequests: %+v", m.PodRequests)
+	}
+
+	// 5. CLOSE settles the second interval on top of the first.
+	time.Sleep(1100 * time.Millisecond)
+	if r := postJSONRaw(t, ts.URL+"/api/sessions/"+id+"/close", map[string]any{}); r.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+	m = getSessionMeta(t, ts.URL, id)
+	if m.Status != sessions.StatusClosed {
+		t.Fatalf("status = %q, want closed", m.Status)
+	}
+	if m.ResumedAt != "" {
+		t.Fatalf("ResumedAt = %q, want cleared after close", m.ResumedAt)
+	}
+	if m.ActiveSec < activeAfterPause+1 {
+		t.Fatalf("ActiveSec = %v, want >= %v after close", m.ActiveSec, activeAfterPause+1)
+	}
+}
+
+// TestDaemonPausedFlushSettlesInterval verifies the ingest-side settle: a
+// daemon-driven paused flush accrues the open interval exactly once, and a
+// duplicate paused flush does not double-count.
+func TestDaemonPausedFlushSettlesInterval(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-paused-flush",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusActive,
+		StartedAt:   time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:   time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	tok := srv.tokens.Issue("sess-paused-flush")
+	putDaemonMeta(t, ts.URL, "sess-paused-flush", sessions.Metadata{
+		SessionID: "sess-paused-flush", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+	}, tok)
+
+	m := getSessionMeta(t, ts.URL, "sess-paused-flush")
+	if m.Status != sessions.StatusPaused {
+		t.Fatalf("status = %q, want paused", m.Status)
+	}
+	if m.ResumedAt != "" {
+		t.Fatalf("ResumedAt = %q, want cleared by the paused flush", m.ResumedAt)
+	}
+	if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+		t.Fatalf("ActiveSec = %v, want ~3600 (the hour before the paused flush)", m.ActiveSec)
+	}
+
+	// Duplicate paused flush: no double-counting.
+	putDaemonMeta(t, ts.URL, "sess-paused-flush", sessions.Metadata{
+		SessionID: "sess-paused-flush", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+	}, tok)
+	m2 := getSessionMeta(t, ts.URL, "sess-paused-flush")
+	if m2.ActiveSec < 3599 || m2.ActiveSec > 3601 {
+		t.Fatalf("ActiveSec after duplicate paused flush = %v, want unchanged ~3600", m2.ActiveSec)
+	}
+}
+
+// TestArchiveDerivesActiveSecForAutomatedSessions verifies the archive ingest
+// path: automated sessions derive ActiveSec from the StartedAt/EndedAt span,
+// an explicit pod_requests payload stamps PodRequests, and re-archives that
+// omit it preserve the stamped record.
+func TestArchiveDerivesActiveSecForAutomatedSessions(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{Store: store, Catalog: piconfig.DefaultCatalog(), ArchiveSinkToken: "sink-tok"})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	postArchive := func(t *testing.T, sessionID, kind, metaJSON string) {
+		t.Helper()
+		var form bytes.Buffer
+		mw := multipart.NewWriter(&form)
+		part, err := mw.CreateFormFile("metadata", "metadata.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write([]byte(metaJSON)); err != nil {
+			t.Fatal(err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/archive", &form)
+		req.Header.Set("Authorization", "Bearer sink-tok")
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("archive status = %d", resp.StatusCode)
+		}
+	}
+
+	// Automated session with a 1h span and explicit pod_requests.
+	postArchive(t, "sess-arc-913", "review", `{"session_id":"sess-arc-913","session_kind":"review","session_name":"arc","started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T01:00:00Z","end_reason":"closed","pod_requests":{"cpu_millis":3000,"mem_bytes":8589934592,"ephemeral_bytes":8589934592}}`)
+	m := getSessionMeta(t, ts.URL, "sess-arc-913")
+	if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+		t.Fatalf("ActiveSec = %v, want ~3600 (derived from the archive span)", m.ActiveSec)
+	}
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 3000 || m.PodRequests.MemBytes != 8589934592 || m.PodRequests.EphemeralBytes != 8589934592 {
+		t.Fatalf("PodRequests = %+v, want the archive payload stamped", m.PodRequests)
+	}
+
+	// Re-archive without pod_requests: the stamped record is preserved.
+	postArchive(t, "sess-arc-913", "review", `{"session_id":"sess-arc-913","session_kind":"review","session_name":"arc","started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T01:00:00Z","end_reason":"closed"}`)
+	m = getSessionMeta(t, ts.URL, "sess-arc-913")
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 3000 {
+		t.Fatalf("re-archive wiped PodRequests: %+v", m.PodRequests)
+	}
+	if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+		t.Fatalf("ActiveSec = %v after re-archive, want preserved ~3600", m.ActiveSec)
+	}
+
+	// Non-automated archived session: no lifetime derivation.
+	postArchive(t, "sess-planner-913", "planner", `{"session_id":"sess-planner-913","session_kind":"planner","session_name":"pl","started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T01:00:00Z","end_reason":"closed"}`)
+	m = getSessionMeta(t, ts.URL, "sess-planner-913")
+	if m.ActiveSec != 0 {
+		t.Fatalf("ActiveSec = %v, want 0 (derivation is automated-only)", m.ActiveSec)
+	}
+}

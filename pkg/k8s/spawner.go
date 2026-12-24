@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // PodSpawner implements hub.Spawner by managing per-session sandbox Pods in
@@ -421,6 +422,15 @@ func (p *PodSpawner) RunningSet(ctx context.Context) (map[string]bool, error) {
 		}
 	}
 	return out, nil
+}
+
+// PodRequests implements hub.PodRequestsProvider (issue #913): it renders the
+// sandbox pod for spec and totals its container resource requests (agent +
+// envoy/decision-point/github-auth sidecars) so the hub can stamp
+// sessions.Metadata.PodRequests at spawn/rejoin time. BuildSandboxPod is a
+// pure render, so this never touches the cluster.
+func (p *PodSpawner) PodRequests(spec hub.SpawnSpec) sessions.PodRequests {
+	return SumPodRequests(BuildSandboxPod(p.cfg, spec))
 }
 
 func (p *PodSpawner) WaitExit(ctx context.Context, sessionID string) {

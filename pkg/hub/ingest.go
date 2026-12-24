@@ -129,6 +129,16 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			_, err = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 				if existing != nil {
 					mergeHubMetadata(&incoming, existing, s.enforceAuthz)
+					// Daemon-driven transition out of running (idle pause or
+					// daemon close) settles the open pod-running interval
+					// (issue #913). Only the post-merge terminal status
+					// counts: daemon-driven paused/closed transitions win
+					// the merge, while preserved starting/needs-attention
+					// keeps the interval open. Idempotent: settleActiveInterval
+					// no-ops once ResumedAt is cleared.
+					if incoming.Status == sessions.StatusPaused || incoming.Status == sessions.StatusClosed {
+						settleActiveInterval(&incoming, time.Now())
+					}
 				} else {
 					// Hub-owned ledger (issue #594): on a first flush with no
 					// stored metadata there is no hub record to preserve, so any
@@ -141,6 +151,12 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					// drop above and mergeHubMetadata's unconditional overwrite);
 					// only the hub's reverse lookup may stamp TaskID.
 					incoming.TaskID = ""
+					// Same invariant for the hub-owned compute-cost fields
+					// (issue #913): a first flush must not seed daemon-supplied
+					// pod requests / active lifetime.
+					incoming.PodRequests = nil
+					incoming.ActiveSec = 0
+					incoming.ResumedAt = ""
 				}
 				return &incoming, nil
 			})
@@ -343,6 +359,52 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	// Hub-owned archive flag is authoritative: daemon flushes never carry it.
 	incoming.Archived = existing.Archived
 	incoming.ArchivedAt = existing.ArchivedAt
+	// Hub-owned compute-cost fields (issue #913) are authoritative: the hub
+	// stamps PodRequests at spawn/rejoin and accrues ActiveSec / clears
+	// ResumedAt on pod-stop transitions, and daemon flushes never carry any of
+	// them — a flush must not forge requests nor wipe the lifetime ledger.
+	incoming.PodRequests = existing.PodRequests
+	incoming.ActiveSec = existing.ActiveSec
+	incoming.ResumedAt = existing.ResumedAt
+}
+
+// settleActiveInterval closes the current pod-running interval on meta
+// (issue #913): it accrues max(0, now - intervalStart) seconds into ActiveSec
+// and clears ResumedAt. intervalStart is ResumedAt, falling back to StartedAt
+// for sessions that predate ResumedAt tracking (their only pod-running
+// interval began at session creation). Callers invoke it when the session has
+// left a running status (active/starting/needs-attention → paused/closed) or
+// the hub has stopped the pod; the fallback accrues only once (ActiveSec > 0
+// means a fallback already ran), so duplicate pause/close signals from the
+// hub handler and the daemon flush are idempotent no-ops.
+func settleActiveInterval(meta *sessions.Metadata, now time.Time) {
+	if meta == nil {
+		return
+	}
+	var start time.Time
+	if meta.ResumedAt != "" {
+		t, err := time.Parse(time.RFC3339, meta.ResumedAt)
+		if err != nil {
+			// Unparseable stamp: drop it without accruing rather than wedge
+			// the interval open forever.
+			meta.ResumedAt = ""
+			return
+		}
+		start = t
+	} else {
+		if meta.ActiveSec > 0 || meta.StartedAt == "" {
+			return
+		}
+		t, err := time.Parse(time.RFC3339, meta.StartedAt)
+		if err != nil {
+			return
+		}
+		start = t
+	}
+	if d := now.Sub(start); d > 0 {
+		meta.ActiveSec += d.Seconds()
+	}
+	meta.ResumedAt = ""
 }
 
 func (s *Server) handleInternalGetObject(w http.ResponseWriter, r *http.Request) {

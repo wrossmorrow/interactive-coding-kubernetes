@@ -133,6 +133,11 @@ type agentrunnerArchiveMetadata struct {
 	Stats           map[string]any            `json:"stats,omitempty"`
 	WipPatchBaseSHA string                    `json:"wip_patch_base_sha,omitempty"`
 	ResourceSummary *sessions.ResourceSummary `json:"resource_summary,omitempty"`
+	// PodRequests optionally carries the sandbox pod's total resource
+	// requests (agent + sidecars) for reservation-based compute costing
+	// (issue #913): future-proofing for gar Downward API reporting. Absent
+	// for archives emitted before the field existed.
+	PodRequests *sessions.PodRequests `json:"pod_requests,omitempty"`
 }
 
 // WIP patch caps. A rescued write-branch patch is expected to stay small; the
@@ -307,6 +312,22 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		meta.WipPatchBaseSHA = strings.TrimSpace(in.WipPatchBaseSHA)
 	}
 	meta.ResourceSummary = in.ResourceSummary
+	meta.PodRequests = in.PodRequests
+	// Issue #913: archived automated sessions never pause — the whole
+	// session lifetime is pod-running time. Derive ActiveSec from the
+	// archive's StartedAt/EndedAt span on terminal updates when no
+	// lifetime signal was recorded (ActiveSec == 0; the payload never
+	// carries ActiveSec, and today's pod_requests shape has no lifetime
+	// fields, so the derivation fires for every automated terminal
+	// archive). Active updates keep their EndedAt unset, so they never
+	// derive.
+	if !isActiveUpdate && kind.IsAutomated() && meta.ActiveSec == 0 {
+		if st, serr := time.Parse(time.RFC3339, startedAt); serr == nil {
+			if en, eerr := time.Parse(time.RFC3339, endedAt); eerr == nil && en.After(st) {
+				meta.ActiveSec = en.Sub(st).Seconds()
+			}
+		}
+	}
 	if isActiveUpdate {
 		meta.Status = sessions.StatusActive
 		meta.UpdatedAt = now
@@ -394,6 +415,21 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// mergeHubMetadata and the IssueNumbers preservation above).
 		if len(meta.IssueRefs) == 0 && existing != nil && len(existing.IssueRefs) > 0 {
 			meta.IssueRefs = existing.IssueRefs
+		}
+		// Issue #913: the pod requests and active-lifetime ledger are
+		// hub-owned across archive updates (mirror mergeHubMetadata): the
+		// archive payload never carries ActiveSec/ResumedAt, and a re-archive
+		// omitting pod_requests must not wipe the stamped requests.
+		if existing != nil {
+			if meta.PodRequests == nil {
+				meta.PodRequests = existing.PodRequests
+			}
+			if meta.ActiveSec == 0 {
+				meta.ActiveSec = existing.ActiveSec
+			}
+			if meta.ResumedAt == "" {
+				meta.ResumedAt = existing.ResumedAt
+			}
 		}
 		// Hub-owned planner draft-submission ledger (issue #594): written solely
 		// by the hub in SubmitPlannerDrafts, so the ledger must be carried over
