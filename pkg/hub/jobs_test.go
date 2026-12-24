@@ -453,6 +453,199 @@ func TestWebhookWorkflowRunDispatchCorrelationGuards(t *testing.T) {
 			t.Fatalf("time-bounded dispatch job = kind %q, want release", job.Kind)
 		}
 	})
+
+	t.Run("tag recorded on the Tag field correlates", func(t *testing.T) {
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		ctx := context.Background()
+		// The dispatch-cut shape (issue #933): the cut tag rides on
+		// ExternalRef.Tag while Ref keeps the dispatch ref (main). The
+		// correlation reads the Tag and the delivery enters release context.
+		if _, err := jobs.CreateJob(ctx, &state.Job{
+			Repo:      "o/r",
+			Kind:      state.JobKindRelease,
+			Status:    state.JobStatusQueued,
+			CreatedAt: created.Add(-time.Minute),
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions",
+				Workflow: "containers.yml",
+				Ref:      "main",
+				Tag:      "v1.2.3",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		postWorkflowRun(t, srv, dispatchBody(964, created.Format(time.RFC3339)))
+		job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "964", 1)
+		if err != nil {
+			t.Fatalf("Tag-field dispatch correlation: %v", err)
+		}
+		if job.Kind != state.JobKindRelease {
+			t.Fatalf("Tag-field correlated dispatch job = kind %q, want release", job.Kind)
+		}
+	})
+
+	t.Run("name-only delivery cannot pin an unrelated queued row", func(t *testing.T) {
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		ctx := context.Background()
+		// The workflow filter is mandatory (issue #933): a delivery with no
+		// path (name "publish" instead) must never pin the repo's only
+		// outstanding queued version-ref row for a DIFFERENT workflow
+		// (containers.yml) — before the filter was mandatory, the empty
+		// delivery target skipped the comparison and pinned it.
+		seedDispatchRow(ctx, t, jobs, "v1.2.3", created.Add(-time.Minute))
+		nameOnlyBody := `{"action":"requested","workflow_run":{"id":965,` +
+			`"name":"publish","run_attempt":1,"head_branch":"","status":"requested",` +
+			`"event":"workflow_dispatch","created_at":"` + created.Format(time.RFC3339) +
+			`"},"repository":{"full_name":"o/r"}}`
+		postWorkflowRun(t, srv, nameOnlyBody)
+		if _, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "965", 1); err == nil {
+			t.Fatal("a name-only delivery must not pin an unrelated queued row, got a job row")
+		}
+	})
+}
+
+// TestWebhookWorkflowRunAdoptsDispatchPlaceholder covers the issue #933
+// placeholder link: a workflow_dispatch delivery that matches exactly one
+// outstanding queued, run-id-less placeholder for the same repo+workflow
+// adopts it (the delivery's run id is stamped onto the placeholder), so the
+// row stays a single one across deliveries instead of a phantom queued row
+// beside a separate webhook row. Later deliveries upsert the adopted row;
+// the dispatch-recorded metadata (Ref, Tag) survives.
+func TestWebhookWorkflowRunAdoptsDispatchPlaceholder(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	seeded, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:      "o/r",
+		Kind:      state.JobKindRelease,
+		Status:    state.JobStatusQueued,
+		CreatedAt: now.Add(-time.Minute),
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions",
+			Workflow: "release.yml",
+			Ref:      "trunk",
+			Tag:      "v1.2.3",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The queued delivery for the dispatched run: adopts the placeholder.
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":970,"name":"Release",`+
+		`"path":".github/workflows/release.yml","run_attempt":1,"head_branch":"trunk",`+
+		`"status":"requested","event":"workflow_dispatch","created_at":"`+now.Format(time.RFC3339)+
+		`"},"repository":{"full_name":"o/r"}}`)
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "970", 1)
+	if err != nil {
+		t.Fatalf("the queued delivery did not adopt the placeholder: %v", err)
+	}
+	if job.ID != seeded.ID {
+		t.Fatalf("run 970 resolved to job %s, want the seeded placeholder %s", job.ID, seeded.ID)
+	}
+	if job.Status != state.JobStatusQueued {
+		t.Fatalf("adopted job status = %q, want queued", job.Status)
+	}
+	if job.ExternalRef == nil || job.ExternalRef.Ref != "trunk" || job.ExternalRef.Tag != "v1.2.3" {
+		t.Fatalf("adoption lost the dispatch metadata: %+v", job.ExternalRef)
+	}
+	// No phantom row beside the adopted one: the repo still holds exactly
+	// one ledger row, and the run owns exactly that row.
+	all, err := jobs.ListJobsByRepo(ctx, "o/r", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].ID != seeded.ID {
+		t.Fatalf("repo holds %d job rows after adoption, want exactly the adopted placeholder", len(all))
+	}
+	// A later delivery upserts the same row (terminal status + conclusion).
+	postWorkflowRun(t, srv, `{"action":"completed","workflow_run":{"id":970,"name":"Release",`+
+		`"path":".github/workflows/release.yml","run_attempt":1,"head_branch":"trunk",`+
+		`"status":"completed","conclusion":"success"},"repository":{"full_name":"o/r"}}`)
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "970", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.ID != seeded.ID || job.Status != state.JobStatusSucceeded || job.Conclusion != "success" {
+		t.Fatalf("later delivery = job %s %q/%q, want the adopted row succeeded/success", job.ID, job.Status, job.Conclusion)
+	}
+	rows, err := jobs.ListJobsByRun(ctx, "github_actions", "o/r", "970")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("run 970 owns %d rows, want the single adopted row (no reaper phantom)", len(rows))
+	}
+}
+
+// TestWebhookWorkflowRunAdoptsPlaceholderRefGuard covers the issue #933
+// re-review tightening: a workflow_dispatch delivery that carries a
+// non-empty head_branch never adopts a placeholder recorded on a *different*
+// ref — an unrelated manual dispatch of the same workflow (an operator
+// hotfix from the GitHub UI, no hub ledger row) cannot bind an outstanding
+// cut placeholder to its run and become tag-attributable evidence for the
+// wrong release. A ref-less delivery (the ordinary ref-less hub dispatch
+// shape) is unaffected: the filter only applies when the payload carries a
+// ref, so the normal adoption path keeps working.
+func TestWebhookWorkflowRunAdoptsPlaceholderRefGuard(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	seeded, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:      "o/r",
+		Kind:      state.JobKindRelease,
+		Status:    state.JobStatusQueued,
+		CreatedAt: now.Add(-time.Minute),
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions",
+			Workflow: "release.yml",
+			Ref:      "trunk",
+			Tag:      "v1.2.3",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unrelated manual dispatch of release.yml on a different ref, delivered
+	// before the cut's own run: the placeholder must not be stamped.
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":971,"name":"Release",`+
+		`"path":".github/workflows/release.yml","run_attempt":1,"head_branch":"hotfix-branch",`+
+		`"status":"requested","event":"workflow_dispatch","created_at":"`+now.Format(time.RFC3339)+
+		`"},"repository":{"full_name":"o/r"}}`)
+	fresh, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "971", 1)
+	if err != nil {
+		t.Fatalf("mismatched-ref delivery created no row of its own: %v", err)
+	}
+	if fresh.ID == seeded.ID {
+		t.Fatal("the mismatched-ref delivery adopted the placeholder: it must stay a separate row")
+	}
+	all, err := jobs.ListJobsByRepo(ctx, "o/r", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range all {
+		if j.ID == seeded.ID && (j.ExternalRef == nil || j.ExternalRef.RunID != "") {
+			t.Fatalf("placeholder was adopted by the mismatched-ref delivery: %+v", j.ExternalRef)
+		}
+	}
+	// The cut's own ref-less delivery still adopts the placeholder (the
+	// filter only applies when the payload carries a ref).
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":972,"name":"Release",`+
+		`"path":".github/workflows/release.yml","run_attempt":1,`+
+		`"status":"requested","event":"workflow_dispatch","created_at":"`+now.Format(time.RFC3339)+
+		`"},"repository":{"full_name":"o/r"}}`)
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "972", 1)
+	if err != nil {
+		t.Fatalf("the ref-less delivery did not adopt the placeholder: %v", err)
+	}
+	if job.ID != seeded.ID || job.ExternalRef == nil || job.ExternalRef.Tag != "v1.2.3" {
+		t.Fatalf("ref-less adoption = job %s %+v, want the seeded placeholder with its Tag", job.ID, job.ExternalRef)
+	}
 }
 
 // TestWebhookWorkflowRunSkippedRuns covers the gated no-op handling
