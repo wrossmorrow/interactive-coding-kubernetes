@@ -15750,6 +15750,25 @@ test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-ra
   const inputs = settingsByClass(view, "settings-cost-num");
   assert.equal(inputs.length, 7, "4 token-rate fields + 3 compute fields for the one model");
 
+  // Column alignment (issue #940): every model-rates row aligns with the
+  // header, including the reserved "default" row which stays locked against
+  // Remove — the admin branch still emits the trailing empty cell.
+  const adminTables = settingsByClass(view, "settings-users-table");
+  const adminModelTable = adminTables.find((t) => settingsTexts(t).includes("Input $/1M"));
+  assert.ok(adminModelTable, "model-rates table renders for admins");
+  const adminRows = adminModelTable.children.filter((c) => c.tagName === "TR");
+  assert.ok(adminRows.length >= 2, "model-rates table has a header + at least one row");
+  assert.equal(adminRows[0].children.length, 6, "model-rates header carries the trailing action <th>");
+  for (const row of adminRows.slice(1)) {
+    assert.equal(row.children.length, 6, "admin row column count aligns with the header");
+    if (settingsTexts(row).includes("default")) {
+      assert.ok(
+        !settingsButton(row, "Remove"),
+        "reserved default model row stays locked against Remove"
+      );
+    }
+  }
+
   // Edit the output rate, then Save PUTs { models, compute }.
   inputs[1].value = "20"; // fields order: input, output, cacheRead, cacheWrite
   inputs[1].oninput();
@@ -15769,7 +15788,7 @@ test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-ra
   assert.equal(puts[0].compute.cpuPerHour, 0.05, "untouched compute rate preserved");
   assert.equal(puts[0].compute.gbPerHour, 0.005);
   assert.equal(puts[0].compute.ephemeralGbPerHour, 0, "missing ephemeral rate defaults to 0");
-  assert.deepEqual(puts[0].compute.defaultPodRequests, {}, "empty pod-request fallback map serializes empty");
+  assert.ok(!("defaultPodRequests" in puts[0].compute), "empty pod-request map is omitted from the PUT body (issue #940)");
 
   // Reset re-submits the server-provided defaults.
   const reset = settingsButton(view, "Reset to defaults");
@@ -16059,7 +16078,10 @@ test("#settings cost rates card: read-only for non-admins", async () => {
       success: true,
       cost_rates: {
         models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
-        compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+        compute: {
+          cpuPerHour: 0.05, gbPerHour: 0.005,
+          defaultPodRequests: { default: { cpu_millis: 1000, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 } },
+        },
       },
     },
   });
@@ -16071,6 +16093,21 @@ test("#settings cost rates card: read-only for non-admins", async () => {
   assert.ok(!settingsButton(view, "Reset to defaults"), "no Reset button for non-admins");
   // The rates still render as plain cells (table text nodes carry the values).
   assert.ok(settingsTexts(view).includes("15"), "output rate renders read-only");
+  // Column alignment (issue #940): the header carries a trailing action <th>
+  // for every row; non-admin rows must emit the matching trailing cell or
+  // the read-only tables misalign by one column.
+  const tables = settingsByClass(view, "settings-users-table");
+  const modelTable = tables.find((t) => settingsTexts(t).includes("Input $/1M"));
+  const podTable = tables.find((t) => settingsTexts(t).includes("CPU cores"));
+  for (const [name, table] of [["model-rates", modelTable], ["pod-requests", podTable]]) {
+    assert.ok(table, `${name} table renders read-only`);
+    const rows = table.children.filter((c) => c.tagName === "TR");
+    assert.ok(rows.length >= 2, `${name} table has a header + at least one row`);
+    const headCells = rows[0].children.length;
+    for (const row of rows.slice(1)) {
+      assert.equal(row.children.length, headCells, `${name} row column count aligns with the header`);
+    }
+  }
 });
 
 test("#settings display prefs persist to localStorage (theme + transcript defaults)", async () => {

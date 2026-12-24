@@ -14,20 +14,24 @@ package hub
 //   - grace (~60s): no "settled" verdict before GitHub has had a chance to
 //     fire the tag-triggered workflow_run webhooks;
 //   - fast-fail: the first observed release/deploy job in failed or
-//     cancelled (or a failed/rolled-back deployment record) delivers
-//     immediately — grace never blocks a fast-fail once an observation
-//     exists. Amplification note (issue #925 catch-all): since any
-//     non-housekeeping workflow a tag fires is a release-kind row, a
-//     routine cancellation (concurrency supersession, operator re-push) or
-//     an `if:`-gated skipped run (#822, mapped onto cancelled) of a
-//     non-artifact workflow (lint, scorecard, pages) also counts as
-//     fast-fail evidence — the delivered FAILED hint may be misleading
-//     before the release pipeline finishes; the audit session's own
-//     verdict line (which must call out cancelled work explicitly) stays
-//     authoritative.
-//   - settled: at least one release/deploy observation, all terminal, and
-//     no new/updated observation for the quiet window (so a chained
-//     workflow's later rows are not raced). The settle is also corroborated
+//     genuinely cancelled (or a failed/rolled-back deployment record)
+//     delivers immediately — grace never blocks a fast-fail once an
+//     observation exists. The non-failure terminal conclusion is weighted
+//     per row (issue #934, decided now that the #925 catch-all widened the
+//     population to every non-housekeeping workflow a tag fires): an
+//     `if:`-gated skipped run (#822, mapped onto cancelled) or a neutral
+//     conclusion of an incidental workflow (lint, scorecard, pages) never
+//     did any work and is recorded as a no-op observation — it is NOT
+//     fast-fail evidence, but it is terminal and still counts toward the
+//     quiet window; a cancelled row carrying any other conclusion (a
+//     superseded concurrency run, an operator re-push) is treated as
+//     cancelled artifact work and still fast-fails.
+//   - settled: at least one release/deploy observation, all terminal, at
+//     least one positive observation (a succeeded job or a non-failed
+//     terminal deployment record — a skipped/neutral no-op row alone is no
+//     artifact-success evidence), and no new/updated observation for the
+//     quiet window (so a chained workflow's later rows are not raced). The
+//     settle is also corroborated
 //     with the tag-scoped sources: when the repo posts deployment records,
 //     at least one piece of tag-scoped evidence is required — either a
 //     deployment record for this tag updated at/after the cut, or a ledger
@@ -143,12 +147,17 @@ func (t releaseWatchTiming) withDefaults() releaseWatchTiming {
 
 // releaseWatchObservation is one hub-side fact about the cut: a ledger job
 // row or a deployment record. terminal reports that the fact will not change
-// any more, failed reports a hard failure (a failed/cancelled job, or a
-// failed/rolled-back deployment record).
+// any more, failed reports a hard failure (a failed job, a genuinely
+// cancelled job, or a failed/rolled-back deployment record), and noOp marks a
+// cancelled row whose conclusion is the gated no-op vocabulary ("skipped" /
+// "neutral", issue #934): it never did any work, so it is neither fast-fail
+// evidence nor positive artifact evidence — but it is terminal and counts
+// toward the quiet window.
 type releaseWatchObservation struct {
 	Label     string
 	Terminal  bool
 	Failed    bool
+	NoOp      bool
 	UpdatedAt time.Time
 }
 
@@ -212,10 +221,14 @@ type releaseWatchDecision struct {
 //   - any failed observation delivers FAILED immediately (grace does not
 //     block a fast-fail once an observation exists);
 //   - with at least one observation, past grace, every observation terminal,
-//     nothing updated within the quiet window, and the settle corroborated by
-//     the tag-scoped sources (releaseWatchScope), the release settles;
+//     at least one positive observation (terminal, not failed, not a no-op —
+//     the false-SETTLED guard for issue #934: a ledger whose only rows are
+//     skipped/neutral no-ops is not artifact-success evidence), nothing
+//     updated within the quiet window, and the settle corroborated by the
+//     tag-scoped sources (releaseWatchScope), the release settles;
 //   - past the timeout, deliver TIMEOUT (nothing terminal, an uncorroborated
-//     settle candidate, or a chain that keeps producing rows past the budget).
+//     or all-no-op settle candidate, or a chain that keeps producing rows
+//     past the budget).
 func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, scope releaseWatchScope, now time.Time) releaseWatchDecision {
 	for _, o := range obs {
 		if o.Failed {
@@ -233,15 +246,19 @@ func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, scope re
 	}
 	var latest time.Time
 	terminal := true
+	positive := false
 	for _, o := range obs {
 		if !o.Terminal {
 			terminal = false
+		}
+		if o.Terminal && !o.Failed && !o.NoOp {
+			positive = true
 		}
 		if o.UpdatedAt.After(latest) {
 			latest = o.UpdatedAt
 		}
 	}
-	if terminal && scope.corroboratesSettle() && !now.Before(latest.Add(w.timing.quiet)) {
+	if terminal && positive && scope.corroboratesSettle() && !now.Before(latest.Add(w.timing.quiet)) {
 		return releaseWatchDecision{Done: true, Outcome: releaseWatchOutcomeSettled}
 	}
 	if !now.Before(w.cutAt.Add(w.timing.timeout)) {
@@ -267,6 +284,20 @@ func BuildReleaseVerifyPrompt(repo, tag, outcome, cutTime string) string {
 	b.WriteString("4. Draft a follow-up with `create_draft` ONLY when the gap is an actionable code or workflow bug (a broken workflow definition, a failing pipeline, a bad tag/commit). Drafts are for human review ONLY — do NOT submit them yourself, and do NOT draft for a timing gap or an environment outage.\n")
 	b.WriteString("5. Start your final message with exactly one concise verdict line: `RELEASE VERIFIED` when everything expected ran and settled successfully, `RELEASE FAILED` when observed work failed, or `RELEASE INCOMPLETE` when expected work is missing or unfinished.\n")
 	return b.String()
+}
+
+// jobConclusionIsNoOp reports whether c is one of the gated no-op
+// conclusions the workflow_run vocabulary maps onto a cancelled row
+// ("skipped" — the `if:`-gated no-op of issue #822 — or "neutral"; see
+// workflowRunJobStatus). Those rows never did any work, so under the #925
+// catch-all population they are not failure evidence for the release watch
+// (issue #934).
+func jobConclusionIsNoOp(c string) bool {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "skipped", "neutral":
+		return true
+	}
+	return false
 }
 
 // releaseWatchForkPromptSuffix is appended to the prompt when it is delivered
@@ -466,17 +497,24 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			if j.ExternalRef != nil && strings.TrimSpace(j.ExternalRef.Ref) == w.tag {
 				scope.TagJobRows++
 			}
-			// Cancelled counts as failure evidence (a cancelled release
-			// run never produced artifacts). Note the #925 tag
-			// catch-all widens the release-kind population, so
-			// routinely cancelled superseded runs and skipped
-			// (`if:`-gated no-op, #822) rows of non-artifact workflows
-			// also fast-fail the watch — see the header's fast-fail
-			// amplification note.
+			// Issue #934 weighting of the non-failure terminal
+			// conclusion: a cancelled row carrying the gated no-op
+			// conclusion vocabulary ("skipped"/"neutral" — what
+			// workflowRunJobStatus maps onto JobStatusCancelled) never
+			// did any work, so under the #925 catch-all population
+			// it is recorded as a no-op observation instead of
+			// fast-fail evidence; any other cancelled row (concurrency
+			// supersession, operator re-push) is genuinely cancelled
+			// artifact work and still counts as failure evidence. The
+			// no-op row stays terminal and counts toward the quiet
+			// window, but cannot be the positive observation that
+			// settles the watch (releaseWatchDecide).
+			noOp := j.Status == state.JobStatusCancelled && jobConclusionIsNoOp(j.Conclusion)
 			obs = append(obs, releaseWatchObservation{
 				Label:     label,
 				Terminal:  jobStatusIsTerminal(j.Status),
-				Failed:    j.Status == state.JobStatusFailed || j.Status == state.JobStatusCancelled,
+				Failed:    j.Status == state.JobStatusFailed || (j.Status == state.JobStatusCancelled && !noOp),
+				NoOp:      noOp,
 				UpdatedAt: j.UpdatedAt,
 			})
 		}
