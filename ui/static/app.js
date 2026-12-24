@@ -863,6 +863,17 @@ function apply(ev, known) {
       // snapshot's in-flight trailing assistant message must not open a
       // fresh entry — the snapshot render already covers it and the
       // buffered message_end upgrades that entry in place.
+      // Known limitation (issue #918): any delta emitted AFTER the
+      // get_messages snapshot was taken has no per-delta absolute offset to
+      // test completeness against, so dropping the buffered deltas for the
+      // trailing message also discards those post-snapshot deltas (a prefix
+      // check is not available here). The turn self-heals at the buffered or
+      // eventual message_end, which finalizes with the authoritative full
+      // content via takeView/finalizeAssistant — so the final rendered text
+      // is correct, but mid-stream fidelity between replay and message_end
+      // is briefly short of the dropped deltas. On a session that dies
+      // before message_end the shortfall is permanent until the next resync
+      // (symptom: "assistant text briefly goes backwards after reconnect").
       if (!T.cur && known && known.tailIsAssistant()) break;
       if (!T.cur && pendingTrailingView) {
         // Issue #915: post-replay live delta for the snapshot's trailing
@@ -2519,7 +2530,10 @@ async function resyncActive() {
   // flight after the buffered replay (its message_end has not arrived, so it
   // is still in known.views), stash its view so post-replay live deltas and
   // the eventual message_end upgrade it in place instead of duplicating the
-  // turn beside the partial render.
+  // turn beside the partial render. Note the issue #918 limitation: deltas
+  // emitted after this snapshot that were dropped by the buffered-replay
+  // message_update early-break are gone here too; message_end still
+  // finalizes with the authoritative content.
   const tail = messages[messages.length - 1];
   const tv = tail && tail.role === "assistant" ? known.views.get(tail) : null;
   pendingTrailingView = tv && tv.el.isConnected ? tv : null;
