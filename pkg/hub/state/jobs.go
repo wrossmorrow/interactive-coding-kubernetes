@@ -104,6 +104,13 @@ type JobExternalRef struct {
 	// row and on Tag-less dispatch rows.
 	Tag     string `json:"tag,omitempty"`
 	TreeSHA string `json:"tree_sha,omitempty"` // optional test-proof git tree SHA
+	// AdoptedAt is the RFC3339 timestamp of the workflow_run delivery that
+	// adopted this run-id-less dispatch placeholder (its RunID is the
+	// adopting run): the provenance of the run-id link (issue #945), so a
+	// mis-attributed adoption is diagnosable after the fact instead of
+	// looking like a clean cut. Empty on every row that was never adopted
+	// (a re-run row, a rerun-ledger row, or a webhook-created row).
+	AdoptedAt string `json:"adopted_at,omitempty"`
 }
 
 // Job is one hub-owned immutable-per-attempt execution record. ID is a

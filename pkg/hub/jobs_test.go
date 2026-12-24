@@ -552,6 +552,11 @@ func TestWebhookWorkflowRunAdoptsDispatchPlaceholder(t *testing.T) {
 	if job.ExternalRef == nil || job.ExternalRef.Ref != "trunk" || job.ExternalRef.Tag != "v1.2.3" {
 		t.Fatalf("adoption lost the dispatch metadata: %+v", job.ExternalRef)
 	}
+	// Issue #945: the adopting delivery's run creation time is recorded on
+	// the row so a mis-attributed adoption is diagnosable.
+	if job.ExternalRef == nil || job.ExternalRef.AdoptedAt != now.Format(time.RFC3339) {
+		t.Fatalf("adopted job AdoptedAt = %q, want the delivery timestamp %q", job.ExternalRef.AdoptedAt, now.Format(time.RFC3339))
+	}
 	// No phantom row beside the adopted one: the repo still holds exactly
 	// one ledger row, and the run owns exactly that row.
 	all, err := jobs.ListJobsByRepo(ctx, "o/r", 50)
@@ -646,6 +651,125 @@ func TestWebhookWorkflowRunAdoptsPlaceholderRefGuard(t *testing.T) {
 	if job.ID != seeded.ID || job.ExternalRef == nil || job.ExternalRef.Tag != "v1.2.3" {
 		t.Fatalf("ref-less adoption = job %s %+v, want the seeded placeholder with its Tag", job.ID, job.ExternalRef)
 	}
+}
+
+// TestWebhookWorkflowRunAdoptsDispatchEvidenceGuard covers the issue #945
+// hardening of the #933 adoption heuristic: a lone candidate is not enough
+// to stamp a placeholder — the delivery must carry evidence that identifies
+// its run. Two dispatches of the same workflow+ref (a manual re-cut of a
+// cut tag from the GitHub UI, a ref-less delivery whose head-sha
+// contradicts the placeholder's) never adopt, two outstanding candidates
+// leave the placeholder unadopted (logged, never guessed), and matching
+// head-sha evidence adopts with the delivery timestamp recorded.
+func TestWebhookWorkflowRunAdoptsDispatchEvidenceGuard(t *testing.T) {
+	t.Parallel()
+	seedPlaceholder := func(t *testing.T, jobs state.JobStore, ref, tag, headSHA string, created time.Time) *state.Job {
+		t.Helper()
+		job, err := jobs.CreateJob(context.Background(), &state.Job{
+			Repo:      "o/r",
+			Kind:      state.JobKindRelease,
+			Status:    state.JobStatusQueued,
+			CreatedAt: created,
+			ExternalRef: &state.JobExternalRef{
+				Provider: "github_actions",
+				Workflow: "release.yml",
+				Ref:      ref,
+				Tag:      tag,
+				HeadSHA:  headSHA,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	dispatchBody := func(runID int, headBranch, headSHA string, created time.Time) string {
+		return `{"action":"requested","workflow_run":{"id":` + strconv.Itoa(runID) +
+			`,"name":"Release","path":".github/workflows/release.yml",` +
+			`"run_attempt":1,"head_branch":"` + headBranch + `","head_sha":"` + headSHA + `",` +
+			`"status":"requested","event":"workflow_dispatch","created_at":"` + created.Format(time.RFC3339) +
+			`"},"repository":{"full_name":"o/r"}}`
+	}
+	unadopted := func(t *testing.T, jobs state.JobStore, seeded *state.Job) {
+		t.Helper()
+		fresh, err := jobs.GetJob(context.Background(), seeded.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fresh.ExternalRef != nil && fresh.ExternalRef.RunID != "" {
+			t.Fatalf("placeholder was adopted: %+v", fresh.ExternalRef)
+		}
+	}
+
+	t.Run("same-workflow same-ref manual dispatch does not adopt", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		now := time.Now().UTC()
+		// The cut's placeholder, committed an hour ago, dispatch ref "trunk".
+		seeded := seedPlaceholder(t, jobs, "trunk", "v1.2.3", "", now.Add(-time.Hour))
+		// A manual dispatch of the same workflow on the same ref, delivered
+		// an hour after the placeholder: it cannot be the placeholder's run
+		// (the hub committed the row at dispatch time, ~at the run's
+		// creation), so the adoption is refused and the delivery gets its own
+		// row at best.
+		postWorkflowRun(t, srv, dispatchBody(975, "trunk", "", now))
+		unadopted(t, jobs, seeded)
+	})
+
+	t.Run("ref-less delivery with contradicting head-sha does not adopt", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		now := time.Now().UTC()
+		seeded := seedPlaceholder(t, jobs, "", "v1.2.3", "aaa111", now.Add(-time.Minute))
+		// Ref-less delivery (the ordinary hub dispatch shape) whose head-sha
+		// contradicts the placeholder's recorded head-sha: different runs of
+		// the same workflow — never adopts.
+		postWorkflowRun(t, srv, dispatchBody(976, "", "bbb222", now))
+		unadopted(t, jobs, seeded)
+		fresh, err := jobs.LookupByExternalRef(context.Background(), "github_actions", "o/r", "976", 1)
+		if err != nil || fresh.ID == seeded.ID {
+			t.Fatalf("ref-less delivery = job %v (err %v), want its own row", fresh.ID, err)
+		}
+	})
+
+	t.Run("matching head-sha adopts and stamps the delivery timestamp", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		now := time.Now().UTC()
+		seeded := seedPlaceholder(t, jobs, "", "v1.2.3", "aaa111", now.Add(-time.Minute))
+		postWorkflowRun(t, srv, dispatchBody(977, "", "aaa111", now))
+		job, err := jobs.LookupByExternalRef(context.Background(), "github_actions", "o/r", "977", 1)
+		if err != nil {
+			t.Fatalf("the matching-head-sha delivery did not adopt the placeholder: %v", err)
+		}
+		if job.ID != seeded.ID {
+			t.Fatalf("run 977 resolved to job %s, want the seeded placeholder %s", job.ID, seeded.ID)
+		}
+		if job.ExternalRef == nil || job.ExternalRef.RunID != "977" || job.ExternalRef.AdoptedAt != now.Format(time.RFC3339) {
+			t.Fatalf("adoption record = %+v, want run 977 adopted at %s", job.ExternalRef, now.Format(time.RFC3339))
+		}
+	})
+
+	t.Run("two outstanding candidates leave the placeholder unadopted", func(t *testing.T) {
+		t.Parallel()
+		jobs := state.NewMemoryJobStore()
+		srv := newJobWebhookEnv(t, jobs, nil)
+		now := time.Now().UTC()
+		first := seedPlaceholder(t, jobs, "", "v1.2.3", "", now.Add(-time.Minute))
+		second := seedPlaceholder(t, jobs, "", "v1.2.3", "", now)
+		// Ref-less delivery, no sha evidence, two indistinguishable
+		// outstanding placeholders: the adoption stays refused (logged) and
+		// the delivery resolves its own row through the tag correlation.
+		postWorkflowRun(t, srv, dispatchBody(978, "", "", now))
+		unadopted(t, jobs, first)
+		unadopted(t, jobs, second)
+		if _, err := jobs.LookupByExternalRef(context.Background(), "github_actions", "o/r", "978", 1); err != nil {
+			t.Fatalf("the ambiguous delivery lost its own row: %v", err)
+		}
+	})
 }
 
 // TestWebhookWorkflowRunSkippedRuns covers the gated no-op handling
