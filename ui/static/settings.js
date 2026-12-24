@@ -328,13 +328,20 @@ function renderCostRatesCard(root, isAdmin) {
         // pending form. The reserved "default" key stays locked so a stored
         // table can never price every session at $0 (the hub's
         // CostRates.Normalize re-adds it on save regardless).
-        if (isAdmin && k !== "default") {
-          const td = el("td", "settings-users-actions");
-          const removeBtn = el("button", "mini-btn", "Remove");
-          removeBtn.type = "button";
-          removeBtn.onclick = () => { delete form.models[k]; status.textContent = ""; draw(); };
-          td.append(removeBtn);
-          tr.append(td);
+        if (isAdmin) {
+          if (k !== "default") {
+            const td = el("td", "settings-users-actions");
+            const removeBtn = el("button", "mini-btn", "Remove");
+            removeBtn.type = "button";
+            removeBtn.onclick = () => { delete form.models[k]; status.textContent = ""; draw(); };
+            td.append(removeBtn);
+            tr.append(td);
+          }
+        } else {
+          // Non-admin rows carry no action, but the header still has the
+          // trailing action <th>: emit an empty trailing cell so the
+          // read-only row aligns with the header (issue #940).
+          tr.append(el("td"));
         }
         table.append(tr);
       }
@@ -403,6 +410,10 @@ function renderCostRatesCard(root, isAdmin) {
           removeBtn.onclick = () => { delete form.defaultPodRequests[k]; status.textContent = ""; draw(); };
           td.append(removeBtn);
           tr.append(td);
+        } else {
+          // Trailing empty cell matching the header's action <th> (issue
+          // #940), same as the model-rates table.
+          tr.append(el("td"));
         }
         prTable.append(tr);
       }
@@ -430,11 +441,16 @@ function renderCostRatesCard(root, isAdmin) {
             return false;
           }
         };
-        // The wire shape nests defaultPodRequests under compute.
-        const putPayload = () => ({
-          models: form.models,
-          compute: { ...form.compute, defaultPodRequests: cloneModels(form.defaultPodRequests) },
-        });
+        // The wire shape nests defaultPodRequests under compute. An empty
+        // pending map is omitted from the PUT body rather than persisted as
+        // {} — the hub's CostRates.Normalize treats a missing key and nil
+        // identically (the UI's size-preset fallback covers both).
+        const putPayload = () => {
+          const compute = { ...form.compute };
+          const pr = cloneModels(form.defaultPodRequests);
+          if (Object.keys(pr).length) compute.defaultPodRequests = pr;
+          return { models: form.models, compute };
+        };
         const actions = el("div", "settings-cost-actions");
         const addBtn = el("button", "mini-btn", "Add model");
         addBtn.type = "button";
