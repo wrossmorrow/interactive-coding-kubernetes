@@ -31,8 +31,8 @@ progress — filter
 detail, or `list_linked_issues` / `list_linked_prs` / `get_session_progress` for the hub-authoritative
 issue/PR linkage and progress — from live hub state rather than guessing. For release audits,
 `get_release_status(repo, tag)` reports what the hub observed for a tag from hub-owned state only
-(zero GitHub REST calls): release/deploy/ci job rows from the JobStore (repo+kind+cutoff scoped —
-job rows carry no tag column), post-release deployment records matching the tag with their live
+(zero GitHub REST calls): release/deploy/ci job rows from the JobStore (repo+kind+cutoff scoped, with
+per-row ref/tag_matched attribution for rows whose trigger carried a git ref), post-release deployment records matching the tag with their live
 workload health, and the newest known tag when the board cache has one.
 
 Some planner sessions additionally get the structured **draft write tools** `create_draft`,

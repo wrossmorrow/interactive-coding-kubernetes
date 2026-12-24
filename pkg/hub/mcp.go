@@ -569,7 +569,7 @@ func mcpToolDefinitions(tok *MCPToken) []map[string]any {
 		},
 		{
 			"name":        "get_release_status",
-			"description": "Read-only release-artifact status for a repository tag, from hub-owned state only (zero GitHub REST calls). jobs: JobStore rows of kind release/deploy/ci for the repo, newest-first, when the JobStore is configured — Job rows carry no tag column (only workflow/URL/head SHA), so jobs are repo+kind+cutoff scoped, not tag-matched; the kind and optional RFC3339 since cutoff filter the query before the row limit (busy-repo release rows are never starved by rows of other kinds), and the jobs key is omitted fail-open when the JobStore is unconfigured or no rows match; per-row summary/error are capped. deployments: post-release deployment records whose tag or version equals the requested tag, when the DeploymentStore is configured, each with its live workload overlay (namespace/kind/name/health/ready_replicas/desired_replicas) when a WorkloadSource observes the workload; the key is omitted fail-open when the store is unconfigured. latest_tag: the newest known tag for the repo from the board cache, omitted when the tag source is unconfigured or the tag is unknown. The response trim-to-fits the byte envelope by shedding trailing deployment then job rows (jobs_truncated/deployments_truncated flags) instead of hard-erroring.",
+			"description": "Read-only release-artifact status for a repository tag, from hub-owned state only (zero GitHub REST calls). jobs: JobStore rows of kind release/deploy/ci for the repo, newest-first, when the JobStore is configured, each with its git ref (ref) and a tag_matched flag when the row's trigger carried a git ref equal to the requested tag (job rows carry only workflow/URL/head SHA/ref: tag-triggered rows are tag-attributable, older rows and branch-triggered rows are not, so the listing stays repo+kind+cutoff scoped); jobs_tag_matched counts the tag-matched rows; the kind and optional RFC3339 since cutoff filter the query before the row limit (busy-repo release rows are never starved by rows of other kinds), and the jobs key is omitted fail-open when the JobStore is unconfigured or no rows match; per-row summary/error are capped. deployments: post-release deployment records whose tag or version equals the requested tag, when the DeploymentStore is configured, each with its live workload overlay (namespace/kind/name/health/ready_replicas/desired_replicas) when a WorkloadSource observes the workload; the key is omitted fail-open when the store is unconfigured. latest_tag: the newest known tag for the repo from the board cache, omitted when the tag source is unconfigured or the tag is unknown. The response trim-to-fits the byte envelope by shedding trailing deployment then job rows (jobs_truncated/deployments_truncated flags) instead of hard-erroring.",
 			"annotations": roAnnot,
 			"inputSchema": map[string]any{
 				"type":     "object",
@@ -833,9 +833,12 @@ func (s *Server) mcpListSessions(ctx context.Context, tok *MCPToken, rawArgs jso
 }
 
 // mcpReleaseJob is one JobStore row projected into a get_release_status
-// response (issue #849). Job rows carry no tag column (JobExternalRef has
-// Workflow/URL/HeadSHA only), so the jobs listing is repo+kind+cutoff
-// scoped, never tag-matched — the tool description says so.
+// response (issue #849). A row carries the run's git ref (ExternalRef.Ref:
+// the tag on tag-triggered runs, the branch otherwise, empty when unknown —
+// issue #927), so it is tag-attributable: TagMatched marks rows whose Ref
+// equals the requested tag. Rows whose trigger carried no ref (older rows,
+// branch-triggered runs) are not tag-attributable, so the listing stays
+// repo+kind+cutoff scoped — the tool description says so.
 type mcpReleaseJob struct {
 	Kind       state.JobKind   `json:"kind"`
 	Workflow   string          `json:"workflow,omitempty"`
@@ -843,6 +846,8 @@ type mcpReleaseJob struct {
 	Conclusion string          `json:"conclusion,omitempty"`
 	Attempt    int             `json:"attempt,omitempty"`
 	URL        string          `json:"url,omitempty"`
+	Ref        string          `json:"ref,omitempty"`
+	TagMatched bool            `json:"tag_matched,omitempty"`
 	Error      string          `json:"error,omitempty"`
 	Summary    string          `json:"summary,omitempty"`
 	StartedAt  string          `json:"started_at,omitempty"`
@@ -929,10 +934,12 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 
 	out := map[string]any{"repo": args.Repo, "tag": args.Tag}
 
-	// jobs: repo+kind+cutoff scoped (Job rows carry no tag column). The
-	// kind/cutoff filters and the row limit are applied by the store query
-	// (ListJobsByRepoKinds), so release rows are never starved out by newer
-	// rows of other kinds. Omitted fail-open when the JobStore is nil
+	// jobs: repo+kind+cutoff scoped with per-row tag attribution (issue
+	// #927): a row whose ExternalRef.Ref equals the requested tag is
+	// tag_matched; rows whose trigger carried no ref are unattributable.
+	// The kind/cutoff filters and the row limit are applied by the store
+	// query (ListJobsByRepoKinds), so release rows are never starved out by
+	// newer rows of other kinds. Omitted fail-open when the JobStore is nil
 	// (unconfigured local/dev mode), the store read fails (logged), or no
 	// row matches the kind/cutoff filters.
 	if s.jobs != nil {
@@ -957,6 +964,10 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 					row.Workflow = j.ExternalRef.Workflow
 					row.Attempt = j.ExternalRef.Attempt
 					row.URL = j.ExternalRef.URL
+					row.Ref = j.ExternalRef.Ref
+					if strings.TrimSpace(j.ExternalRef.Ref) == args.Tag {
+						row.TagMatched = true
+					}
 				}
 				if j.StartedAt != nil {
 					row.StartedAt = j.StartedAt.UTC().Format(time.RFC3339)
@@ -1024,16 +1035,35 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 		out["latest_tag"] = latest
 	}
 
-	// Trim-to-fit (get_session_progress precedent): shed trailing rows until
-	// the response fits the mcpMaxResponseBytes envelope instead of letting
-	// mcpJSONResult hard-error the whole call. Deployments go first, then
-	// jobs, so the most query-relevant rows degrade last. A *_truncated flag
-	// is emitted whenever rows were shed but at least one row survives; when
-	// a listing is shed entirely its key is dropped (indistinguishable from
-	// the fail-open omission above).
+	trimReleaseStatusToFit(out)
+	return mcpJSONResult(out)
+}
+
+// trimReleaseStatusToFit sheds trailing deployment rows from out and then
+// trailing job rows until the marshaled get_release_status payload fits the
+// mcpMaxResponseBytes envelope (get_session_progress precedent), so the tool
+// degrades rows instead of letting mcpJSONResult hard-error the whole call.
+// Deployments go first, then jobs, so the most query-relevant rows degrade
+// last. A *_truncated flag is emitted whenever rows were shed but at least
+// one row survives; when a listing is shed entirely its key is dropped
+// (indistinguishable from the fail-open omission above).
+//
+// The fit check reserves headroom (mcpReleaseStatusFlagReserve) for the
+// post-trim flags it emits (jobs_truncated / deployments_truncated /
+// jobs_tag_matched): without the reserve, a payload landing within a few
+// dozen bytes of the cap could be pushed over it by a flag and hard-error
+// in mcpJSONResult — the exact failure the trim pass exists to avoid.
+// jobs_tag_matched fires on every jobs-present response, including the
+// untruncated common path, so the reserve applies even when nothing is shed.
+func trimReleaseStatusToFit(out map[string]any) {
+	// Largest flag combination reachable: jobs are only shed after
+	// deployments are shed entirely (key dropped, deployments_truncated not
+	// emitted), so jobs_truncated + jobs_tag_matched (~42 bytes) is the worst
+	// case; 64 bytes covers it with margin.
+	const mcpReleaseStatusFlagReserve = 64
 	jobsTruncated, deploymentsTruncated := false, false
 	for {
-		if b, err := json.Marshal(out); err == nil && len(b) <= mcpMaxResponseBytes {
+		if b, err := json.Marshal(out); err == nil && len(b) <= mcpMaxResponseBytes-mcpReleaseStatusFlagReserve {
 			break
 		}
 		if deps, ok := out["deployments"].([]mcpReleaseDeployment); ok && len(deps) > 0 {
@@ -1061,11 +1091,21 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 	if jobList, ok := out["jobs"].([]mcpReleaseJob); ok && len(jobList) > 0 && jobsTruncated {
 		out["jobs_truncated"] = true
 	}
+	// jobs_tag_matched counts the tag-matched rows that survived the trim
+	// (computed here, not during row projection, so a shed tag-matched row
+	// can never leave a stale count).
+	if jobList, ok := out["jobs"].([]mcpReleaseJob); ok && len(jobList) > 0 {
+		n := 0
+		for _, j := range jobList {
+			if j.TagMatched {
+				n++
+			}
+		}
+		out["jobs_tag_matched"] = n
+	}
 	if deps, ok := out["deployments"].([]mcpReleaseDeployment); ok && len(deps) > 0 && deploymentsTruncated {
 		out["deployments_truncated"] = true
 	}
-
-	return mcpJSONResult(out)
 }
 
 func (s *Server) mcpGetSessionSummary(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
