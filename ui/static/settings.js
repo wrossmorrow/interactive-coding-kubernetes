@@ -284,7 +284,7 @@ function renderCostRatesCard(root, isAdmin) {
     // the wire shape is sessions.PodRequests (cpu_millis / mem_bytes /
     // ephemeral_bytes). The reserved "default" kind sorts first.
     const POD_REQ_FIELDS = [
-      { key: "cpu_millis", header: "CPU cores", toForm: (v) => num(v) / 1000, fromForm: (v) => Math.max(0, num(v)) * 1000 },
+      { key: "cpu_millis", header: "CPU cores", toForm: (v) => num(v) / 1000, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1000) },
       { key: "mem_bytes", header: "Mem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.max(0, num(v)) * 1073741824 },
       { key: "ephemeral_bytes", header: "Ephem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.max(0, num(v)) * 1073741824 },
     ];

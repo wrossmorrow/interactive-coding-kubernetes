@@ -1263,8 +1263,8 @@ function sizePresetPodRequests(meta) {
     } else {
       const tc = String((meta && meta.toolchain) || "").toLowerCase().trim();
       const go = tc === "go" || tc.startsWith("go-") || tc.startsWith("golang-");
-      const java17 = tc === "java-17" || tc === "java:17" || tc.startsWith("java-17.");
-      const java21 = tc === "java" || tc === "java-21" || tc === "java:21" || tc.startsWith("java-21.");
+      const java17 = tc === "java17" || tc === "java-17" || tc === "java:17" || tc.startsWith("java-17.");
+      const java21 = tc === "java21" || tc === "java" || tc === "java-21" || tc === "java:21" || tc.startsWith("java-21.");
       size = (tc === "golang" || go || tc === "rust" || tc.startsWith("rust-") || java17 || java21) ? "medium" : "small";
     }
   }

@@ -3314,6 +3314,23 @@ test("estimateSessionCost prices Compute $ as pod reservation × lifetime (issue
   assert.equal(r.noUtil.util, null, "no lifetime/telemetry → no utilization detail");
 });
 
+test("size-preset fallback maps bare java17/java21 toolchains to medium (issue #922 review)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+  const bareRates = { models: {}, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  const r = JSON.parse(vm.runInContext(`JSON.stringify([
+    sizePresetPodRequests({ toolchain: "java17", session_kind: "write-branch" }),
+    sizePresetPodRequests({ toolchain: "java21", session_kind: "write-branch" }),
+    sizePresetPodRequests({ toolchain: "python", session_kind: "write-branch" }),
+    sizePresetPodRequests({ toolchain: "", session_kind: "write-branch" }),
+  ])`, c));
+  assert.equal(r[0].cpu_millis, 2000, "bare java17 (NormalizeToolchain → medium) prices 2 cores, got " + r[0].cpu_millis);
+  assert.equal(r[1].cpu_millis, 2000, "bare java21 (NormalizeToolchain → medium) prices 2 cores, got " + r[1].cpu_millis);
+  assert.equal(r[2].cpu_millis, 1000, "python falls back to small, got " + r[2].cpu_millis);
+  assert.equal(r[3].cpu_millis, 1000, "no toolchain falls back to small, got " + r[3].cpu_millis);
+});
+
 test("factory board omits the cost chip for telemetry-less cards (issue #878 review)", async () => {
   const bareCard = {
     ...boardLiveCard,
@@ -15822,6 +15839,56 @@ test("#settings cost rates card: edits the ephemeral rate and per-kind pod-reque
   assert.equal(puts[0].compute.ephemeralGbPerHour, 0.04, "edited ephemeral rate rides along");
   assert.equal(puts[0].compute.defaultPodRequests.default.cpu_millis, 2000, "edited kind row serializes as cpu_millis");
   assert.equal(puts[0].compute.defaultPodRequests.default.mem_bytes, 2147483648, "untouched fields preserved");
+});
+
+test("#settings cost rates card: fractional CPU cores serialize to integer millicores (issue #922 review)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15 } },
+      compute: {
+        cpuPerHour: 0.05, gbPerHour: 0.005,
+        defaultPodRequests: {
+          default: { cpu_millis: 2010, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+        },
+      },
+    },
+    defaults: { models: {}, compute: {} },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  const tables = settingsByClass(view, "settings-users-table");
+  const podTable = tables.find((t) => settingsTexts(t).includes("CPU cores"));
+  assert.ok(podTable, "pod-request fallback table renders");
+  const podInputs = settingsByClass(podTable, "settings-cost-num");
+  assert.equal(podInputs[0].value, "2.01", "cpu_millis 2010 renders as 2.01 cores");
+  // Fractional-core inputs (e.g. 2.01) must round to the nearest integer
+  // millicore before PUT; a fractional cpu_millis literal is rejected by the
+  // hub's int64 decoder with a misleading 400 "invalid JSON body".
+  podInputs[0].value = "2.01";
+  podInputs[0].oninput();
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(opts.body);
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  settingsButton(view, "Save rates").click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.ok(!/cpu_millis":\d+\.\d/.test(puts[0]), "cpu_millis serializes without a fractional literal");
+  const body = JSON.parse(puts[0]);
+  assert.equal(body.compute.defaultPodRequests.default.cpu_millis, 2010, "2.01 cores rounds to 2010 millicores");
+  assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.cpu_millis), "cpu_millis is an integer");
 });
 
 test("#settings cost rates card: read-only for non-admins", async () => {
