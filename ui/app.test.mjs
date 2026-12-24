@@ -15891,6 +15891,60 @@ test("#settings cost rates card: fractional CPU cores serialize to integer milli
   assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.cpu_millis), "cpu_millis is an integer");
 });
 
+test("#settings cost rates card: fractional GiB inputs serialize to integer bytes (issue #922 review)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15 } },
+      compute: {
+        cpuPerHour: 0.05, gbPerHour: 0.005,
+        defaultPodRequests: {
+          default: { cpu_millis: 1000, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+        },
+      },
+    },
+    defaults: { models: {}, compute: {} },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  const tables = settingsByClass(view, "settings-users-table");
+  const podTable = tables.find((t) => settingsTexts(t).includes("Mem GiB"));
+  assert.ok(podTable, "pod-request fallback table renders");
+  const podInputs = settingsByClass(podTable, "settings-cost-num");
+  // Non-power-of-two GiB inputs (e.g. 2.1) must round to the nearest integer
+  // byte before PUT; a fractional mem_bytes/ephemeral_bytes literal is
+  // rejected by the hub's int64 decoder with a misleading 400.
+  podInputs[1].value = "2.1";
+  podInputs[1].oninput();
+  podInputs[2].value = "0.1";
+  podInputs[2].oninput();
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(opts.body);
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  settingsButton(view, "Save rates").click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.ok(!/"mem_bytes":\d+\.\d/.test(puts[0]), "mem_bytes serializes without a fractional literal");
+  assert.ok(!/"ephemeral_bytes":\d+\.\d/.test(puts[0]), "ephemeral_bytes serializes without a fractional literal");
+  const body = JSON.parse(puts[0]);
+  assert.equal(body.compute.defaultPodRequests.default.mem_bytes, Math.round(2.1 * 1073741824), "2.1 GiB rounds to nearest byte");
+  assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.mem_bytes), "mem_bytes is an integer");
+  assert.equal(body.compute.defaultPodRequests.default.ephemeral_bytes, Math.round(0.1 * 1073741824), "0.1 GiB rounds to nearest byte");
+  assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.ephemeral_bytes), "ephemeral_bytes is an integer");
+});
+
 test("#settings cost rates card: read-only for non-admins", async () => {
   const env = await bootApp({
     hash: "#settings",

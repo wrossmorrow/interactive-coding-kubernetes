@@ -285,8 +285,8 @@ function renderCostRatesCard(root, isAdmin) {
     // ephemeral_bytes). The reserved "default" kind sorts first.
     const POD_REQ_FIELDS = [
       { key: "cpu_millis", header: "CPU cores", toForm: (v) => num(v) / 1000, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1000) },
-      { key: "mem_bytes", header: "Mem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.max(0, num(v)) * 1073741824 },
-      { key: "ephemeral_bytes", header: "Ephem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.max(0, num(v)) * 1073741824 },
+      { key: "mem_bytes", header: "Mem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1073741824) },
+      { key: "ephemeral_bytes", header: "Ephem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1073741824) },
     ];
     const podReqKeys = () => Object.keys(form.defaultPodRequests).sort((a, b) => {
       if (a === "default") return -1;
