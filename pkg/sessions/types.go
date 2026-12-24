@@ -123,6 +123,17 @@ type SubmittedDraft struct {
 	QueuedDispatched bool `json:"queued_dispatched,omitempty"`
 }
 
+// PodRequests is the total resource request of a session's sandbox pod, summed
+// across every pod container (the agent container plus the envoy /
+// decision-point / github-auth sidecars), including restartable-init sidecars
+// that cgroup telemetry never sees. The hub stamps it at spawn/rejoin time for
+// reservation-based compute costing (issue #913).
+type PodRequests struct {
+	CPUMillis      int64 `json:"cpu_millis"`
+	MemBytes       int64 `json:"mem_bytes"`
+	EphemeralBytes int64 `json:"ephemeral_bytes"`
+}
+
 // Metadata is persisted at sessions/<id>/metadata.json and indexed by session-hub.
 type Metadata struct {
 	SessionID              string         `json:"session_id"`
@@ -192,6 +203,23 @@ type Metadata struct {
 	// and the persisted metadata, mirrored into metadata.json so list endpoints
 	// expose it without reading the time-series object.
 	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
+	// PodRequests records the total resource requests of the sandbox pod
+	// stamped by the hub at spawn/rejoin time (issue #913), for
+	// reservation-based compute costing. Hub-owned across daemon flushes and
+	// archive updates; daemon flushes never carry it.
+	PodRequests *PodRequests `json:"pod_requests,omitempty"`
+	// ActiveSec is the accumulated pod-running seconds across completed
+	// active intervals (issue #913): the hub accrues max(0, now -
+	// intervalStart) whenever a session leaves a running status
+	// (active/starting/needs-attention → paused/closed), so reservation-based
+	// costing never bills a paused session's pod time. Hub-owned; daemon
+	// flushes never carry it.
+	ActiveSec float64 `json:"active_sec,omitempty"`
+	// ResumedAt is the RFC3339 timestamp that started the current active
+	// pod interval (issue #913): stamped by the hub at initial spawn and on
+	// rejoin (paused → active), and cleared when the pod stops on
+	// pause/close. Hub-owned across daemon flushes.
+	ResumedAt string `json:"resumed_at,omitempty"`
 	// MetricSamplesFolded is the number of leading samples in the caller's
 	// stable, in-order sample history that have already been folded into
 	// ResourceSummary. Persisted across flushes and hydrate so that a

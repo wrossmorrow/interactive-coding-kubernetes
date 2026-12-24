@@ -51,6 +51,61 @@ type Spawner interface {
 	CloseAll() error
 }
 
+// PodRequestsProvider is an optional Spawner capability (same pattern as
+// RunningSetProvider) that reports the total resource requests (cpu / memory /
+// ephemeral storage) of the sandbox pod the spawner runs for a spec — the
+// agent container plus every sidecar (envoy, decision-point, github-auth).
+// The hub stamps the result on sessions.Metadata.PodRequests at spawn/rejoin
+// time for reservation-based compute costing (issue #913). Spawners that do
+// not implement it leave PodRequests untouched (LocalSpawner parity: no pod
+// requests exist for local child processes).
+type PodRequestsProvider interface {
+	PodRequests(spec SpawnSpec) sessions.PodRequests
+}
+
+// podRequestsFor returns the spawner-reported pod resource requests for spec,
+// or nil when no spawner is wired or the spawner does not implement
+// PodRequestsProvider.
+func (s *Server) podRequestsFor(spec SpawnSpec) *sessions.PodRequests {
+	if s.spawner == nil {
+		return nil
+	}
+	if p, ok := s.spawner.(PodRequestsProvider); ok {
+		pr := p.PodRequests(spec)
+		return &pr
+	}
+	return nil
+}
+
+// recoverySpec reconstructs a SpawnSpec from a persisted record so callers
+// without the original spec (ReconcileStartingSessions' pod-survived branch,
+// which runs after a hub restart dropped the in-flight spec) can still render
+// the pod's resource requests for the PodRequests stamp (issue #913).
+// Provider/model fall back to the catalog defaults, mirroring the rejoin path.
+func (s *Server) recoverySpec(meta *sessions.Metadata) SpawnSpec {
+	provider, _ := meta.ModelConfig["provider"].(string)
+	modelID, _ := meta.ModelConfig["modelId"].(string)
+	thinkingLevel, _ := meta.ModelConfig["thinkingLevel"].(string)
+	if provider == "" {
+		provider = s.catalog.DefaultProvider
+	}
+	if modelID == "" {
+		modelID = s.catalog.DefaultModel
+	}
+	return SpawnSpec{
+		SessionID:     meta.SessionID,
+		SessionName:   meta.SessionName,
+		SessionKind:   meta.SessionKind,
+		Repo:          meta.Repo,
+		Branch:        meta.Branch,
+		Toolchain:     meta.Toolchain,
+		Size:          meta.Size,
+		Provider:      provider,
+		Model:         modelID,
+		ThinkingLevel: thinkingLevel,
+	}
+}
+
 // RunningSetProvider is an optional Spawner capability that reports every
 // currently running sandbox session in a single call (e.g. one Kubernetes
 // pod List) instead of one pod probe per session on list hot paths.

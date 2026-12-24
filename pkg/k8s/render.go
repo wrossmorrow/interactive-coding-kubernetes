@@ -1411,6 +1411,34 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 	return pod
 }
 
+// SumPodRequests totals the Requests (cpu / memory / ephemeral-storage) across
+// every container of a sandbox pod: the agent container plus restartable-init
+// sidecars (envoy, decision-point, github-auth per buildEnvoySidecars and the
+// github-auth sidecar), which cgroup telemetry never sees. The hub stamps the
+// result on sessions.Metadata.PodRequests for reservation-based compute
+// costing (issue #913).
+func SumPodRequests(pod *corev1.Pod) sessions.PodRequests {
+	var total sessions.PodRequests
+	add := func(reqs corev1.ResourceList) {
+		if q, ok := reqs[corev1.ResourceCPU]; ok {
+			total.CPUMillis += q.MilliValue()
+		}
+		if q, ok := reqs[corev1.ResourceMemory]; ok {
+			total.MemBytes += q.Value()
+		}
+		if q, ok := reqs[corev1.ResourceEphemeralStorage]; ok {
+			total.EphemeralBytes += q.Value()
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		add(c.Resources.Requests)
+	}
+	for _, c := range pod.Spec.InitContainers {
+		add(c.Resources.Requests)
+	}
+	return total
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 func sandboxResources(kind sessions.Kind, toolchain, size string) corev1.ResourceRequirements {
