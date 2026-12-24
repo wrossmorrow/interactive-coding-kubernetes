@@ -12356,6 +12356,16 @@ test("terminalVerdict classifies completed-with-findings review/suggest sessions
   assert.equal(tv({ session_kind: "review", verdict: "approved", exit_code: 1 }), null);
   assert.equal(tv({ session_kind: "review", verdict: "changes_requested" }), null, "no terminal outcome");
   assert.equal(tv(null), null);
+  // Issue #953: a clean comment-only review (GitHub review-event "COMMENT"
+  // spelling, or the derived "commented" — any case/separator) classifies as
+  // "commented", a normal review outcome.
+  assert.equal(tv({ session_kind: "review", verdict: "COMMENT", exit_code: 1, error: "review posted" }), "commented");
+  assert.equal(tv({ session_kind: "suggest", verdict: "commented", exit_code: 1 }), "commented");
+  assert.equal(tv({ session_kind: "review", verdict: " comment ", error: "review posted" }), "commented");
+  // Other kinds are never reclassified, even for a COMMENT verdict.
+  assert.equal(tv({ session_kind: "planner", verdict: "COMMENT", exit_code: 1 }), null);
+  assert.equal(tv({ session_kind: "interactive", verdict: "commented", exit_code: 1 }), null);
+  assert.equal(tv({ session_kind: "review", verdict: "COMMENT" }), null, "no terminal outcome");
 });
 
 const changesBoardSession = { session_id: "sess_3", session_name: "review-2", session_kind: "review", status: "closed", verdict: "changes_requested", findings: 2, error: "review posted: changes requested", exit_code: 1, updated_at: "2025-01-02T00:00:00Z" };
@@ -12677,6 +12687,120 @@ test("a completed-with-findings review renders warn on the archive banner, chip,
   const termRow = metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Terminal");
   assert.ok(termRow, "Terminal row rendered");
   assert.ok(termRow.children[1].classList.contains("warn"), "Terminal row value is warn-styled");
+});
+
+// ── clean COMMENT review verdicts read as "commented", never a red error (issue #953) ──
+
+const commentBoardSession = { session_id: "sess_4", session_name: "review-3", session_kind: "review", status: "closed", verdict: "COMMENT", error: "review posted", exit_code: 1, updated_at: "2025-01-02T00:00:00Z" };
+
+test("reviewVerdictLabel distinguishes changes from commented verdicts (issue #953)", async () => {
+  const env = await bootApp();
+  const label = env.context.reviewVerdictLabel;
+  assert.equal(label("commented"), "commented", "comment verdict reads commented");
+  assert.equal(label("changes_requested"), "changes", "changes-requested verdict reads changes");
+});
+
+test("a comment-only review board pill shows a warn commented badge (issue #953)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [{ ...boardMergedCard, sessions: [commentBoardSession] }] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "bsess").length === 1, { what: "session chip" });
+  const chip = findChildrenByClass(env.element("#board"), "bsess")[0];
+  const badge = findChildrenByClass(chip, "badge")[0];
+  assert.ok(badge, "badge rendered");
+  assert.equal(badge.textContent, "commented", "badge reads commented");
+  assert.ok(badge.classList.contains("warn"), "badge carries the warn class");
+  assert.ok(!badge.classList.contains("fail"), "badge is not fail");
+});
+
+test("a comment-only review shows warn commented badges in the topbar and sidebar (issue #953)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      status: "closed",
+      verdict: "COMMENT",
+      error: "review posted",
+      exit_code: 1,
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+    },
+  });
+  const tbBadge = env.element("#tb-badge");
+  assert.equal(tbBadge.textContent, "commented", "topbar badge reads commented");
+  assert.ok(tbBadge.classList.contains("warn"), "topbar badge carries the warn class");
+  assert.ok(!tbBadge.classList.contains("fail"), "topbar badge is not fail");
+  const tbMeta = env.element("#tb-meta");
+  assert.ok(!tbMeta.classList.contains("err"), "#tb-meta does not carry the err class");
+  assert.ok(tbMeta.classList.contains("warn"), "#tb-meta carries the warn class");
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  assert.ok(sbItem, "sidebar item rendered");
+  const sbBadge = findChildrenByClass(sbItem, "badge")[0];
+  assert.equal(sbBadge.textContent, "commented", "sidebar badge reads commented");
+  assert.ok(sbBadge.classList.contains("warn"), "sidebar badge carries the warn class");
+});
+
+test("a comment-only review banner, chip, and popover stay warn with comment wording (issue #953)", async () => {
+  const env = await bootApp({
+    metaOverride: {
+      ...automatedMeta,
+      running: false,
+      status: "closed",
+      verdict: "COMMENT",
+      error: "review posted",
+      exit_code: 1,
+      started_at: "2025-01-01T00:00:00Z",
+      ended_at: "2025-01-01T00:05:00Z",
+    },
+  });
+  const banner = env.element("#archive-banner");
+  assert.ok(!banner.classList.contains("failed"), "banner keeps neutral styling for a comment-only review");
+  assert.match(
+    env.element("#archive-msg").textContent,
+    /^Archived review completed with comments: error · review posted \(exit 1\) · ended 2025-01-01 00:05\. Fork to continue in a new session\.$/,
+    "banner words the outcome as a comment review, not a session failure"
+  );
+  await waitFor(() => env.element("#f-metrics").hidden === false, { what: "outcome chip" });
+  const chip = env.element("#f-metrics");
+  assert.match(chip.textContent, /⚠ error · review posted \(exit 1/, "chip carries the warn outcome segment");
+  assert.ok(chip.classList.contains("warn"), "chip forced to the warn level");
+  assert.ok(!chip.classList.contains("fail"), "chip is not fail-styled");
+  env.element("#f-metrics").click();
+  await waitFor(() => env.element("#metrics-popover").hidden === false, { what: "metrics popover" });
+  const termRow = metricsRows(env).find((r) => r.children[0] && r.children[0].textContent === "Terminal");
+  assert.ok(termRow, "Terminal row rendered");
+  assert.ok(termRow.children[1].classList.contains("warn"), "Terminal row value is warn-styled");
+});
+
+test("a comment-only review run in the timeline is warn-styled, not failed (issue #953)", async () => {
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [{ ...boardMergedCard, sessions: [commentBoardSession] }] },
+  });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-run").length === 1, { what: "run block" });
+  const run = findChildrenByClass(env.element("#board"), "card-run")[0];
+  assert.ok(!run.classList.contains("failed"), "run keeps neutral styling");
+  assert.ok(!textTree(run).includes("\u2717"), "no red fail marker");
+  const warn = findChildrenByClass(run, "card-run-warn")[0];
+  assert.ok(warn, "warn marker rendered");
+  assert.ok(textTree(warn).includes("error · review posted (exit 1)"), "warn marker carries the full outcome");
+  assert.ok(textTree(run).includes("COMMENT"), "outcome line shows the verdict");
+});
+
+test("a review session with no verdict still keeps the red error surfaces (issue #953)", async () => {
+  const env = await bootApp({
+    metaOverride: { ...automatedMeta, status: "closed", error: "exceeded maxTurns (100)", exit_code: 1 },
+  });
+  const tbBadge = env.element("#tb-badge");
+  assert.equal(tbBadge.textContent, "error", "verdict-less review keeps the error badge");
+  assert.ok(tbBadge.classList.contains("fail"), "badge keeps the fail class");
+  assert.ok(env.element("#archive-banner").classList.contains("failed"), "banner carries the failed class");
+  const sbItem = findChildrenByClass(env.element("#session-list"), "sb-item")[0];
+  const sbBadge = findChildrenByClass(sbItem, "badge")[0];
+  assert.equal(sbBadge.textContent, "error", "sidebar keeps the error badge");
+  assert.ok(sbBadge.classList.contains("fail"), "sidebar badge keeps the fail class");
 });
 
 // ──────────────────────────────────────────────── flow view (issue #321)
