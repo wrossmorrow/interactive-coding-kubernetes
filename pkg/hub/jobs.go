@@ -35,15 +35,34 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	}
 	// classifyWorkflowKindOnTagRelease adds the issue #925 catch-all
 	// (widening the issue #849 containers*/chart* carve-out): in
-	// release-tag context (a "release" trigger, or a push whose head ref is
-	// a version-style tag) any non-housekeeping workflow a tag fired
+	// release-tag context (a "release" trigger, or a push/dispatch whose head
+	// ref is a version-style tag) any non-housekeeping workflow a tag fired
 	// classifies as JobKindRelease; everywhere else classification is
 	// unchanged (containers/pages stay untracked on non-tag pushes).
-	kind, ok := classifyWorkflowKindOnTagRelease(wr.Path, wr.Name, wr.Event, wr.HeadBranch)
+	//
+	// Issue #926: a workflow_dispatch delivery whose payload carries no
+	// usable ref can still be release context when it corresponds to a
+	// hub-dispatched ledger row recorded with a version-style ref. The
+	// classifier stays pure (event/ref in, kind out), so that correlation is
+	// resolved here — a store lookup — and the resolved ref is passed into
+	// the classifier as the head ref. The delivery's own run creation time
+	// bounds the correlation (see dispatchRecordedTagRef).
+	repo := strings.TrimSpace(wr.Repo.FullName)
+	headRef := strings.TrimSpace(wr.HeadBranch)
+	if repo != "" && headRef == "" &&
+		strings.EqualFold(strings.TrimSpace(wr.Event), "workflow_dispatch") {
+		var delivered time.Time
+		if ts := strings.TrimSpace(wr.CreatedAt); ts != "" {
+			delivered, _ = time.Parse(time.RFC3339, ts) // unparseable → no time bound
+		}
+		if ref := dispatchRecordedTagRef(ctx, w.hub.jobs, repo, strings.TrimSpace(wr.Path), delivered); ref != "" {
+			headRef = ref
+		}
+	}
+	kind, ok := classifyWorkflowKindOnTagRelease(wr.Path, wr.Name, wr.Event, headRef)
 	if !ok {
 		return // housekeeping glue / postponed scope: no Job row
 	}
-	repo := strings.TrimSpace(wr.Repo.FullName)
 	if repo == "" || wr.ID <= 0 {
 		return
 	}
@@ -89,6 +108,14 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 			Workflow: workflow,
 			URL:      strings.TrimSpace(wr.HTMLURL),
 			HeadSHA:  strings.TrimSpace(wr.HeadSHA),
+			// Ref carries the run's git ref: the tag name on tag-triggered
+			// runs (workflow_run head_branch carries it), the dispatched ref
+			// on dispatch deliveries, or — on a ref-less dispatch delivery
+			// correlated with a hub-dispatched ledger row (issue #926) — that
+			// row's recorded ref, so webhook rows and dispatched ledger rows
+			// read the same way; the branch name elsewhere. It is the per-tag
+			// attribution the release watch counts (issue #927).
+			Ref: headRef,
 		},
 	}
 	if status != state.JobStatusQueued {
@@ -213,9 +240,77 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 		if ref.HeadSHA == "" {
 			ref.HeadSHA = incoming.ExternalRef.HeadSHA
 		}
+		if ref.Ref == "" {
+			ref.Ref = incoming.ExternalRef.Ref // issue #926: fill the trigger ref like the other metadata fields
+		}
 		out.ExternalRef = &ref
 	}
 	return &out, nil
+}
+
+// dispatchCorrelationSkew bounds how far ahead of the delivery's run
+// creation time a candidate ledger row's created_at may sit (issue #926
+// review): the hub commits the ledger row after Dispatch's 204, so a fast
+// run can have the row land just after the run was created, and small clock
+// skew between the hub and GitHub adds to that. A row committed beyond this
+// lookahead belongs to a later dispatch — a second cut minutes later — and
+// never corroborates this run's parent.
+const dispatchCorrelationSkew = 2 * time.Minute
+
+// dispatchRecordedTagRef resolves the release-tag ref of a hub-dispatched
+// ledger row for a workflow_dispatch delivery whose payload carries no
+// usable ref (issue #926). Dispatch-mode CutRelease rows carry no RunID
+// (GitHub answers 204 with no run object), so the queued ledger row and the
+// later webhook row are different natural keys — the correlation is
+// repo + workflow + queued + run-id-less + a version-style recorded Ref.
+//
+// Two guards keep a mis-correlation from mis-attributing a cut (review of
+// #931); neither returns an arbitrary newest match:
+//   - Time bound: when the delivery carries a parseable run creation time,
+//     a candidate created after the run (+ dispatchCorrelationSkew) is a
+//     later dispatch and never this run's parent.
+//   - Ambiguity: when multiple outstanding candidates resolve to
+//     *different* version-style refs, the delivery stays unclassified ("")
+//     rather than being pinned newest-wins to one of them — two outstanding
+//     queued rows for the same repo+workflow are indistinguishable, and the
+//     resolved ref is authoritative for both the classification and the
+//     row's Ref (fill-if-empty, never healed).
+//
+// Returns "" when the correlation does not resolve to a single ref (the
+// delivery then stays unclassified, never guessed). Fail-open: a store
+// error yields "".
+func dispatchRecordedTagRef(ctx context.Context, jobs state.JobStore, repo, workflow string, delivered time.Time) string {
+	if jobs == nil || repo == "" {
+		return ""
+	}
+	rows, err := jobs.ListJobsByRepo(ctx, repo, 50)
+	if err != nil {
+		log.Printf("job ingest: dispatch-ref correlation lookup for %s: %v", repo, err)
+		return ""
+	}
+	want := normalizeWorkflowTarget(workflow, "")
+	resolved := ""
+	for _, j := range rows {
+		if j.ExternalRef == nil || j.ExternalRef.RunID != "" || j.Status != state.JobStatusQueued {
+			continue // only the run-id-less queued rows Dispatch leaves behind qualify
+		}
+		ref := strings.TrimSpace(j.ExternalRef.Ref)
+		if !versionTagRef.MatchString(ref) {
+			continue
+		}
+		if got := normalizeWorkflowTarget(j.ExternalRef.Workflow, ""); want != "" && got != "" && got != want {
+			continue // a different workflow's dispatch row is not this run's parent
+		}
+		if !delivered.IsZero() && !j.CreatedAt.IsZero() &&
+			j.CreatedAt.After(delivered.Add(dispatchCorrelationSkew)) {
+			continue // committed after this run existed: a later dispatch, not its parent
+		}
+		if resolved != "" && resolved != ref {
+			return "" // ambiguous: two candidate rows pin the run to different cuts
+		}
+		resolved = ref
+	}
+	return resolved
 }
 
 // resolveJobTaskID stitches a workflow run's head branch to its Task through

@@ -122,6 +122,14 @@ var releaseWatchJobRunsMu sync.Mutex
 // fixture repo, last updated at the given time.
 func seedReleaseJobAt(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKind, status state.JobStatus, updatedAt time.Time) {
 	t.Helper()
+	seedReleaseJobAtRef(t, jobs, kind, status, updatedAt, "")
+}
+
+// seedReleaseJobAtRef creates one ledger row carrying the given git ref in
+// ExternalRef.Ref (the tag on tag-triggered runs, issue #927), last updated
+// at the given time.
+func seedReleaseJobAtRef(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKind, status state.JobStatus, updatedAt time.Time, ref string) {
+	t.Helper()
 	releaseWatchJobRunsMu.Lock()
 	releaseWatchJobRuns++
 	n := releaseWatchJobRuns
@@ -138,6 +146,7 @@ func seedReleaseJobAt(t *testing.T, jobs *state.MemoryJobStore, kind state.JobKi
 			RunID:    strconv.Itoa(n),
 			Attempt:  1,
 			Workflow: "release.yml",
+			Ref:      ref,
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -1054,6 +1063,130 @@ func TestReleaseWatchPostCutDeploymentCorroboratesSettle(t *testing.T) {
 	p := daemon.lastPrompt()
 	if !strings.Contains(p, releaseWatchOutcomeSettled) {
 		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
+	}
+}
+
+// TestReleaseWatchTagMatchedLedgerRowSettlesDeployTrackingRepo: a ledger row
+// carrying the watched tag as its git ref (ExternalRef.Ref) is tag-attributable
+// evidence (issue #927): a deploy-tracking repo whose deployment records are
+// all for ANOTHER tag settles on the tag-matched row alone — no deployment
+// record for this tag is needed.
+func TestReleaseWatchTagMatchedLedgerRowSettlesDeployTrackingRepo(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	seedReleaseJobAtRef(t, jobs, state.JobKindRelease, state.JobStatusSucceeded, releaseWatchCut().Add(time.Second), releaseWatchTag)
+	// Deploy-tracking: the repo posts a post-cut deployment record — but for
+	// another tag, so the only tag-scoped evidence for THIS cut is the
+	// tag-matched ledger row.
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         "v9.9.9",
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1 on the tag-matched settle", n)
+	}
+	p := daemon.lastPrompt()
+	if !strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeSettled, p)
+	}
+}
+
+// TestReleaseWatchPreCutTagMatchedRowDoesNotSettle: the cut pin holds on the
+// ledger side too (issue #927): a tag-matched row created BEFORE the cut — a
+// previous incarnation of a re-cut tag — is out of the scan's since=cutoff,
+// so it neither observes nor corroborates the settle, and the watch reaches
+// the timeout instead.
+func TestReleaseWatchPreCutTagMatchedRowDoesNotSettle(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	// A tag-matched row from before the cut (stale re-cut evidence).
+	seedReleaseJobAtRef(t, jobs, state.JobKindRelease, state.JobStatusSucceeded, releaseWatchCut().Add(-time.Hour), releaseWatchTag)
+	// Deploy-tracking with an unrelated other-tag record post-cut, so the
+	// watch has an observation but no tag-scoped corroboration for this cut.
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         "v9.9.9",
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	p := daemon.lastPrompt()
+	if strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("a pre-cut tag-matched row must not corroborate this cut's settle:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchOtherTagRefRowDoesNotSettleDeployTrackingRepo: a ledger row
+// carrying a DIFFERENT tag's git ref is not this tag's evidence (issue #927):
+// for a deploy-tracking repo it behaves exactly like an untagged row — the
+// watch holds the settle and reaches the timeout.
+func TestReleaseWatchOtherTagRefRowDoesNotSettleDeployTrackingRepo(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	seedReleaseJobAtRef(t, jobs, state.JobKindRelease, state.JobStatusSucceeded, releaseWatchCut().Add(time.Second), "v9.9.9")
+	seedDeploymentRecords(t, srv, DeploymentRecord{
+		Repo:        releaseWatchRepo,
+		Tag:         "v9.9.9",
+		Environment: "production",
+		Status:      DeploymentStatusVerified,
+		UpdatedAt:   releaseWatchCut().Add(time.Second).UTC().Format(time.RFC3339),
+	})
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want exactly 1", n)
+	}
+	p := daemon.lastPrompt()
+	if strings.Contains(p, releaseWatchOutcomeSettled) {
+		t.Fatalf("a ledger row for another tag's ref must not corroborate this tag's settle:\n%s", p)
+	}
+	if !strings.Contains(p, releaseWatchOutcomeTimeout) {
+		t.Fatalf("prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeTimeout, p)
+	}
+}
+
+// TestReleaseWatchTagMatchedFailedRowFastFails: a failed tag-matched ledger
+// row fast-fails like any other failure evidence (issue #927): with the grace,
+// quiet, and timeout windows an hour out, the FAILED verdict is the only path
+// that could have fired.
+func TestReleaseWatchTagMatchedFailedRowFastFails(t *testing.T) {
+	t.Parallel()
+	srv, jobs, daemon, _ := releaseWatchFixture(t, sessions.StatusActive)
+	srv.releaseWatchTiming = releaseWatchTiming{
+		grace:   time.Hour,
+		quiet:   time.Hour,
+		timeout: time.Hour,
+		poll:    time.Millisecond,
+	}
+	seedReleaseJobAtRef(t, jobs, state.JobKindRelease, state.JobStatusFailed, releaseWatchCut().Add(time.Second), releaseWatchTag)
+
+	armReleaseWatchForCut(t, srv)
+	waitReleaseWatches(t, srv)
+
+	if n := daemon.promptCount(); n != 1 {
+		t.Fatalf("daemon prompts = %d, want 1 (a failed tag-matched row must fast-fail past grace)", n)
+	}
+	if p := daemon.lastPrompt(); !strings.Contains(p, releaseWatchOutcomeFailed) {
+		t.Fatalf("fast-fail prompt missing the %q verdict hint:\n%s", releaseWatchOutcomeFailed, p)
 	}
 }
 

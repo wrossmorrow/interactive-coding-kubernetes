@@ -95,6 +95,10 @@ func TestJobRunnerWorkflowDispatchWritesQueuedRow(t *testing.T) {
 		row.ExternalRef.Workflow != "release.yml" || row.ExternalRef.RunID != "" {
 		t.Fatalf("unexpected external ref: %+v", row.ExternalRef)
 	}
+	// Issue #926: the dispatch ref rides on the ledger row.
+	if row.ExternalRef.Ref != "main" {
+		t.Fatalf("ledger row ExternalRef.Ref = %q, want the dispatch ref main", row.ExternalRef.Ref)
+	}
 }
 
 // TestJobRunnerDispatchFailOpenWithoutJobStore: with no JobStore configured
@@ -162,6 +166,10 @@ func TestJobRunnerCutReleaseWritesReleaseJob(t *testing.T) {
 	if row.ExternalRef == nil || row.ExternalRef.Provider != string(state.JobProviderGitHubActions) ||
 		row.ExternalRef.Workflow != "release.yml" {
 		t.Fatalf("unexpected external ref: %+v", row.ExternalRef)
+	}
+	// Issue #926: the cut's dispatch ref rides on the ledger row.
+	if row.ExternalRef.Ref != "main" {
+		t.Fatalf("ledger row ExternalRef.Ref = %q, want the dispatch ref main", row.ExternalRef.Ref)
 	}
 }
 
