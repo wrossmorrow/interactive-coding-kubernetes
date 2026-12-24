@@ -1183,10 +1183,14 @@ function fmtTokens(tokens) {
 // testdata/fake-pi.mjs), and a board card's stats.tokens is the
 // map[string]float64 rollup of those per-session maps. Model-rate keys are
 // pi model ids (piconfig ModelSpec.ID) with the reserved "default" fallback;
-// rate fields are USD per 1M tokens. Compute rates apply to the session's
-// ResourceSummary: cpu_sec (seconds) × $/CPU-hour + peak_mem_bytes ×
-// $/GB-hour. Everything is derived at render time — nothing is ever written
-// back to sessions/tasks/jobs rows.
+// rate fields are USD per 1M tokens. Compute $ is priced as the pod
+// reservation bill (issue #914): the resolved pod resource requests (the
+// hub-stamped pod_requests, else the #settings per-kind defaultPodRequests,
+// else the size-preset fallback mirroring pkg/k8s sandboxResources) × the
+// pod-running lifetime (active_sec + the open interval), with the
+// telemetry-derived cpu_sec / peak_mem_bytes kept as the secondary
+// utilization detail. Everything is derived at render time — nothing is ever
+// written back to sessions/tasks/jobs rows.
 
 // costRatesCache holds the resolved rate table (or null when unavailable);
 // costRatesPromise is the shared in-flight/settled fetch so every view
@@ -1237,17 +1241,96 @@ function sessionModelId(s) {
   return (mc && (mc.modelId || mc.model)) || "";
 }
 
-// estimateSessionCost derives one session's LLM $ and Compute $ from its
-// tokens map, ResourceSummary, model id, and the rate table. Returns
-// { llm, compute, total } or null when rates are unavailable or the session
-// carries no costable telemetry at all (no tokens map and no
-// resource_summary) — telemetry-less sessions contribute no chip instead of
-// an all-zero "cost ~$0.00" rollup.
-function estimateSessionCost(tokens, rs, modelId, rates) {
+// sizePresetPodRequests mirrors the pkg/k8s sandboxResources size-preset pod
+// requests (small/medium/large): the last-resort fallback for a session with
+// no pod_requests stamp, no compute.defaultPodRequests entry, and an
+// empty/unknown size. The size resolution mirrors sandboxResources too:
+// analyst/planner kinds default to small, otherwise the toolchain picks
+// medium for the compiled-toolchain set (NormalizeToolchain-equivalent
+// matching), everything else small.
+const SIZE_PRESET_POD_REQUESTS = {
+  small: { cpu_millis: 1000, mem_bytes: 2 * 1073741824, ephemeral_bytes: 4 * 1073741824 },
+  medium: { cpu_millis: 2000, mem_bytes: 4 * 1073741824, ephemeral_bytes: 8 * 1073741824 },
+  large: { cpu_millis: 4000, mem_bytes: 8 * 1073741824, ephemeral_bytes: 8 * 1073741824 },
+};
+
+function sizePresetPodRequests(meta) {
+  let size = String((meta && meta.size) || "").toLowerCase().trim();
+  const kind = String((meta && meta.session_kind) || "");
+  if (!size) {
+    if (kind === "analyst" || kind === "planner") {
+      size = "small";
+    } else {
+      const tc = String((meta && meta.toolchain) || "").toLowerCase().trim();
+      const go = tc === "go" || tc.startsWith("go-") || tc.startsWith("golang-");
+      const java17 = tc === "java-17" || tc === "java:17" || tc.startsWith("java-17.");
+      const java21 = tc === "java" || tc === "java-21" || tc === "java:21" || tc.startsWith("java-21.");
+      size = (tc === "golang" || go || tc === "rust" || tc.startsWith("rust-") || java17 || java21) ? "medium" : "small";
+    }
+  }
+  return SIZE_PRESET_POD_REQUESTS[size] || SIZE_PRESET_POD_REQUESTS.small;
+}
+
+// resolvePodRequests resolves the pod resource requests a session is billed
+// on (issue #914): the exact hub-stamped pod_requests → the #settings
+// per-kind default (compute.defaultPodRequests[kind], then the reserved
+// "default" kind key) → the size-preset fallback mirroring pkg/k8s
+// sandboxResources.
+function resolvePodRequests(meta, rates) {
+  const stamped = meta && meta.pod_requests;
+  if (stamped && typeof stamped === "object") return stamped;
+  const dpr = rates && rates.compute && rates.compute.defaultPodRequests;
+  if (dpr && typeof dpr === "object") {
+    const kind = String((meta && meta.session_kind) || "");
+    const entry = dpr[kind] || dpr.default;
+    if (entry && typeof entry === "object") return entry;
+  }
+  return sizePresetPodRequests(meta);
+}
+
+// sessionPodLifetimeSec is the pod-running lifetime (seconds) a session's
+// reservation is billed on (issue #914): the settled active_sec plus the
+// currently open active interval for running sessions (now - resumed_at,
+// falling back to started_at), with a legacy closed-session fallback to the
+// started_at → ended_at span when active_sec is absent.
+function sessionPodLifetimeSec(meta, nowMs) {
+  if (!meta) return 0;
+  let sec = Number(meta.active_sec) || 0;
+  if (meta.running) {
+    const start = Date.parse(String(meta.resumed_at || meta.started_at || ""));
+    if (isFinite(start)) sec += Math.max(0, (nowMs - start) / 1000);
+  }
+  if (sec <= 0) {
+    const end = Date.parse(String(meta.ended_at || ""));
+    const st = Date.parse(String(meta.started_at || ""));
+    if (isFinite(end) && isFinite(st)) sec = Math.max(0, (end - st) / 1000);
+  }
+  return sec;
+}
+
+// estimateSessionCost derives one session's LLM $ and Compute $ from the
+// session's metadata and the rate table. Compute $ is the pod reservation
+// bill (issue #914): the resolved pod resource requests × the pod-running
+// lifetime — cpu cores × $/CPU-hr + mem GiB × $/GB-hr + ephemeral GiB ×
+// $/eph-GB-hr — mirroring how GKE Autopilot bills the sandbox across every
+// pod container (sidecars included). The telemetry-derived usage
+// (resource_summary cpu_sec / peak_mem_bytes) survives only as the
+// secondary utilization detail in the returned `util` block. Returns
+// { llm, compute, total, util } or null when rates are unavailable or the
+// session carries no costable data at all — no tokens map, no
+// resource_summary, no pod_requests stamp, and no reservation lifetime. A
+// session with a real reservation bill (lifetime > 0) always prices, so
+// historical sessions with only a start/end span still surface their
+// compute $; otherwise telemetry-less sessions contribute no chip instead
+// of an all-zero "cost ~$0.00" rollup (issue #878 review).
+function estimateSessionCost(s, rates, nowMs) {
   if (!rates || !rates.compute) return null;
-  const t = tokens || {};
-  if (!Object.keys(t).length && !(rs && Object.keys(rs).length)) return null;
-  const mr = costRatesFor(rates, modelId);
+  const meta = s && typeof s === "object" ? s : null;
+  const t = (meta && meta.tokens) || {};
+  const rs = meta && meta.resource_summary;
+  const stamped = meta && meta.pod_requests;
+  const hasTelemetry = Object.keys(t).length > 0 || !!(rs && Object.keys(rs).length) || !!stamped;
+  const mr = costRatesFor(rates, meta ? sessionModelId(meta) : "");
   let llm = 0;
   if (mr) {
     llm = ((Number(t.input) || 0) * (Number(mr.input) || 0)
@@ -1255,27 +1338,74 @@ function estimateSessionCost(tokens, rs, modelId, rates) {
       + (Number(t.cacheRead) || 0) * (Number(mr.cacheRead) || 0)
       + (Number(t.cacheWrite) || 0) * (Number(mr.cacheWrite) || 0)) / 1e6;
   }
-  const cpuSec = Number(rs && rs.cpu_sec) || 0;
-  const memGB = (Number(rs && rs.peak_mem_bytes) || 0) / 1073741824;
-  const compute = (cpuSec / 3600) * (Number(rates.compute.cpuPerHour) || 0)
-    + memGB * (Number(rates.compute.gbPerHour) || 0);
-  return { llm, compute, total: llm + compute };
+  const cr = rates.compute;
+  const req = resolvePodRequests(meta, rates);
+  const lifetimeSec = sessionPodLifetimeSec(meta, nowMs === undefined ? Date.now() : nowMs);
+  const hrs = lifetimeSec / 3600;
+  const cores = (Number(req.cpu_millis) || 0) / 1000;
+  const memGiB = (Number(req.mem_bytes) || 0) / 1073741824;
+  const ephGiB = (Number(req.ephemeral_bytes) || 0) / 1073741824;
+  const compute = (cores * (Number(cr.cpuPerHour) || 0)
+    + memGiB * (Number(cr.gbPerHour) || 0)
+    + ephGiB * (Number(cr.ephemeralGbPerHour) || 0)) * hrs;
+  if (!hasTelemetry && !llm && !compute) return null;
+  // Secondary utilization detail: measured usage vs the reservation the $ is
+  // priced on, so both the actual bill and the telemetry lower bound stay
+  // visible (tooltip via costUtilTitle).
+  let util = null;
+  if (lifetimeSec > 0 && ((Number(rs && rs.cpu_sec) || 0) > 0 || (Number(rs && rs.peak_mem_bytes) || 0) > 0)) {
+    util = {
+      cpuUsedSec: Number(rs && rs.cpu_sec) || 0,
+      cpuReservedSec: cores * lifetimeSec,
+      memUsedBytes: Number(rs && rs.peak_mem_bytes) || 0,
+      memReservedBytes: memGiB * 1073741824,
+    };
+  }
+  return { llm, compute, total: llm + compute, util };
+}
+
+// addCostUtil sums two utilization blocks so per-session details aggregate
+// into the card/band/metrics rollups.
+function addCostUtil(a, b) {
+  if (!b) return a;
+  if (!a) return b;
+  return {
+    cpuUsedSec: a.cpuUsedSec + b.cpuUsedSec,
+    cpuReservedSec: a.cpuReservedSec + b.cpuReservedSec,
+    memUsedBytes: a.memUsedBytes + b.memUsedBytes,
+    memReservedBytes: a.memReservedBytes + b.memReservedBytes,
+  };
+}
+
+// costUtilTitle renders a cost result's utilization detail as a tooltip
+// string (null when there is no utilization data), keeping the telemetry
+// lower bound visible next to the reservation bill: e.g. "Compute $ priced
+// on the pod reservation × lifetime; CPU util 42% · peak RAM util 61%".
+function costUtilTitle(e) {
+  const u = e && e.util;
+  if (!u) return null;
+  const pct = (used, reserved) => reserved > 0 ? `${Math.round((used / reserved) * 100)}%` : "—";
+  const parts = [];
+  if (u.cpuReservedSec > 0) parts.push(`CPU util ${pct(u.cpuUsedSec, u.cpuReservedSec)}`);
+  if (u.memReservedBytes > 0) parts.push(`peak RAM util ${pct(u.memUsedBytes, u.memReservedBytes)}`);
+  if (!parts.length) return null;
+  return `Compute $ priced on the pod reservation × pod lifetime; ${parts.join(" · ")} of the reservation used`;
 }
 
 // cardCostEstimate aggregates a board card's (task/card) sessions into one
 // LLM $ / Compute $ rollup. `sessions` optionally overrides card.sessions
 // (the board passes its already-archived-filtered visible session list).
-// Null when no session carries costable telemetry.
+// Null when no session carries costable data.
 function cardCostEstimate(card, rates, sessions) {
   if (!rates) return null;
-  let llm = 0, compute = 0, any = false;
+  let llm = 0, compute = 0, any = false, util = null;
   const list = sessions || (card && Array.isArray(card.sessions) ? card.sessions : []);
   for (const s of list) {
-    const e = estimateSessionCost(s && s.tokens, s && s.resource_summary, sessionModelId(s), rates);
-    if (e) { any = true; llm += e.llm; compute += e.compute; }
+    const e = estimateSessionCost(s, rates);
+    if (e) { any = true; llm += e.llm; compute += e.compute; util = addCostUtil(util, e.util); }
   }
   if (!any) return null;
-  return { llm, compute, total: llm + compute };
+  return { llm, compute, total: llm + compute, util };
 }
 
 // fmtCost formats a USD estimate: two decimals under $10, one under $100.

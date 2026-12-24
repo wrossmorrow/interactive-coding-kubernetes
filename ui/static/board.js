@@ -1929,11 +1929,18 @@ function renderBoardCard(card) {
   statParts.push(`wakeups ${s.wakeups || 0}`);
   const resourceRollup = boardResourceRollup(results);
   if (resourceRollup) statParts.push(resourceRollup);
-  // Derived cost rollup (issue #872): LLM $ + Compute $ over the card's
-  // sessions at the hub's settings rates; skipped when rates are unavailable.
+  // Derived cost rollup (issue #872, reservation-priced since #914): LLM $ +
+  // Compute $ over the card's sessions at the hub's settings rates; skipped
+  // when rates are unavailable. The utilization tooltip keeps the telemetry
+  // lower bound visible next to the reservation bill.
   const cardCost = cardCostEstimate(card, costRatesCache, results);
   if (cardCost) statParts.push(`cost ~${fmtCost(cardCost.total)} (${fmtCost(cardCost.llm)} LLM · ${fmtCost(cardCost.compute)} compute)`);
-  wrap.append(el("div", "board-line board-stats", statParts.join(" · ")));
+  const statsEl = el("div", "board-line board-stats", statParts.join(" · "));
+  if (cardCost) {
+    const utilTitle = costUtilTitle(cardCost);
+    if (utilTitle) statsEl.title = utilTitle;
+  }
+  wrap.append(statsEl);
 
   if (results.length) {
     const row = el("div", "board-sessions");
@@ -2205,11 +2212,19 @@ function renderCardSessionRun(s) {
     statBits.push(`CPU ${metricsFmtCpu(cpu)}${cpu > 0 && thr > 0 ? ` · ${fmtPct(thr / cpu)} throttled` : ""}`);
     if (rs.peak_mem_bytes) statBits.push(`peak RAM ${metricsFmtBytes(rs.peak_mem_bytes)}`);
   }
-  // Derived per-session cost (issue #872): LLM $ vs Compute $ at the hub's
-  // settings rates, rendered from the session's own telemetry only.
-  const sessCost = estimateSessionCost(s.tokens, rs, sessionModelId(s), costRatesCache);
+  // Derived per-session cost (issue #872, reservation-priced since #914):
+  // LLM $ vs Compute $ at the hub's settings rates, priced on the session's
+  // pod reservation × pod lifetime.
+  const sessCost = estimateSessionCost(s, costRatesCache);
   if (sessCost) statBits.push(`cost ~${fmtCost(sessCost.total)} (${fmtCost(sessCost.llm)} LLM · ${fmtCost(sessCost.compute)} compute)`);
-  if (statBits.length) run.append(el("div", "card-run-stats", statBits.join(" · ")));
+  if (statBits.length) {
+    const runStatsEl = el("div", "card-run-stats", statBits.join(" · "));
+    if (sessCost) {
+      const utilTitle = costUtilTitle(sessCost);
+      if (utilTitle) runStatsEl.title = utilTitle;
+    }
+    run.append(runStatsEl);
+  }
   const open = el("button", "bact", "Open transcript →");
   open.type = "button";
   open.title = "Open this session in the sessions view";

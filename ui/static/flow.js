@@ -870,14 +870,14 @@ function buildFlowDAG(boardData, repo, opts) {
   // renders as before).
   const epochs = display.map((band) => {
     const e = { label: band.label, unreleased: band.unreleased, y: band.y, h: band.h, cost: null };
-    let llm = 0, compute = 0, any = false;
+    let llm = 0, compute = 0, any = false, util = null;
     for (const c of cards) {
       if (cardEpoch.get(cardKey(c)) !== band.epoch) continue;
       const est = cardCostEstimate(c, costRatesCache);
       if (!est) continue;
-      any = true; llm += est.llm; compute += est.compute;
+      any = true; llm += est.llm; compute += est.compute; util = addCostUtil(util, est.util);
     }
-    if (any) e.cost = { llm, compute, total: llm + compute };
+    if (any) e.cost = { llm, compute, total: llm + compute, util };
     return e;
   });
 
@@ -1475,7 +1475,8 @@ function renderFlow(data) {
     if (h.cost) {
       s.textContent = "";
       s.append(el("span", "flow-epoch-label", h.label), el("span", "flow-epoch-cost", `~${fmtCost(h.cost.total)} · LLM ${fmtCost(h.cost.llm)} / C ${fmtCost(h.cost.compute)}`));
-      s.title = `Estimated cost — LLM ${fmtCost(h.cost.llm)} · Compute ${fmtCost(h.cost.compute)} (rates from #settings)`;
+      s.title = `Estimated cost — LLM ${fmtCost(h.cost.llm)} · Compute ${fmtCost(h.cost.compute)} (rates from #settings)`
+        + (costUtilTitle(h.cost) ? `; ${costUtilTitle(h.cost)}` : "");
     }
     s.style.top = `${h.y}px`;
     s.style.height = `${Math.max(h.h, 18)}px`;
