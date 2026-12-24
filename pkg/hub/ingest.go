@@ -152,8 +152,22 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					if staleGeneration {
 						// The dead pod's terminal status must not replace the
 						// live generation's status (mirror the starting /
-						// needs-attention guards in mergeHubMetadata).
+						// needs-attention guards in mergeHubMetadata). Same
+						// for the terminal markers: the uploader's CloseSession
+						// stamps EndedAt/EndReason on a closed flush's payload,
+						// so without restoring them here a late closed upload
+						// from the dead pod would project ended_at/end_reason
+						// onto the live record (mergeHubMetadata preserves
+						// Error/ExitCode conditionally but never touches the
+						// end markers). Stored values are the right restore
+						// source in both windows: empty for live records (the
+						// archive active-resync clears EndedAt, and pause
+						// flushes never set them) and the hub's own stamp for
+						// closed ones (handleCloseSession overwrites them
+						// unconditionally, so ordering is preserved).
 						incoming.Status = storedStatus
+						incoming.EndedAt = existing.EndedAt
+						incoming.EndReason = existing.EndReason
 					} else if rawStatus == sessions.StatusPaused || rawStatus == sessions.StatusClosed {
 						// Daemon-driven transition out of running (idle pause or
 						// daemon close) settles the open pod-running interval

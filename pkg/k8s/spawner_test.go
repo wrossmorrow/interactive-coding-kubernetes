@@ -591,6 +591,89 @@ func TestEnsureNamespacePoliciesFailsClosedOnNetworkPolicyGetError(t *testing.T)
 	}
 }
 
+// TestSpawnFreshReportsCreationVsAdoption verifies the freshness report
+// behind the issue #923 generation bump: SpawnFresh returns created=true
+// only when it genuinely created the pod; the adopt path (a live pod already
+// holding the name, discovered when Running under-reported) reports
+// created=false so the hub does not stamp a generation the adopted pod never
+// saw in its env.
+func TestSpawnFreshReportsCreationVsAdoption(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()
+	spawner := NewPodSpawner(cs, cfg, nil)
+	spawner.skipHealthCheck = true
+
+	spec := hub.SpawnSpec{
+		SessionID:   "sess-k8s-fresh",
+		SessionKind: sessions.KindInteractive,
+		Toolchain:   "agent",
+		HubURL:      "http://session-hub.session-system.svc.cluster.local:8787",
+		HubToken:    "tok-fresh",
+	}
+	ctx := context.Background()
+
+	// Seed a live pod, as if a previous spawn (or a different hub replica)
+	// already created it and Running under-reported it.
+	live := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: PodName(spec.SessionID), Namespace: cfg.Namespace},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.42.0.21",
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "agent", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			},
+		},
+	}
+	if _, err := cs.CoreV1().Pods(cfg.Namespace).Create(ctx, live, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create live pod: %v", err)
+	}
+
+	ep, created, err := spawner.SpawnFresh(ctx, spec)
+	if err != nil {
+		t.Fatalf("SpawnFresh (live pod present): %v", err)
+	}
+	if created {
+		t.Fatal("SpawnFresh against a live pod reported created=true, want adoption (created=false)")
+	}
+	if ep != "http://10.42.0.21:8787" {
+		t.Fatalf("endpoint = %q, want http://10.42.0.21:8787", ep)
+	}
+
+	// Remove the pod so the next SpawnFresh takes the create path.
+	if err := spawner.Stop(ctx, spec.SessionID); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+
+	// Simulate kubelet assigning a PodIP shortly after creation.
+	go func() {
+		for i := 0; i < 100; i++ {
+			time.Sleep(25 * time.Millisecond)
+			pod, err := cs.CoreV1().Pods(cfg.Namespace).Get(ctx, PodName(spec.SessionID), metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.PodIP = "10.42.0.22"
+			if _, err := cs.CoreV1().Pods(cfg.Namespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err == nil {
+				return
+			}
+		}
+	}()
+
+	spawnCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ep, created, err = spawner.SpawnFresh(spawnCtx, spec)
+	if err != nil {
+		t.Fatalf("SpawnFresh (fresh create): %v", err)
+	}
+	if !created {
+		t.Fatal("SpawnFresh (fresh create) reported created=false, want created=true")
+	}
+	if ep != "http://10.42.0.22:8787" {
+		t.Fatalf("endpoint = %q, want http://10.42.0.22:8787", ep)
+	}
+}
+
 func TestPodSpawnerLifecycleAndRediscovery(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	cfg := PodConfig{Namespace: "interactive-sessions"}.WithDefaults()

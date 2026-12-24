@@ -77,6 +77,66 @@ func TestStaleGenerationFlushSkipsSettleAfterRejoin(t *testing.T) {
 	}
 }
 
+// TestStaleGenerationClosedFlushDoesNotStampTerminalMarkers covers the
+// review follow-up for issue #923: the uploader's CloseSession stamps
+// EndedAt/EndReason onto a closed flush's payload, so a late *closed*
+// upload from the dead pod generation would otherwise project
+// ended_at/end_reason onto the live record (mergeHubMetadata preserves
+// Error/ExitCode conditionally but never touches the end markers). The
+// stale-generation guard must restore the stored values in both windows.
+func TestStaleGenerationClosedFlushDoesNotStampTerminalMarkers(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A live record post-rejoin: active, open interval, generation 2.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-stale-closed",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	// Mark the session running so the REST view's status normalization
+	// (normalizeSessionStatus) does not downgrade the live record's active
+	// status to paused for an "unmanaged" session.
+	sp.mu.Lock()
+	sp.running["sess-gen-stale-closed"] = true
+	sp.mu.Unlock()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// A late closed flush from the dead generation 1 pod: the uploader's
+	// CloseSession set EndedAt/EndReason on the payload before uploading.
+	putDaemonMeta(t, ts.URL, "sess-gen-stale-closed", sessions.Metadata{
+		SessionID:     "sess-gen-stale-closed",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusClosed,
+		EndedAt:       "2026-01-01T00:00:00Z",
+		EndReason:     "daemon closed",
+		PodGeneration: 1,
+	}, srv.tokens.Issue("sess-gen-stale-closed"))
+
+	m := getSessionMeta(t, ts.URL, "sess-gen-stale-closed")
+	if m.Status != sessions.StatusActive {
+		t.Fatalf("status = %q, want active (the stale closed flush must not transition)", m.Status)
+	}
+	if m.EndedAt != "" {
+		t.Fatalf("EndedAt = %q, want empty (a dead pod's terminal marker must not stamp the live record)", m.EndedAt)
+	}
+	if m.EndReason != "" {
+		t.Fatalf("EndReason = %q, want empty (a dead pod's terminal marker must not stamp the live record)", m.EndReason)
+	}
+	if m.ResumedAt == "" {
+		t.Fatal("ResumedAt cleared by the stale flush, want the fresh interval preserved")
+	}
+}
+
 // TestCurrentGenerationFlushSettles verifies the generation guard is
 // additive: a flush whose echoed generation matches the stored one still
 // drives the daemon-driven pause settle exactly as before issue #923.
@@ -242,6 +302,55 @@ func TestCommitRejoinActiveStampsPodGeneration(t *testing.T) {
 	}
 	if fast.PodGeneration != 5 {
 		t.Fatalf("PodGeneration = %d after fast-path rejoin, want 5 preserved", fast.PodGeneration)
+	}
+}
+
+// adoptedSpawner wraps podCostSpawner and reports adoption from SpawnFresh
+// (issue #923): the spawn short-circuited onto an already-running pod
+// instead of creating a fresh one (e.g. PodSpawner's live-pod preflight
+// found a healthy pod after Running under-reported).
+type adoptedSpawner struct{ *podCostSpawner }
+
+func (a *adoptedSpawner) SpawnFresh(ctx context.Context, spec SpawnSpec) (string, bool, error) {
+	ep, err := a.podCostSpawner.Spawn(ctx, spec)
+	return ep, false, err
+}
+
+// TestRejoinAdoptedSpawnDoesNotBumpGeneration verifies the review follow-up
+// for issue #923: the post-Spawn rejoin commit must only stamp the bumped
+// pod generation when the spawn genuinely created a fresh pod. An adopted
+// pod still runs its original SESSION_POD_GENERATION env, so bumping the
+// stored generation would classify every one of its flushes as stale.
+func TestRejoinAdoptedSpawnDoesNotBumpGeneration(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-adopt",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusPaused,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		PodGeneration: 4,
+	})
+
+	srv := NewServer(Config{Store: store, Spawner: &adoptedSpawner{newPodCostSpawner()}, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-gen-adopt/rejoin", map[string]any{})
+	if resp.StatusCode != 200 {
+		t.Fatalf("rejoin status = %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	m := getSessionMeta(t, ts.URL, "sess-gen-adopt")
+	if m.Status != sessions.StatusActive {
+		t.Fatalf("status = %q, want active (the adopted pod is live)", m.Status)
+	}
+	if m.PodGeneration != 4 {
+		t.Fatalf("PodGeneration = %d after an adopted respawn, want the stored 4 (an adopted pod never saw the bumped env generation)", m.PodGeneration)
 	}
 }
 

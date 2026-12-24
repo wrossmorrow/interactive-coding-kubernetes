@@ -2394,8 +2394,28 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	spec.HubToken = tok
 	spec.AnalystToken = analystTok
 	spec.McpToken = mcpTok
-	if _, err := s.spawner.Spawn(ctx, spec); err != nil {
-		return nil, err
+	// Issue #923: only bump the pod generation when the spawn genuinely
+	// created a fresh pod. Spawners that can adopt an already-running pod
+	// (PodSpawner's cached-endpoint / live-pod preflight / concurrent-replacement
+	// paths, reachable when Running under-reported against a healthy pod —
+	// e.g. a transient Kubernetes API error) report that via
+	// spawnFreshnessReporter: the adopted pod still runs its original
+	// SESSION_POD_GENERATION env, so stamping N+1 here would permanently
+	// classify its flushes as stale. Spawners without the capability always
+	// create fresh (spawnedFresh stays true).
+	spawnedFresh := true
+	if rep, ok := s.spawner.(spawnFreshnessReporter); ok {
+		_, created, serr := rep.SpawnFresh(ctx, spec)
+		if serr != nil {
+			return nil, serr
+		}
+		spawnedFresh = created
+	} else if _, serr := s.spawner.Spawn(ctx, spec); serr != nil {
+		return nil, serr
+	}
+	podGen := int64(0)
+	if spawnedFresh {
+		podGen = spec.PodGeneration
 	}
 
 	// Re-sync the in-memory token to the shared token secret: when a
@@ -2410,7 +2430,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
 	// aborts — stopping the orphaned sandbox — instead of writing
 	// Status=active back over the closed row.
-	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), true, spec.PodGeneration)
+	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), spawnedFresh, podGen)
 	if err != nil {
 		var re *rejoinError
 		if errors.As(err, &re) {

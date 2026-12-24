@@ -65,6 +65,20 @@ type Spawner interface {
 	CloseAll() error
 }
 
+// spawnFreshnessReporter is an optional Spawner capability (issue #923):
+// Spawn can short-circuit to an already-running pod instead of creating a
+// fresh one — PodSpawner adopts a live pod via its cached endpoint, its
+// preflight live-pod Get, or a concurrent-spawn replacement, and the
+// rejoin respawn path only bumps the session's PodGeneration when the pod
+// is genuinely new. An adopted pod still runs with its original
+// SESSION_POD_GENERATION env, so stamping the bumped generation on the
+// record would classify every one of its flushes as stale forever. Spawners
+// that can adopt implement SpawnFresh; a spawner that does not is assumed
+// to always create a fresh pod.
+type spawnFreshnessReporter interface {
+	SpawnFresh(ctx context.Context, spec SpawnSpec) (endpoint string, created bool, err error)
+}
+
 // PodRequestsProvider is an optional Spawner capability (same pattern as
 // RunningSetProvider) that reports the total resource requests (cpu / memory /
 // ephemeral storage) of the sandbox pod the spawner runs for a spec — the
