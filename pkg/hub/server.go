@@ -3202,14 +3202,31 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		McpToken:      mcpTok,
 		ThinkingLevel: thinkingLevel,
 	}); err != nil {
-		meta.Status = sessions.StatusPaused
-		meta.Running = false
-		_ = s.saveMetadata(ctx, meta)
+		// Mark the fork paused through the guarded read-modify-write Update:
+		// a blind Save of the creation-time meta would clobber hub-owned
+		// writes committed during the Spawn window (and resurrect a record
+		// closed mid-spawn).
+		if _, uerr := s.state.Update(context.WithoutCancel(ctx), newID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil || existing.Status == sessions.StatusClosed {
+				return nil, nil // record gone or closed mid-spawn: do not resurrect
+			}
+			existing.Status = sessions.StatusPaused
+			existing.Running = false
+			existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			return existing, nil
+		}); uerr != nil {
+			log.Printf("fork %s: failed to mark paused after spawn error: %v", newID, uerr)
+		}
 		return nil, &forkError{status: http.StatusBadGateway, msg: err.Error()}
 	}
 	// Issue #913: the fork's pod is running — open the active interval and
 	// stamp the pod resource requests on the new record (best-effort: a
-	// failed stamp never fails the fork).
+	// failed stamp never fails the fork). Commit through the state layer's
+	// guarded read-modify-write Update (mirroring commitRejoinActive) instead
+	// of a blind Save of the creation-time meta: the snapshot above is stale
+	// by the time Spawn returns, and a concurrent hub-owned write committed
+	// during the Spawn window (e.g. a close) must not be clobbered or a
+	// closed record resurrected.
 	forkSpec := SpawnSpec{
 		SessionID:     newID,
 		SessionName:   meta.SessionName,
@@ -3222,15 +3239,32 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		Model:         modelID,
 		ThinkingLevel: thinkingLevel,
 	}
-	meta.ResumedAt = time.Now().UTC().Format(time.RFC3339)
-	if pr := s.podRequestsFor(forkSpec); pr != nil {
-		meta.PodRequests = pr
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	pr := s.podRequestsFor(forkSpec)
+	updated, uerr := s.state.Update(context.WithoutCancel(ctx), newID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if existing == nil {
+			return nil, fmt.Errorf("fork metadata record not found")
+		}
+		if existing.Status == sessions.StatusClosed {
+			// The fork closed mid-spawn: keep the closed terminal state
+			// (EndedAt/EndReason) instead of resurrecting it. The close path
+			// owns stopping the pod, so no orphan-stop is needed here.
+			return nil, fmt.Errorf("fork session was closed during spawn")
+		}
+		existing.ResumedAt = stamp
+		existing.UpdatedAt = stamp
+		if pr != nil {
+			existing.PodRequests = pr
+		}
+		return existing, nil
+	})
+	if uerr != nil {
+		log.Printf("fork %s: failed to stamp active interval: %v", newID, uerr)
+		s.broadcastSessionUpdate(meta)
+		return meta, nil
 	}
-	if err := s.saveMetadata(ctx, meta); err != nil {
-		log.Printf("fork %s: failed to stamp active interval: %v", newID, err)
-	}
-	s.broadcastSessionUpdate(meta)
-	return meta, nil
+	s.broadcastSessionUpdate(updated)
+	return updated, nil
 }
 
 func (s *Server) handleHubEvents(w http.ResponseWriter, r *http.Request) {

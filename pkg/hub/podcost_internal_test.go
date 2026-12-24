@@ -836,3 +836,182 @@ func TestSettingsRetargetSettlesNeedsAttentionInterval(t *testing.T) {
 		})
 	}
 }
+
+// forkHookSpawner wraps podCostSpawner with a hook that fires inside Spawn
+// (before the pod is marked running), simulating a hub-owned metadata write
+// committed during the fork's Spawn window (PR #916 review): the fork's
+// post-spawn stamp must not clobber it.
+type forkHookSpawner struct {
+	*podCostSpawner
+	mu       sync.Mutex
+	onSpawn  func(id string)
+	spawnErr error
+	hookID   string
+}
+
+func (f *forkHookSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error) {
+	f.mu.Lock()
+	f.hookID = spec.SessionID
+	f.mu.Unlock()
+	if f.onSpawn != nil {
+		f.onSpawn(spec.SessionID)
+	}
+	if f.spawnErr != nil {
+		return "", f.spawnErr
+	}
+	return f.podCostSpawner.Spawn(ctx, spec)
+}
+
+// TestForkPostSpawnStampDoesNotResurrectClosedSession verifies the fork's
+// post-spawn active-interval stamp commits through the guarded Update: a
+// session closed during the Spawn window stays closed (EndedAt/EndReason
+// preserved, no ResumedAt/PodRequests stamp) instead of being resurrected by
+// a blind Save of the creation-time snapshot (PR #916 review). The spawn-
+// error path gets the same guard.
+func TestForkPostSpawnStampDoesNotResurrectClosedSession(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		spawnErr error
+	}{
+		{name: "spawn succeeds"},
+		{name: "spawn fails", spawnErr: fmt.Errorf("boom")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := sessions.NewDirStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedMeta(t, store, sessions.Metadata{
+				SessionID: "sess-fork-close-src", SessionKind: sessions.KindInteractive,
+				Status: sessions.StatusClosed, Toolchain: "golang", Size: sessions.SizeSmall,
+			})
+			sp := &forkHookSpawner{podCostSpawner: newPodCostSpawner(), spawnErr: tc.spawnErr}
+			var srv *Server
+			sp.onSpawn = func(id string) {
+				// A concurrent close commits mid-spawn, after the fork's
+				// creation-time save.
+				if _, uerr := srv.state.Update(context.Background(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+					if existing == nil {
+						return nil, nil
+					}
+					existing.Status = sessions.StatusClosed
+					existing.EndedAt = "2026-01-01T00:00:00Z"
+					existing.EndReason = "closed"
+					return existing, nil
+				}); uerr != nil {
+					t.Errorf("hook update: %v", uerr)
+				}
+			}
+			srv = NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+			ts := httptest.NewServer(srv.Routes())
+			defer ts.Close()
+
+			var code int
+			if tc.spawnErr != nil {
+				resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-close-src/fork", map[string]any{})
+				code = resp.StatusCode
+				_ = resp.Body.Close()
+				if code != http.StatusBadGateway {
+					t.Fatalf("fork status = %d, want 502", code)
+				}
+			} else {
+				resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-close-src/fork", map[string]any{})
+				if resp.StatusCode != http.StatusCreated {
+					b, _ := io.ReadAll(resp.Body)
+					t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+				}
+				_ = resp.Body.Close()
+			}
+
+			m := getSessionMeta(t, ts.URL, sp.lastForkID(t))
+			if m.Status != sessions.StatusClosed {
+				t.Fatalf("status = %q, want closed (not resurrected)", m.Status)
+			}
+			if m.EndedAt != "2026-01-01T00:00:00Z" || m.EndReason != "closed" {
+				t.Fatalf("terminal fields clobbered: EndedAt=%q EndReason=%q", m.EndedAt, m.EndReason)
+			}
+			if m.ResumedAt != "" {
+				t.Fatalf("ResumedAt = %q, want unstamped on a closed fork", m.ResumedAt)
+			}
+			if m.PodRequests != nil {
+				t.Fatalf("PodRequests = %+v, want unstamped on a closed fork", m.PodRequests)
+			}
+		})
+	}
+}
+
+// lastForkID returns the session id handed to the spawn hook.
+func (f *forkHookSpawner) lastForkID(t *testing.T) string {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hookID == "" {
+		t.Fatal("spawn hook never ran")
+	}
+	return f.hookID
+}
+
+// TestForkPostSpawnStampPreservesConcurrentHubWrites verifies the fork's
+// post-spawn stamp is a guarded read-modify-write: an ActiveSec accrual (and
+// other hub-owned fields) committed during the Spawn window survives, and the
+// fork still gets its ResumedAt/PodRequests stamp on top (PR #916 review —
+// a blind Save of the pre-spawn snapshot wiped the lifetime ledger).
+func TestForkPostSpawnStampPreservesConcurrentHubWrites(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID: "sess-fork-race-src", SessionKind: sessions.KindInteractive,
+		Status: sessions.StatusClosed, Toolchain: "golang", Size: sessions.SizeSmall,
+	})
+	sp := &forkHookSpawner{podCostSpawner: newPodCostSpawner()}
+	var srv *Server
+	sp.onSpawn = func(id string) {
+		// An intervening settle accrues lifetime on the fork's record.
+		if _, uerr := srv.state.Update(context.Background(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			if existing == nil {
+				return nil, nil
+			}
+			existing.ActiveSec += 120
+			existing.IssueNumber = 42
+			return existing, nil
+		}); uerr != nil {
+			t.Errorf("hook update: %v", uerr)
+		}
+	}
+	srv = NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp := postJSONRaw(t, ts.URL+"/api/sessions/sess-fork-race-src/fork", map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("fork status = %d: %s", resp.StatusCode, string(b))
+	}
+	var forked sessions.Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&forked); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	m := getSessionMeta(t, ts.URL, forked.SessionID)
+	if m.ActiveSec != 120 {
+		t.Fatalf("ActiveSec = %v, want the intervening accrual (120) preserved", m.ActiveSec)
+	}
+	if m.IssueNumber != 42 {
+		t.Fatalf("IssueNumber = %v, want the concurrent hub write (42) preserved", m.IssueNumber)
+	}
+	if m.ResumedAt == "" {
+		t.Fatal("fork post-spawn stamp did not open the active interval")
+	}
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 1550 {
+		t.Fatalf("fork did not stamp PodRequests: %+v", m.PodRequests)
+	}
+	if m.Status != sessions.StatusActive || !m.Running {
+		t.Fatalf("status/running = %q/%v, want active/true", m.Status, m.Running)
+	}
+}
