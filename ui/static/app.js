@@ -110,6 +110,15 @@ const T = {
 };
 let bashSeq = 0;
 let resyncing = null;
+// Issue #915: a mid-stream resync snapshot captures a still-in-flight trailing
+// assistant message with PARTIAL text. Once the replay completes, `known` is
+// gone and the live deltas for that same message keep arriving: this stashes
+// the snapshot's rendered view so apply() re-opens it as live (post-replay
+// deltas, the eventual message_end) instead of opening a fresh entry beside
+// the partial render — the duplicated turn #915 targets. Cleared on
+// message_end, agent_end/agent_settled, and any transcript clear (session
+// switch / resync restart).
+let pendingTrailingView = null;
 // Issue #770: transcript rebuilds (the per-flush automated session_updated
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
@@ -373,6 +382,7 @@ function clearTranscript() {
   T.root.textContent = "";
   T.entries = 0;
   T.cur = null;
+  pendingTrailingView = null; // issue #915: the stash belongs to the old transcript
   T.tools.clear();
   T.dirty.clear();
 }
@@ -826,6 +836,7 @@ function apply(ev, known) {
     case "agent_end":
     case "agent_settled":
       setStreaming(false);
+      pendingTrailingView = null; // issue #915: the run finished; no late deltas
       refreshStats();
       maybeRecordAuditVerdict();
       break;
@@ -847,6 +858,14 @@ function apply(ev, known) {
       // fresh entry — the snapshot render already covers it and the
       // buffered message_end upgrades that entry in place.
       if (!T.cur && known && known.tailIsAssistant()) break;
+      if (!T.cur && pendingTrailingView) {
+        // Issue #915: post-replay live delta for the snapshot's trailing
+        // in-flight message (replay done, `known` gone): re-open the
+        // snapshot's entry and keep streaming into it.
+        T.cur = pendingTrailingView;
+        pendingTrailingView = null;
+        if (!T.cur.el.isConnected) append(T.cur.el);
+      }
       if (!T.cur) T.cur = assistantEntry();
       const ame = ev.assistantMessageEvent || {};
       const i = ame.contentIndex;
@@ -900,6 +919,12 @@ function apply(ev, known) {
           const v = known.takeView(m);
           if (v) {
             if (T.cur) { T.cur.el.remove(); T.cur = null; }
+            // Issue #915: finalizeAssistant detaches an entry whose content
+            // is empty (the snapshot can catch the in-flight message between
+            // message_start and its first block). Re-attach before upgrading
+            // in place, or the finalized turn renders into a detached tree
+            // and drops from view until the next full resync.
+            if (!v.el.isConnected) append(v.el);
             finalizeAssistant(v, m);
             auditLastAssistantText = textOf(m.content);
             break;
@@ -908,8 +933,13 @@ function apply(ev, known) {
         if (known.hasKey(m)) break;
       }
       if (m.role === "assistant") {
-        const v = T.cur || assistantEntry();
+        // Issue #915: a post-replay message_end for the snapshot's trailing
+        // in-flight message (no delta re-opened it) finalizes that view in
+        // place rather than a fresh duplicate entry.
+        const v = T.cur || pendingTrailingView || assistantEntry();
+        pendingTrailingView = null;
         T.cur = null;
+        if (!v.el.isConnected) append(v.el);
         finalizeAssistant(v, m);
         auditLastAssistantText = textOf(m.content);
       } else if (m.role === "user") {
@@ -2479,6 +2509,14 @@ async function resyncActive() {
   const buffered = resyncing.buffer;
   resyncing = null;
   for (const ev of buffered) apply(ev, known);
+  // Issue #915: if the snapshot's trailing assistant message is still in
+  // flight after the buffered replay (its message_end has not arrived, so it
+  // is still in known.views), stash its view so post-replay live deltas and
+  // the eventual message_end upgrade it in place instead of duplicating the
+  // turn beside the partial render.
+  const tail = messages[messages.length - 1];
+  const tv = tail && tail.role === "assistant" ? known.views.get(tail) : null;
+  pendingTrailingView = tv && tv.el.isConnected ? tv : null;
   setStreaming(!!S.state?.isStreaming);
   refreshStats();
   loadMeta();

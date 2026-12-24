@@ -15893,6 +15893,49 @@ test("#915: message_start with an unfinalized in-flight entry does not orphan it
   assert.equal(findChildrenByClass(env.element("#transcript"), "assistant").length, 1, "exactly one assistant entry remains");
 });
 
+test("#915: post-replay deltas for the snapshot's in-flight turn upgrade it instead of duplicating", async () => {
+  const full = "Hello there — streamed across the reconnect.";
+  const env = await bootApp({
+    // The snapshot captures the in-flight assistant message with PARTIAL text
+    // and NO buffered message_end follows: the generation keeps streaming
+    // after the replay completes.
+    transcriptResponses: [{ messages: [userMsg("kick off"), { role: "assistant", content: [{ type: "text", text: "Hello there" }] }] }],
+  });
+  const es = env.eventSources[env.eventSources.length - 1];
+  es.onopen();
+  // Wait until the replay is fully applied (snapshot rendered, stash taken):
+  // by the time the partial text is in the DOM the buffered replay and the
+  // trailing-view stash have both completed synchronously.
+  await waitFor(() => textTree(env.element("#transcript")).includes("Hello there"), { what: "resync replays the partial snapshot" });
+  // Post-replay live delta (resyncing === null, `known` gone): must stream
+  // into the snapshot's entry, not open a fresh one beside it.
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " — streamed across the reconnect." } });
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: full }] } });
+  const mdCells = uniqueCells(env, "md").filter((c) => textTree(c).trim() !== "");
+  assert.equal(mdCells.length, 1, "exactly one non-empty text cell — no duplicated turn after the replay window");
+  assert.equal(textTree(mdCells[0]).trim(), full, "the snapshot's entry carries the finalized full text");
+});
+
+test("#915: takeView upgrade re-attaches a snapshot entry finalizeAssistant had detached", async () => {
+  const env = await bootApp({
+    // The snapshot catches the in-flight message between message_start and
+    // its first block: empty content, so finalizeAssistant detaches the
+    // entry (childElementCount <= 1) while known.views still records it.
+    transcriptResponses: [{ messages: [userMsg("kick off"), { role: "assistant", content: [] }] }],
+  });
+  const es = env.eventSources[env.eventSources.length - 1];
+  es.onopen();
+  // Buffered during the replay: the finalized turn must upgrade the
+  // snapshot's (detached) entry AND re-attach it — not render into a
+  // detached tree where the turn would drop from view.
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "recovered full text" }] } });
+  await new Promise((r) => setTimeout(r, 60));
+  const tree = textTree(env.element("#transcript"));
+  assert.ok(tree.includes("recovered full text"), "the upgraded turn is visible in the transcript");
+  const mdCells = uniqueCells(env, "md").filter((c) => textTree(c).trim() !== "");
+  assert.equal(mdCells.length, 1, "exactly one non-empty text cell — the upgrade did not duplicate");
+});
+
 test("#915: selectSession racing the starting→live flip keeps at most one session EventSource", async () => {
   const env = await bootApp(startingOpts());
   const openEs = () => liveSessionEs(env).filter((e) => e.readyState !== 2);
