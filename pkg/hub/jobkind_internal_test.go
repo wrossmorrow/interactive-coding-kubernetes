@@ -65,15 +65,24 @@ func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
 		ok                           bool
 	}{
 		// Release-tag context: naming-convention-independent catch-all.
+		// Every naming-convention workflow is exercised under both release-tag
+		// contexts: the push head-ref half ("push" + version tag) and the
+		// trigger-event half ("release"), so a regression in either half is
+		// caught for every name (issue #936).
 		{".github/workflows/containers.yml", "", "push", "v0.0.74", state.JobKindRelease, true},
-		{".github/workflows/chart.yml", "", "push", "v1.2.3-rc1", state.JobKindRelease, true},
 		{".github/workflows/containers.yml", "", "release", "", state.JobKindRelease, true},
+		{".github/workflows/chart.yml", "", "push", "v1.2.3-rc1", state.JobKindRelease, true},
 		{".github/workflows/chart.yml", "", "release", "main", state.JobKindRelease, true},
 		{".github/workflows/containers-publish.yml", "", "push", "v2.0.0", state.JobKindRelease, true},
+		{".github/workflows/containers-publish.yml", "", "release", "", state.JobKindRelease, true},
 		// Any non-housekeeping workflow ran for a tag: release evidence.
 		{".github/workflows/publish.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/publish.yml", "", "release", "", state.JobKindRelease, true},
 		{".github/workflows/images-sdk.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/images-sdk.yml", "", "release", "", state.JobKindRelease, true},
 		{".github/workflows/maven.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/maven.yml", "", "release", "", state.JobKindRelease, true},
+		{".github/workflows/crates.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
 		{".github/workflows/crates.yml", "", "release", "", state.JobKindRelease, true},
 		// Pages on a version tag: site publishing of a release cut is part
 		// of the cut (deliberate issue #925 flip).
