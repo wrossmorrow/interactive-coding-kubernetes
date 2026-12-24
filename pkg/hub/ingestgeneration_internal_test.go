@@ -3,15 +3,18 @@ package hub
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/piconfig"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
-	"net/http/httptest"
 )
 
 // TestStaleGenerationFlushSkipsSettleAfterRejoin covers issue #923: after a
@@ -755,5 +758,194 @@ func TestLegacyGenerationRebaseUnfenced(t *testing.T) {
 	}
 	if _, gerr := store.Get(ctx, sessions.CompactedKey(id)); gerr != nil {
 		t.Fatalf("legacy-row rebase base did not land: %v", gerr)
+	}
+}
+
+// blockingPutStore wraps a sessions.Store and blocks the first Put of
+// blockKey until release is closed, signaling entry via entered. It lets a
+// test hold an in-flight object PUT (and the state-layer lock the fenced
+// object-PUT path runs under) open while it attempts a concurrent write.
+type blockingPutStore struct {
+	sessions.Store
+	blockKey string
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (b *blockingPutStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if key == b.blockKey {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return b.Store.Put(ctx, key, data, contentType)
+}
+
+// TestObjectPutFenceSerializesWithRejoinBump covers the issue #939 review
+// follow-up: the object-PUT stale-generation fence must be atomic with the
+// object write, not a lockless check-then-act. A fenced PUT that has passed
+// the fence check and holds the state-layer Update lock (writing its object)
+// must block a concurrent rejoin generation bump — the bump commits under the
+// same lock, so it cannot land mid-write the way a pre-check + later Put
+// would allow. A lockless fence would let the bump commit while the object
+// write is still in flight.
+func TestObjectPutFenceSerializesWithRejoinBump(t *testing.T) {
+	t.Parallel()
+	base, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "sess-gen-race"
+	const rel = "parts/part-000000000001.jsonl.gz"
+	gated := &blockingPutStore{
+		Store:    base,
+		blockKey: "sessions/" + id + "/" + rel,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	seedMeta(t, base, sessions.Metadata{
+		SessionID:     id,
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: gated, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	tok := srv.tokens.Issue(id)
+	gz, err := sessions.GzipBytes([]byte("{}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Always release the blocked write on cleanup so a failed assertion
+	// cannot wedge the in-flight request (and ts.Close) behind it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gated.release) }) }
+	defer release()
+
+	putDone := make(chan int, 1)
+	go func() {
+		code, _ := putObjectGen(t, ts.URL, id, rel, gz, tok, "2")
+		putDone <- code
+	}()
+
+	// Wait until the fenced PUT is blocked inside its object write (the
+	// check already passed and the state-layer lock is held).
+	select {
+	case <-gated.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fenced PUT never reached its object write")
+	}
+
+	// A rejoin generation bump now: it must wait for the in-flight fenced
+	// write to finish, not commit behind it.
+	bumpDone := make(chan error, 1)
+	go func() {
+		_, err := srv.state.Update(context.Background(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			existing.PodGeneration = 3
+			return existing, nil
+		})
+		bumpDone <- err
+	}()
+	select {
+	case err := <-bumpDone:
+		t.Fatalf("rejoin bump committed while the fenced object Put was in flight (%v); the fence is not atomic with the write", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Release the in-flight write; the PUT succeeds and the bump then
+	// commits on top of it.
+	release()
+	if code := <-putDone; code != http.StatusOK {
+		t.Fatalf("fenced PUT at the current generation = %d, want 200", code)
+	}
+	if err := <-bumpDone; err != nil {
+		t.Fatalf("rejoin bump after the fenced write: %v", err)
+	}
+}
+
+// failingUpdateStateStore simulates a state layer whose Update load fails
+// before the closure runs (mirroring BlobStateStore.Update short-circuiting
+// on a non-ErrNotFound read error).
+type failingUpdateStateStore struct {
+	state.SessionStateStore
+	err   error
+	calls int
+}
+
+func (f *failingUpdateStateStore) Update(_ context.Context, _ string, _ func(*sessions.Metadata) (*sessions.Metadata, error)) (*sessions.Metadata, error) {
+	f.calls++
+	return nil, f.err
+}
+
+// TestObjectPutFenceFailsOpenOnStateLoadError covers the issue #939 review
+// follow-up's semantic decision: the atomic (Update-lock) fence keeps the
+// pre-lock fence's fail-open contract. When the state layer fails to load the
+// record, the closure never runs and the object write falls back to an
+// unguarded Put instead of failing the upload — the fence only tightens when
+// the state layer is healthy.
+func TestObjectPutFenceFailsOpenOnStateLoadError(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "sess-gen-loadfail"
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     id,
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	fs := &failingUpdateStateStore{SessionStateStore: srv.state, err: errors.New("state load down")}
+	srv.state = fs
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	tok := srv.tokens.Issue(id)
+	ctx := context.Background()
+
+	// Current generation: the fence cannot run (state load fails), so the
+	// unguarded fallback lands the object.
+	if code, _ := putObjectGen(t, ts.URL, id, "_closed", []byte("{}"), tok, "2"); code != http.StatusOK {
+		t.Fatalf("fenced PUT with a failing state layer = %d, want 200 (fail-open)", code)
+	}
+	if _, gerr := store.Get(ctx, "sessions/"+id+"/_closed"); gerr != nil {
+		t.Fatalf("fail-open _closed write did not land: %v", gerr)
+	}
+	// A stale generation also fails open: without a readable state layer the
+	// hub cannot tell stale from live, and the fence only tightens.
+	if code, _ := putObjectGen(t, ts.URL, id, "workspace.bundle", []byte("bytes"), tok, "1"); code != http.StatusOK {
+		t.Fatalf("stale-gen PUT with a failing state layer = %d, want 200 (fail-open)", code)
+	}
+	if _, gerr := store.Get(ctx, "sessions/"+id+"/workspace.bundle"); gerr != nil {
+		t.Fatalf("fail-open workspace.bundle write did not land: %v", gerr)
+	}
+	if fs.calls == 0 {
+		t.Fatal("failing Update was never consulted; the fence did not run")
+	}
+
+	// The record itself is untouched by object writes (the fence closure
+	// makes no metadata change, even on the fail-open path).
+	data, gerr := store.Get(ctx, sessions.MetadataKey(id))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	var m sessions.Metadata
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.PodGeneration != 2 || m.Status != sessions.StatusActive {
+		t.Fatalf("object PUTs disturbed the record: generation=%d status=%q", m.PodGeneration, m.Status)
 	}
 }
