@@ -42,21 +42,28 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	//
 	// Issue #926: a workflow_dispatch delivery whose payload carries no
 	// usable ref can still be release context when it corresponds to a
-	// hub-dispatched ledger row recorded with a version-style ref. The
-	// classifier stays pure (event/ref in, kind out), so that correlation is
-	// resolved here — a store lookup — and the resolved ref is passed into
-	// the classifier as the head ref. The delivery's own run creation time
-	// bounds the correlation (see dispatchRecordedTagRef).
+	// hub-dispatched ledger row recorded with a version-style tag. Issue
+	// #933: the same candidate scan also feeds placeholder adoption —
+	// exactly one matching run-id-less queued row means this delivery's run
+	// IS that row's execution, so its run id gets stamped onto the
+	// placeholder and the deliveries upsert one row. The classifier stays
+	// pure (event/ref in, kind out), so both correlations are resolved here
+	// as store lookups: the resolved ref is passed into the classifier as
+	// the head ref, and the delivery's own run creation time bounds the
+	// candidate window (see dispatchLedgerCandidates).
 	repo := strings.TrimSpace(wr.Repo.FullName)
 	headRef := strings.TrimSpace(wr.HeadBranch)
-	if repo != "" && headRef == "" &&
-		strings.EqualFold(strings.TrimSpace(wr.Event), "workflow_dispatch") {
+	var dispatchCands []state.Job
+	if repo != "" && strings.EqualFold(strings.TrimSpace(wr.Event), "workflow_dispatch") {
 		var delivered time.Time
 		if ts := strings.TrimSpace(wr.CreatedAt); ts != "" {
 			delivered, _ = time.Parse(time.RFC3339, ts) // unparseable → no time bound
 		}
-		if ref := dispatchRecordedTagRef(ctx, w.hub.jobs, repo, strings.TrimSpace(wr.Path), delivered); ref != "" {
-			headRef = ref
+		dispatchCands = dispatchLedgerCandidates(ctx, w.hub.jobs, repo, wr.Path, wr.Name, delivered)
+		if headRef == "" {
+			if ref := dispatchRecordedTagRef(dispatchCands); ref != "" {
+				headRef = ref
+			}
 		}
 	}
 	kind, ok := classifyWorkflowKindOnTagRelease(wr.Path, wr.Name, wr.Event, headRef)
@@ -129,6 +136,18 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	}
 	if id, ok := w.resolveJobTaskID(ctx, repo, wr.HeadBranch); ok && id != "" {
 		job.TaskID = id
+	}
+	// Placeholder adoption (issue #933): exactly one outstanding queued,
+	// run-id-less placeholder for this repo+workflow within the correlation
+	// window means this delivery's run is that row's execution — stamp the
+	// run id onto it so this and later deliveries upsert one row (the merge
+	// below folds the delivery in) instead of leaving a phantom for
+	// ReapStaleQueuedJobs beside a separate webhook row. Fail-open: an
+	// adoption error is logged and the unchanged webhook upsert proceeds.
+	if len(dispatchCands) == 1 {
+		if err := adoptDispatchPlaceholder(ctx, w.hub.jobs, dispatchCands[0], wr); err != nil && !errors.Is(err, state.ErrJobNotFound) {
+			log.Printf("job ingest: dispatch placeholder adoption for %s run %d: %v", repo, wr.ID, err)
+		}
 	}
 	if _, err := w.hub.jobs.UpsertByExternalRef(ctx, job, mergeWorkflowRunJob); err != nil {
 		if errors.Is(err, state.ErrJobCreateVetoed) {
@@ -243,6 +262,9 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 		if ref.Ref == "" {
 			ref.Ref = incoming.ExternalRef.Ref // issue #926: fill the trigger ref like the other metadata fields
 		}
+		if ref.Tag == "" {
+			ref.Tag = incoming.ExternalRef.Tag // issue #933: fill the dispatch-cut tag like the other metadata fields
+		}
 		out.ExternalRef = &ref
 	}
 	return &out, nil
@@ -257,53 +279,77 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 // never corroborates this run's parent.
 const dispatchCorrelationSkew = 2 * time.Minute
 
-// dispatchRecordedTagRef resolves the release-tag ref of a hub-dispatched
-// ledger row for a workflow_dispatch delivery whose payload carries no
-// usable ref (issue #926). Dispatch-mode CutRelease rows carry no RunID
-// (GitHub answers 204 with no run object), so the queued ledger row and the
-// later webhook row are different natural keys — the correlation is
-// repo + workflow + queued + run-id-less + a version-style recorded Ref.
+// dispatchLedgerCandidates returns the hub-dispatched queued ledger rows
+// (run-id-less — Dispatch's 204 answer leaves them without a run id) in
+// repo that a workflow_dispatch delivery could correspond to: rows whose
+// recorded workflow normalizes to the same target as the delivery's path
+// (preferred) or name, and whose created_at is not committed past the
+// delivery's run creation time plus dispatchCorrelationSkew (an unparseable
+// or absent delivery time lifts the bound).
 //
-// Two guards keep a mis-correlation from mis-attributing a cut (review of
-// #931); neither returns an arbitrary newest match:
-//   - Time bound: when the delivery carries a parseable run creation time,
-//     a candidate created after the run (+ dispatchCorrelationSkew) is a
-//     later dispatch and never this run's parent.
-//   - Ambiguity: when multiple outstanding candidates resolve to
-//     *different* version-style refs, the delivery stays unclassified ("")
-//     rather than being pinned newest-wins to one of them — two outstanding
-//     queued rows for the same repo+workflow are indistinguishable, and the
-//     resolved ref is authoritative for both the classification and the
-//     row's Ref (fill-if-empty, never healed).
-//
-// Returns "" when the correlation does not resolve to a single ref (the
-// delivery then stays unclassified, never guessed). Fail-open: a store
-// error yields "".
-func dispatchRecordedTagRef(ctx context.Context, jobs state.JobStore, repo, workflow string, delivered time.Time) string {
+// The workflow match is mandatory (issue #933 review): both sides must
+// normalize to a non-empty, equal target — a name-only or path-less
+// delivery can never pin an arbitrary outstanding queued version-ref row
+// in the repo. The candidates are the shared raw material for the tag-ref
+// correlation (dispatchRecordedTagRef) and the placeholder adoption
+// (adoptDispatchPlaceholder); ambiguity policy is theirs to decide.
+func dispatchLedgerCandidates(ctx context.Context, jobs state.JobStore, repo, workflowPath, workflowName string, delivered time.Time) []state.Job {
 	if jobs == nil || repo == "" {
-		return ""
+		return nil
+	}
+	want := normalizeWorkflowTarget(workflowPath, workflowName)
+	if want == "" {
+		return nil // no workflow identity on the delivery: never guess a parent
 	}
 	rows, err := jobs.ListJobsByRepo(ctx, repo, 50)
 	if err != nil {
-		log.Printf("job ingest: dispatch-ref correlation lookup for %s: %v", repo, err)
-		return ""
+		log.Printf("job ingest: dispatch-ledger candidate lookup for %s: %v", repo, err)
+		return nil
 	}
-	want := normalizeWorkflowTarget(workflow, "")
-	resolved := ""
+	var out []state.Job
 	for _, j := range rows {
 		if j.ExternalRef == nil || j.ExternalRef.RunID != "" || j.Status != state.JobStatusQueued {
 			continue // only the run-id-less queued rows Dispatch leaves behind qualify
 		}
-		ref := strings.TrimSpace(j.ExternalRef.Ref)
-		if !versionTagRef.MatchString(ref) {
-			continue
-		}
-		if got := normalizeWorkflowTarget(j.ExternalRef.Workflow, ""); want != "" && got != "" && got != want {
-			continue // a different workflow's dispatch row is not this run's parent
+		got := normalizeWorkflowTarget(j.ExternalRef.Workflow, "")
+		if got == "" || got != want {
+			continue // a different (or unnamed) workflow's dispatch row is not this run's parent
 		}
 		if !delivered.IsZero() && !j.CreatedAt.IsZero() &&
 			j.CreatedAt.After(delivered.Add(dispatchCorrelationSkew)) {
 			continue // committed after this run existed: a later dispatch, not its parent
+		}
+		out = append(out, j)
+	}
+	return out
+}
+
+// dispatchRecordedTagRef resolves the release-tag ref of a hub-dispatched
+// ledger row for a workflow_dispatch delivery whose payload carries no
+// usable ref (issue #926): the candidate row's recorded Tag (issue #933 —
+// dispatch cuts record req.TagName there while Ref keeps the dispatch
+// ref), falling back to a version-style recorded Ref for rows written
+// before Tag existed.
+//
+// One guard keeps a mis-correlation from mis-attributing a cut (review of
+// #931): when multiple candidate rows resolve to *different* version-style
+// refs, the delivery stays unclassified ("") rather than being pinned
+// newest-wins to one of them — two outstanding queued rows for the same
+// repo+workflow are indistinguishable, and the resolved ref is
+// authoritative for both the classification and the row's Ref
+// (fill-if-empty, never healed).
+//
+// Returns "" when the correlation does not resolve to a single ref (the
+// delivery then stays unclassified, never guessed).
+func dispatchRecordedTagRef(cands []state.Job) string {
+	resolved := ""
+	for _, j := range cands {
+		ref := strings.TrimSpace(j.ExternalRef.Tag)
+		if ref == "" {
+			ref = strings.TrimSpace(j.ExternalRef.Ref) // rows written before Tag (issue #926)
+		}
+		if !versionTagRef.MatchString(ref) {
+			continue
 		}
 		if resolved != "" && resolved != ref {
 			return "" // ambiguous: two candidate rows pin the run to different cuts
@@ -311,6 +357,39 @@ func dispatchRecordedTagRef(ctx context.Context, jobs state.JobStore, repo, work
 		resolved = ref
 	}
 	return resolved
+}
+
+// adoptDispatchPlaceholder links a run-id-less dispatch placeholder to its
+// GitHub run (issue #933): the delivery that matches exactly one
+// outstanding queued placeholder for the same repo+workflow (see
+// dispatchLedgerCandidates) stamps its run id onto the placeholder, so it
+// and every later delivery upsert that one row through the natural key
+// (github_actions, repo, run_id, attempt) instead of creating a separate
+// webhook row beside a phantom the stale-queued reaper eventually claims.
+// A placeholder already carrying a run id (a concurrent adoption won the
+// race) is an error, returned fail-open for the caller to log. The row's
+// status, timestamps, and dispatch-recorded metadata (TaskID, Ref, Tag)
+// are left untouched: the webhook upsert's merge folds the delivery in.
+func adoptDispatchPlaceholder(ctx context.Context, jobs state.JobStore, cand state.Job, wr *GitHubWebhookWorkflowRun) error {
+	workflow := strings.TrimSpace(wr.Path)
+	if workflow == "" {
+		workflow = strings.TrimSpace(wr.Name)
+	}
+	runID := strconv.FormatInt(wr.ID, 10)
+	_, err := jobs.UpdateJob(ctx, cand.ID, func(job *state.Job) (*state.Job, error) {
+		if job.ExternalRef == nil {
+			job.ExternalRef = &state.JobExternalRef{Provider: string(state.JobProviderGitHubActions)}
+		}
+		if job.ExternalRef.RunID != "" {
+			return nil, fmt.Errorf("job %s already carries run %s", job.ID, job.ExternalRef.RunID)
+		}
+		job.ExternalRef.RunID = runID
+		if strings.TrimSpace(job.ExternalRef.Workflow) == "" {
+			job.ExternalRef.Workflow = workflow
+		}
+		return job, nil
+	})
+	return err
 }
 
 // resolveJobTaskID stitches a workflow run's head branch to its Task through

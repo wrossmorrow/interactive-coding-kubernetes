@@ -35,7 +35,9 @@ package hub
 //     with the tag-scoped sources: when the repo posts deployment records,
 //     at least one piece of tag-scoped evidence is required — either a
 //     deployment record for this tag updated at/after the cut, or a ledger
-//     row whose git ref (ExternalRef.Ref) equals this tag (issue #927) — so
+//     row attributable to this tag — its recorded tag (ExternalRef.Tag,
+//     dispatch cuts) or git ref (ExternalRef.Ref) equals it (issues #927,
+//     #933) — so
 //     a second release in the same repo (or a deploy of another tag) cannot
 //     supply the observation that settles this tag's watch; a zero-workflow
 //     miss still lands TIMEOUT. A repo that posts no deployment records at
@@ -103,8 +105,9 @@ const (
 // tag cut's check runs are not release-artifact evidence and would hold
 // every release in "not yet settled". Note the ledger scan is repo+kind+since
 // scoped: rows carry the run's git ref (ExternalRef.Ref — the tag on
-// tag-triggered runs, issue #927), and a row whose ref matches the watched
-// tag is tag-attributable evidence, but untagged rows remain repo+kind+since
+// tag-triggered runs) or the dispatch-cut tag (ExternalRef.Tag, issue #933),
+// and a row attributable to the watched tag (jobRowTag) is tag-scoped
+// evidence, but untagged rows remain repo+kind+since
 // only — which is why settles are corroborated with the tag-scoped sources
 // (releaseWatchScope).
 var releaseWatchKinds = []state.JobKind{state.JobKindRelease, state.JobKindDeploy}
@@ -178,11 +181,12 @@ type releaseWatch struct {
 //
 //   - TagRecords counts the watched tag's deployment records updated at/after
 //     the cut — per-tag evidence from the deployment source.
-//   - TagJobRows counts the watch's ledger rows whose git ref
-//     (ExternalRef.Ref) equals the watched tag — per-tag evidence from the
-//     ledger (issue #927). The scan's own created_at >= cutAt cutoff keeps a
-//     pre-cut row for a re-cut tag out of the count: it is not evidence about
-//     this cut.
+//   - TagJobRows counts the watch's ledger rows attributable to the watched
+//     tag — per-tag evidence from the ledger (issues #927, #933): a row's
+//     recorded tag (ExternalRef.Tag, stamped by dispatch-cut dispatches) or,
+//     for rows written before that field, its git ref (ExternalRef.Ref).
+//     The scan's own created_at >= cutAt cutoff keeps a pre-cut row for a
+//     re-cut tag out of the count: it is not evidence about this cut.
 //   - RepoRecords counts every deployment record the repo posts (any tag):
 //     a non-zero count means the repo is deploy-tracking, so settles demand
 //     tag-scoped corroboration (TagRecords or TagJobRows) instead of trusting
@@ -197,11 +201,26 @@ type releaseWatchScope struct {
 	TagJobRows  int
 }
 
+// jobRowTag returns the release tag a ledger row is attributable to:
+// ExternalRef.Tag (the dispatch-cut tag CutRelease stamps, issue #933),
+// falling back to ExternalRef.Ref (the git ref — the tag on tag-triggered
+// runs, and the recorded ref on dispatch rows written before Tag existed,
+// issue #927). Empty when neither carries one.
+func jobRowTag(ref *state.JobExternalRef) string {
+	if ref == nil {
+		return ""
+	}
+	if tag := strings.TrimSpace(ref.Tag); tag != "" {
+		return tag
+	}
+	return strings.TrimSpace(ref.Ref)
+}
+
 // corroboratesSettle reports whether the settle verdict may stand on the
 // current observations: a deploy-tracking repo (any deployment record) needs
-// tag-scoped evidence — a deployment record for this tag or a tag-attributable
-// ledger row (ExternalRef.Ref == tag, issue #927); a repo that posts no
-// deployment records keeps the ledger-only fallback.
+// tag-scoped evidence — a deployment record for this tag or a
+// tag-attributable ledger row (jobRowTag == tag, issues #927/#933); a repo
+// that posts no deployment records keeps the ledger-only fallback.
 func (sc releaseWatchScope) corroboratesSettle() bool {
 	if sc.RepoRecords == 0 {
 		return true
@@ -460,8 +479,9 @@ func releaseWatchReadContext(ctx context.Context, w *releaseWatch) (context.Cont
 // releaseWatchObserve collects the hub-side facts for one watch: the release/
 // deploy ledger rows created since the cut (kind-scoped through the store
 // query, so busy-repo rows never starve the release rows), counting the rows
-// whose git ref (ExternalRef.Ref) equals the watched tag as tag-attributable
-// evidence (issue #927), plus every DeploymentStore record for the repo. The
+// attributable to the watched tag (jobRowTag: the recorded Tag, falling back
+// to the git ref — issues #927, #933) as tag-attributable evidence, plus
+// every DeploymentStore record for the repo. The
 // cut pin on the deployment source keeps a stale pre-cut record — e.g. a
 // verified row a previous incarnation of a deleted, re-cut release left
 // behind for the same tag — from settling this watch on arbitrarily old
@@ -489,12 +509,15 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			if j.Status != "" {
 				label += "=" + string(j.Status)
 			}
-			// Tag-attributable evidence (issue #927): a row whose git ref
-			// equals the watched tag pins the ledger evidence to this cut.
-			// The scan's own created_at >= cutAt cutoff keeps pre-cut rows
-			// for a re-cut tag out of both the observation set and this
-			// count, so the cut pin holds by construction.
-			if j.ExternalRef != nil && strings.TrimSpace(j.ExternalRef.Ref) == w.tag {
+			// Tag-attributable evidence (issues #927, #933): a row whose
+			// recorded tag (ExternalRef.Tag, falling back to the git
+			// ref for pre-Tag rows) equals the watched tag pins the
+			// ledger evidence to this cut — dispatch-cut releases record
+			// the tag on ExternalRef.Tag while Ref carries the dispatch
+			// ref. The scan's own created_at >= cutAt cutoff keeps
+			// pre-cut rows for a re-cut tag out of both the observation
+			// set and this count, so the cut pin holds by construction.
+			if jobRowTag(j.ExternalRef) == w.tag {
 				scope.TagJobRows++
 			}
 			// Issue #934 weighting of the non-failure terminal

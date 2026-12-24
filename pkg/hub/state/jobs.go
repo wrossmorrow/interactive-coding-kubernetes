@@ -89,10 +89,20 @@ type JobExternalRef struct {
 	// dispatch ref on a hub-dispatched ledger row, or the branch name
 	// otherwise. Workflow-dispatch ledger rows carry no RunID (GitHub
 	// answers 204 with no run object), so without Ref a dispatched run's
-	// ref/tag is recorded nowhere the ingestion path can read (issue
-	// #926). It is the per-tag attribution the release watch uses to pin
-	// ledger evidence to a cut (issue #927); empty when the ref is unknown.
-	Ref     string `json:"ref,omitempty"`
+	// ref is recorded nowhere the ingestion path can read (issue
+	// #926); empty when the ref is unknown. Ref keeps its git-ref meaning
+	// and is never overloaded with the release tag (issue #933) — a
+	// dispatch cut rides the tag in Tag instead.
+	Ref string `json:"ref,omitempty"`
+	// Tag is the release tag the execution was dispatched to cut: the
+	// hub's dispatch-mode CutRelease stamps req.TagName here while Ref
+	// carries the dispatch ref (TargetCommitish or the default branch),
+	// so dispatch-cut releases are tag-attributable without overloading
+	// Ref (issue #933). The webhook's fill-if-empty merge and the release
+	// watch's tag correlation read it like Ref (Ref is the fallback for
+	// rows written before this field); empty on every non-dispatch-cut
+	// row and on Tag-less dispatch rows.
+	Tag     string `json:"tag,omitempty"`
 	TreeSHA string `json:"tree_sha,omitempty"` // optional test-proof git tree SHA
 }
 

@@ -1,9 +1,10 @@
 package hub
 
 // Issue #926: the queued ledger row GitHubActionsRunner.Dispatch writes
-// carries the dispatch ref on ExternalRef.Ref — the only place the ref is
-// recorded, since workflow_dispatch answers 204 with no run object and the
-// row never gets a RunID from this call.
+// carries the dispatch ref on ExternalRef.Ref. Issue #933: the release tag
+// the dispatch cuts rides on ExternalRef.Tag — distinct from Ref, which
+// keeps its git-ref meaning. Both are recorded because workflow_dispatch
+// answers 204 with no run object and the row starts run-id-less.
 
 import (
 	"context"
@@ -36,10 +37,13 @@ func TestDispatchRecordsSpecRefOnLedgerRow(t *testing.T) {
 
 	cases := []struct {
 		name, specRef, wantRef string
+		specTag, wantTag       string
 	}{
-		{"versioned tag ref", "v1.2.3", "v1.2.3"},
-		{"branch ref", "main", "main"},
-		{"empty ref stays empty", "", ""},
+		{"versioned tag ref", "v1.2.3", "v1.2.3", "", ""},
+		{"branch ref", "main", "main", "", ""},
+		{"empty ref stays empty", "", "", "", ""},
+		{"dispatch-cut tag rides on Tag", "main", "main", "v1.2.3", "v1.2.3"},
+		{"empty tag stays empty", "main", "main", "", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -48,6 +52,7 @@ func TestDispatchRecordsSpecRefOnLedgerRow(t *testing.T) {
 				Kind:     state.JobKindRelease,
 				Workflow: "release.yml",
 				Ref:      c.specRef,
+				Tag:      c.specTag,
 			})
 			if err != nil {
 				t.Fatalf("Dispatch: %v", err)
@@ -57,6 +62,9 @@ func TestDispatchRecordsSpecRefOnLedgerRow(t *testing.T) {
 			}
 			if row.ExternalRef.Ref != c.wantRef {
 				t.Errorf("ledger row ExternalRef.Ref = %q, want %q", row.ExternalRef.Ref, c.wantRef)
+			}
+			if row.ExternalRef.Tag != c.wantTag {
+				t.Errorf("ledger row ExternalRef.Tag = %q, want %q", row.ExternalRef.Tag, c.wantTag)
 			}
 			if row.ExternalRef.RunID != "" || row.Status != state.JobStatusQueued {
 				t.Errorf("ledger row = run %q status %q, want empty run id / queued", row.ExternalRef.RunID, row.Status)

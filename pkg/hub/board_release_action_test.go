@@ -11,6 +11,8 @@ import (
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/events"
+	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 var boardReleaseHeaders = map[string]string{
@@ -445,6 +447,61 @@ func TestCutReleaseDispatchUsesExplicitCommitish(t *testing.T) {
 	}
 	if body["ref"] != "release/2024" {
 		t.Fatalf("dispatch ref = %v, want the explicit TargetCommitish", body["ref"])
+	}
+}
+
+// TestCutReleaseDispatchRecordsCutTagOnLedgerRow covers issue #933: the
+// dispatch-mode cut records the release tag on the queued ledger row
+// (ExternalRef.Tag) while Ref keeps its git-ref meaning (the dispatch ref),
+// so dispatch-cut releases are tag-attributable without overloading Ref.
+func TestCutReleaseDispatchRecordsCutTagOnLedgerRow(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{
+		GETBodies: map[string]any{
+			"GET /repos/o/r/actions/workflows/release.yml": map[string]any{
+				"name": "Release", "path": ".github/workflows/release.yml",
+			},
+			"GET /repos/o/r": map[string]any{"default_branch": "trunk"},
+		},
+	}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := state.NewMemoryJobStore()
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		GitHubAPIBaseURL: ghServer.URL,
+		Jobs:             jobs,
+	})
+
+	cut, err := srv.CutRelease(context.Background(), "ghp_"+"test_token", hub.ReleaseRequest{
+		Repo: "o/r", TagName: "v1.2.3",
+	})
+	if err != nil || !cut.Dispatched {
+		t.Fatalf("cut = %+v, err = %v", cut, err)
+	}
+	rows, err := jobs.ListJobsByRepo(context.Background(), "o/r", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("job rows = %d, want the single queued dispatch row", len(rows))
+	}
+	row := rows[0]
+	if row.Kind != state.JobKindRelease || row.Status != state.JobStatusQueued || row.ExternalRef == nil {
+		t.Fatalf("unexpected ledger row: kind %q status %q ref %+v", row.Kind, row.Status, row.ExternalRef)
+	}
+	if row.ExternalRef.Tag != "v1.2.3" {
+		t.Errorf("ledger row ExternalRef.Tag = %q, want the cut tag v1.2.3", row.ExternalRef.Tag)
+	}
+	if row.ExternalRef.Ref != "trunk" {
+		t.Errorf("ledger row ExternalRef.Ref = %q, want the dispatch ref trunk (Ref keeps its git-ref meaning)", row.ExternalRef.Ref)
+	}
+	if row.ExternalRef.RunID != "" {
+		t.Errorf("ledger row RunID = %q, want empty (dispatch answers 204 with no run object)", row.ExternalRef.RunID)
 	}
 }
 

@@ -127,24 +127,27 @@ var versionTagRef = regexp.MustCompile(`^v[0-9]`)
 // release-tag context: a "release" trigger event, a "push" whose head ref
 // is a version-style tag (on tag-push workflow_run deliveries HeadBranch
 // carries the tag name), or a "workflow_dispatch" run whose ref is a
-// version-style tag (issue #926: the third way a release gets cut). The
-// hub's own dispatch-mode CutRelease is NOT covered by this path: it
-// dispatches with Ref = TargetCommitish or the repo default branch
-// (board_release_action.go), never a version-style tag — only a
-// TargetCommitish that is itself a version-style tag would qualify — so its
-// run classifies via the ordinary release.yml rule and its ledger row never
-// correlates. A dispatch payload with no usable ref stays outside release
-// context — the classifier never guesses from timing or the workflow name.
+// version-style tag (issue #926: the third way a release gets cut).
+// The hub's own dispatch-mode CutRelease dispatches on a branch/commitish
+// ref, but since issue #933 it records the cut tag on the queued ledger
+// row (ExternalRef.Tag) — so a ref-less dispatch delivery that correlates
+// with that row resolves the tag through the JobStore and enters release
+// context via this function's workflow_dispatch case. A dispatch payload
+// with no usable ref and no correlatable hub-dispatched ledger row stays
+// outside release context — the classifier never guesses from timing or
+// the workflow name.
 // When the delivery corresponds to a hub-dispatched ledger row recorded
-// with a version-style ref, the webhookJobRun call site resolves that ref
+// with a release tag, the webhookJobRun call site resolves that tag
 // through the JobStore (the classifier stays pure) and passes it in as
 // headRef.
 //
-// Residual gap (issue #926): a dispatch whose payload carries no tag ref
-// and has no correlatable hub-dispatched ledger row cannot be attributed
-// to a release at all; and generically detecting a repo's release workflow
-// (beyond the release.yml/release.yaml probe findReleaseWorkflow makes) is
-// out of scope — a cut-path concern, not a classification one.
+// Residual gap (issue #926, narrowed by #933): a dispatch cut whose payload
+// carries no tag ref and whose hub-dispatched ledger row was never written
+// (a JobStore-unconfigured hub, a lost ledger write) or was adopted/linked
+// after the delivery cannot be attributed to a release; and generically
+// detecting a repo's release workflow (beyond the release.yml/release.yaml
+// probe findReleaseWorkflow makes) is out of scope — a cut-path concern, not
+// a classification one.
 func isReleaseTagContext(triggerEvent, headRef string) bool {
 	switch strings.ToLower(strings.TrimSpace(triggerEvent)) {
 	case "release":

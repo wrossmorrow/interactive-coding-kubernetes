@@ -345,12 +345,16 @@ func (s *Server) CutRelease(ctx context.Context, token string, req ReleaseReques
 		inputs := map[string]string{"version": req.TagName, "dry_run": "false"}
 		// Since issue #797 (JobRunner Phase 3.1) the dispatch runs through the
 		// provider-agnostic JobRunner seam: identical workflow_dispatch API
-		// call, plus a best-effort queued release-job ledger row.
+		// call, plus a best-effort queued release-job ledger row. Issue #933:
+		// the cut's tag rides on the row as ExternalRef.Tag (Ref keeps the
+		// dispatch ref), so the dispatch-cut release is tag-attributable —
+		// the release watch corroborates the settle from the recorded tag.
 		if _, err := s.githubJobRunner(token).Dispatch(ctx, JobSpec{
 			Kind:     state.JobKindRelease,
 			Repo:     req.Repo,
 			Workflow: workflow,
 			Ref:      ref,
+			Tag:      req.TagName,
 			Inputs:   inputs,
 		}); err != nil {
 			return ReleaseCutResult{}, dispatchCutError(fmt.Errorf("release workflow dispatch failed for %s: %w", req.Repo, err))
