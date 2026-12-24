@@ -20,16 +20,21 @@
 //     (Phase 1.2), so a deliberately cancelled run's final archive can
 //     still reconcile its row.
 //
-// Placeholder lifecycle (issue #933): a workflow_dispatch ledger row is
-// written run-id-less (GitHub answers 204 with no run object). The
-// workflow_run webhook path adopts it — when a delivery matches exactly one
+// Placeholder lifecycle (issues #933/#945): a workflow_dispatch ledger row
+// is written run-id-less (GitHub answers 204 with no run object). The
+// workflow_run webhook path adopts it — when a delivery leaves exactly one
 // outstanding queued, run-id-less placeholder for the same repo+workflow
-// within the correlation window, the delivery stamps its run id onto the
-// placeholder (jobs.go adoptDispatchPlaceholder) and later deliveries
-// upsert that one row. If no delivery adopts a placeholder (an untracked
-// workflow, an ambiguous match, a lost webhook), the stale-queued reaper
-// (ReapStaleQueuedJobs) reclaims it like any other row GitHub never
-// advanced past queued.
+// AND carries evidence identifying its run (matching head-sha when both
+// sides have one; the row committed within dispatchCorrelationSkew of the
+// run's creation time — never an earlier dispatch of the same
+// workflow+ref), the delivery stamps its run id plus the delivery
+// timestamp (ExternalRef.AdoptedAt) onto the placeholder
+// (jobs.go adoptDispatchPlaceholder) and later deliveries upsert that one
+// row. Ambiguous candidates or contradicting evidence refuse the adoption
+// (logged, placeholder stays unadopted); if no delivery adopts a
+// placeholder (an untracked workflow, a refused match, a lost webhook),
+// the stale-queued reaper (ReapStaleQueuedJobs) reclaims it like any other
+// row GitHub never advanced past queued.
 //
 // Provider specifics stay behind state.JobExternalRef (JSONB): no schema
 // churn when a new provider lands. GitHub Actions runs key their rows on
@@ -175,11 +180,11 @@ func (r *GitHubActionsRunner) dispatchWorkflow(ctx context.Context, spec JobSpec
 			// Issue #926: the dispatch ref rides on the ledger row — GitHub
 			// answers 204 with no run object, so the queued row starts
 			// run-id-less. Issue #933: the run-id-less placeholder is
-			// adopted by the workflow_run webhook path (a delivery
-			// matching exactly one outstanding queued placeholder for the
-			// same repo+workflow stamps its run id onto the row, and later
-			// deliveries upsert the same row), so this comment documents
-			// the link rather than a separate webhook row.
+			// adopted by the workflow_run webhook path (a delivery that
+			// is the evidence-gated match for the placeholder stamps its
+			// run id onto the row, and later deliveries upsert the same
+			// row), so this comment documents the link rather than a
+			// separate webhook row.
 			Ref: strings.TrimSpace(spec.Ref),
 			// Issue #933: the release tag the dispatch cuts (CutRelease's
 			// req.TagName) rides in Tag — distinct from Ref, which keeps

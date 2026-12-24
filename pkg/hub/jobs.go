@@ -43,9 +43,10 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	// Issue #926: a workflow_dispatch delivery whose payload carries no
 	// usable ref can still be release context when it corresponds to a
 	// hub-dispatched ledger row recorded with a version-style tag. Issue
-	// #933: the same candidate scan also feeds placeholder adoption —
-	// exactly one matching run-id-less queued row means this delivery's run
-	// IS that row's execution, so its run id gets stamped onto the
+	// #933: the same candidate scan also feeds placeholder adoption — a
+	// single matching run-id-less queued row plus the identifying evidence
+	// gated by dispatchAdoptionCandidate (issue #945) means this delivery's
+	// run IS that row's execution, so its run id gets stamped onto the
 	// placeholder and the deliveries upsert one row. The classifier stays
 	// pure (event/ref in, kind out), so both correlations are resolved here
 	// as store lookups: the resolved ref is passed into the classifier as
@@ -54,8 +55,8 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	repo := strings.TrimSpace(wr.Repo.FullName)
 	headRef := strings.TrimSpace(wr.HeadBranch)
 	var dispatchCands []state.Job
+	var delivered time.Time
 	if repo != "" && strings.EqualFold(strings.TrimSpace(wr.Event), "workflow_dispatch") {
-		var delivered time.Time
 		if ts := strings.TrimSpace(wr.CreatedAt); ts != "" {
 			delivered, _ = time.Parse(time.RFC3339, ts) // unparseable → no time bound
 		}
@@ -137,19 +138,29 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	if id, ok := w.resolveJobTaskID(ctx, repo, wr.HeadBranch); ok && id != "" {
 		job.TaskID = id
 	}
-	// Placeholder adoption (issue #933): exactly one outstanding queued,
-	// run-id-less placeholder for this repo+workflow within the correlation
-	// window — and, when the delivery carries a ref, recorded on that ref
-	// (issue #933 re-review: a delivery on a different ref is an unrelated
-	// dispatch and never adopts) — means this delivery's run is that row's
-	// execution — stamp the
-	// run id onto it so this and later deliveries upsert one row (the merge
-	// below folds the delivery in) instead of leaving a phantom for
-	// ReapStaleQueuedJobs beside a separate webhook row. Fail-open: an
-	// adoption error is logged and the unchanged webhook upsert proceeds.
-	if len(dispatchCands) == 1 {
-		if err := adoptDispatchPlaceholder(ctx, w.hub.jobs, dispatchCands[0], wr); err != nil && !errors.Is(err, state.ErrJobNotFound) {
-			log.Printf("job ingest: dispatch placeholder adoption for %s run %d: %v", repo, wr.ID, err)
+	// Placeholder adoption (issues #933/#945): a single outstanding queued,
+	// run-id-less placeholder for this repo+workflow (see
+	// dispatchLedgerCandidates — a delivery on a different ref is already
+	// excluded there) is adopted only when the delivery carries evidence
+	// that identifies its run: matching head-sha when both sides have one,
+	// and the row committed within dispatchCorrelationSkew of the run's
+	// creation time (an older row is an earlier dispatch of the same
+	// workflow+ref — a manual re-cut of a cut tag). Two or more candidates,
+	// or contradicting evidence, leave the placeholder unadopted and are
+	// logged the way dispatchRecordedTagRef's ambiguity path stays
+	// unclassified (issue #945) — a mis-attributed adoption is wrong
+	// evidence for a cut's tag-scoped release watch, so adoption never
+	// guesses. The adopted row records the delivery timestamp
+	// (ExternalRef.AdoptedAt) alongside the run id, so a mis-attribution is
+	// diagnosable after the fact. Fail-open: an adoption error is logged
+	// and the unchanged webhook upsert proceeds.
+	if len(dispatchCands) > 0 {
+		if cand, ok, refuse := dispatchAdoptionCandidate(dispatchCands, wr, delivered); ok {
+			if err := adoptDispatchPlaceholder(ctx, w.hub.jobs, cand, wr, delivered); err != nil && !errors.Is(err, state.ErrJobNotFound) {
+				log.Printf("job ingest: dispatch placeholder adoption for %s run %d: %v", repo, wr.ID, err)
+			}
+		} else if refuse != "" {
+			log.Printf("job ingest: dispatch placeholder adoption refused for %s run %d: %s", repo, wr.ID, refuse)
 		}
 	}
 	if _, err := w.hub.jobs.UpsertByExternalRef(ctx, job, mergeWorkflowRunJob); err != nil {
@@ -303,7 +314,8 @@ const dispatchCorrelationSkew = 2 * time.Minute
 // captured) is not contradicted by anything and stays a candidate. The
 // candidates are the shared raw material for the tag-ref correlation
 // (dispatchRecordedTagRef) and the placeholder adoption
-// (adoptDispatchPlaceholder); ambiguity policy is theirs to decide.
+// (dispatchAdoptionCandidate/adoptDispatchPlaceholder); the ambiguity and
+// evidence policy is theirs to decide.
 func dispatchLedgerCandidates(ctx context.Context, jobs state.JobStore, repo, workflowPath, workflowName string, delivered time.Time, deliveryRef string) []state.Job {
 	if jobs == nil || repo == "" {
 		return nil
@@ -375,25 +387,81 @@ func dispatchRecordedTagRef(cands []state.Job) string {
 	return resolved
 }
 
+// dispatchAdoptionCandidate selects the single placeholder a
+// workflow_dispatch delivery may adopt (issue #945). A bare "exactly one
+// candidate" heuristic mis-attributes two dispatches of the same
+// workflow+ref: a manual re-cut or hot-fix of a cut tag from the GitHub UI
+// delivers on the cut's own ref and would stamp its run onto the cut's
+// placeholder. Adoption therefore requires evidence that identifies the
+// run:
+//
+//   - exactly one candidate (two or more outstanding placeholders for the
+//     same repo+workflow are indistinguishable — the adoption stays
+//     refused, logged like dispatchRecordedTagRef's ambiguity path);
+//   - head-sha agreement when both sides carry one — the signal that
+//     cannot collide between two dispatches of the same workflow+ref;
+//   - the candidate committed within dispatchCorrelationSkew of the run's
+//     creation time: a row recorded more than the skew BEFORE the run
+//     existed belongs to an earlier dispatch (a manual re-cut minutes or
+//     hours after the original cut), never to this run.
+//
+// Returns the chosen candidate (ok=true), or ok=false plus a human-readable
+// refusal reason for the caller to log ("" when there are no candidates at
+// all — ordinary traffic, nothing to report). Residual window (accepted,
+// issue #945): hub-dispatched cut placeholders never record a head-sha (no
+// Dispatch call site sets JobSpec.HeadSHA), so the sha gate has no
+// candidate-side evidence in the ordinary cut scenario and can refuse
+// nothing there; a same-workflow+ref re-dispatch delivered within
+// dispatchCorrelationSkew of the placeholder's commit is
+// indistinguishable and still adopts. The skew bound (applied via the
+// delivery's created_at, which GitHub always sends on workflow_run) only
+// refuses re-dispatches further from the placeholder's commit time than
+// the skew.
+func dispatchAdoptionCandidate(cands []state.Job, wr *GitHubWebhookWorkflowRun, delivered time.Time) (state.Job, bool, string) {
+	if len(cands) == 0 {
+		return state.Job{}, false, ""
+	}
+	if len(cands) > 1 {
+		return state.Job{}, false, fmt.Sprintf("%d outstanding placeholders match the delivery (ambiguity stays unadopted)", len(cands))
+	}
+	cand := cands[0]
+	deliverySHA := strings.ToLower(strings.TrimSpace(wr.HeadSHA))
+	candSHA := strings.ToLower(strings.TrimSpace(cand.ExternalRef.HeadSHA))
+	if deliverySHA != "" && candSHA != "" && deliverySHA != candSHA {
+		return state.Job{}, false, fmt.Sprintf("placeholder %s recorded head-sha %q, contradicted by the delivery's %q", cand.ID, candSHA, deliverySHA)
+	}
+	if !delivered.IsZero() && !cand.CreatedAt.IsZero() &&
+		cand.CreatedAt.Before(delivered.Add(-dispatchCorrelationSkew)) {
+		return state.Job{}, false, fmt.Sprintf("placeholder %s was committed more than %s before the run was created (an earlier dispatch of the same workflow+ref)", cand.ID, dispatchCorrelationSkew)
+	}
+	return cand, true, ""
+}
+
 // adoptDispatchPlaceholder links a run-id-less dispatch placeholder to its
-// GitHub run (issue #933): the delivery that matches exactly one
-// outstanding queued placeholder for the same repo+workflow (see
-// dispatchLedgerCandidates — which, when the delivery carries a ref,
-// already excludes placeholders recorded on a different ref) stamps its run
-// id onto the placeholder, so it
-// and every later delivery upsert that one row through the natural key
-// (github_actions, repo, run_id, attempt) instead of creating a separate
-// webhook row beside a phantom the stale-queued reaper eventually claims.
-// A placeholder already carrying a run id (a concurrent adoption won the
-// race) is an error, returned fail-open for the caller to log. The row's
-// status, timestamps, and dispatch-recorded metadata (TaskID, Ref, Tag)
-// are left untouched: the webhook upsert's merge folds the delivery in.
-func adoptDispatchPlaceholder(ctx context.Context, jobs state.JobStore, cand state.Job, wr *GitHubWebhookWorkflowRun) error {
+// GitHub run (issues #933/#945): the delivery that passed
+// dispatchAdoptionCandidate's evidence gate stamps its run id onto the
+// placeholder, so it and every later delivery upsert that one row through
+// the natural key (github_actions, repo, run_id, attempt) instead of
+// creating a separate webhook row beside a phantom the stale-queued reaper
+// eventually claims. The delivery's run creation time (delivered; the wall
+// clock when the payload carried none) is recorded on the row as
+// ExternalRef.AdoptedAt so a mis-attributed adoption is diagnosable after
+// the fact instead of looking like a clean cut. A placeholder already
+// carrying a run id (a concurrent adoption won the race) is an error,
+// returned fail-open for the caller to log. The row's status, timestamps,
+// and dispatch-recorded metadata (TaskID, Ref, Tag) are left untouched: the
+// webhook upsert's merge folds the delivery in.
+func adoptDispatchPlaceholder(ctx context.Context, jobs state.JobStore, cand state.Job, wr *GitHubWebhookWorkflowRun, delivered time.Time) error {
 	workflow := strings.TrimSpace(wr.Path)
 	if workflow == "" {
 		workflow = strings.TrimSpace(wr.Name)
 	}
 	runID := strconv.FormatInt(wr.ID, 10)
+	adoptedAt := delivered
+	if adoptedAt.IsZero() {
+		adoptedAt = time.Now().UTC()
+	}
+	adoptedAtStamp := adoptedAt.UTC().Format(time.RFC3339)
 	_, err := jobs.UpdateJob(ctx, cand.ID, func(job *state.Job) (*state.Job, error) {
 		if job.ExternalRef == nil {
 			job.ExternalRef = &state.JobExternalRef{Provider: string(state.JobProviderGitHubActions)}
@@ -402,6 +470,7 @@ func adoptDispatchPlaceholder(ctx context.Context, jobs state.JobStore, cand sta
 			return nil, fmt.Errorf("job %s already carries run %s", job.ID, job.ExternalRef.RunID)
 		}
 		job.ExternalRef.RunID = runID
+		job.ExternalRef.AdoptedAt = adoptedAtStamp
 		if strings.TrimSpace(job.ExternalRef.Workflow) == "" {
 			job.ExternalRef.Workflow = workflow
 		}
