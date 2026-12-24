@@ -110,6 +110,15 @@ const T = {
 };
 let bashSeq = 0;
 let resyncing = null;
+// Issue #915: a mid-stream resync snapshot captures a still-in-flight trailing
+// assistant message with PARTIAL text. Once the replay completes, `known` is
+// gone and the live deltas for that same message keep arriving: this stashes
+// the snapshot's rendered view so apply() re-opens it as live (post-replay
+// deltas, the eventual message_end) instead of opening a fresh entry beside
+// the partial render — the duplicated turn #915 targets. Cleared on
+// message_end, agent_end/agent_settled, and any transcript clear (session
+// switch / resync restart).
+let pendingTrailingView = null;
 // Issue #770: transcript rebuilds (the per-flush automated session_updated
 // refresh, resync) destroy the DOM and drop the .open class the user toggled
 // on thought/tool cells. openCellKeys remembers open cells across rebuilds,
@@ -373,6 +382,7 @@ function clearTranscript() {
   T.root.textContent = "";
   T.entries = 0;
   T.cur = null;
+  pendingTrailingView = null; // issue #915: the stash belongs to the old transcript
   T.tools.clear();
   T.dirty.clear();
 }
@@ -625,10 +635,12 @@ function finalizeAssistant(v, m) {
     let b;
     if (c.type === "text") {
       b = keep.get(i)?.kind === "text" ? keep.get(i) : textBlock(v.el);
+      keep.delete(i);
       v.el.append(b.el);
       if (b.text !== c.text || T.dirty.has(b)) { b.text = c.text; b.paint(); }
     } else if (c.type === "thinking") {
       b = keep.get(i)?.kind === "thinking" ? keep.get(i) : thinkingBlock(v.el);
+      keep.delete(i);
       v.el.append(b.el);
       b.text = c.thinking || ""; b.live = false; b.paint();
       // Issue #770: stable key (message key + content index) so the
@@ -638,6 +650,7 @@ function finalizeAssistant(v, m) {
       if (!b.text.trim()) b.el.remove();
     } else if (c.type === "toolCall") {
       b = T.tools.get(c.id) || toolView(c.id, c.name, c.arguments);
+      if (keep.get(i) === b) keep.delete(i);
       b.args = c.arguments || b.args;
       // Issue #401: archived/CI transcripts have no tool_execution_start SSE
       // event, so anchor the duration start on the assistant message timestamp
@@ -651,6 +664,20 @@ function finalizeAssistant(v, m) {
     }
     if (b) { v.blocks.set(i, b); T.dirty.delete(b); }
   });
+  // Issue #915: prune stale live blocks. Every keep entry not reused for a
+  // content item would otherwise keep its DOM node inside v.el forever (its
+  // map entry is gone, so nothing can ever remove it again) — the duplicated /
+  // orphaned "∴ thought" cell and partial-text leftovers this fixes.
+  // A tool view re-used at a *different* content index (identity is by tool
+  // id, but keep is keyed by the live stream's index) is still live in
+  // v.blocks; the index-keyed delete in the toolCall branch missed it, so
+  // skip anything the rebuilt blocks still reference.
+  const reused = new Set(v.blocks.values());
+  for (const stale of keep.values()) {
+    if (reused.has(stale)) continue;
+    T.dirty.delete(stale);
+    stale.el.remove();
+  }
   v.syncCopy?.();
   if (m.stopReason === "error") v.el.append(el("div", "notice error", "error: " + (m.errorMessage || "model request failed")));
   if (v.el.childElementCount <= 1) v.el.remove();
@@ -718,7 +745,13 @@ function stopRunningTickIfIdle() {
 function historyMessage(m) {
   switch (m.role) {
     case "user": userEntry(m); break;
-    case "assistant": finalizeAssistant(assistantEntry(), m); break;
+    case "assistant": {
+      // Issue #915: return the rendered view so a resync replay can upgrade
+      // it in place when a buffered message_end carries fuller text.
+      const v = assistantEntry();
+      finalizeAssistant(v, m);
+      return v;
+    }
     case "toolResult": {
       const t = T.tools.get(m.toolCallId);
       // Pass null (not undefined) when the archived toolResult has no
@@ -750,6 +783,46 @@ function msgKey(m) {
   return m.role + ":" + (m.timestamp || "") + ":" + (m.toolCallId || textOf(m.content).slice(0, 40));
 }
 
+// Issue #915: buffered-replay dedupe that tolerates partial-vs-full text.
+// A mid-stream resync snapshot may capture an in-flight assistant message
+// with PARTIAL text while the buffered message_end carries the full text;
+// the raw msgKey 40-char text slice misses on that growth and finalizes the
+// turn a second time. Match on role + timestamp + toolCallId with a
+// prefix-tolerant text compare, and upgrade the snapshot-rendered entry in
+// place instead of appending a duplicate.
+function makeResyncKnown(messages) {
+  const keys = new Set(messages.map(msgKey));
+  return {
+    keys,
+    // Snapshot message -> the transcript view rendered from it; consumed as
+    // buffered message_end events finalize (upgrade) those messages.
+    views: new Map(),
+    hasKey(m) { return keys.has(msgKey(m)); },
+    takeView(m) {
+      const text = textOf(m.content) || "";
+      for (const [sm, v] of this.views) {
+        if (sm.role !== m.role) continue;
+        if ((sm.timestamp || "") !== (m.timestamp || "")) continue;
+        if ((sm.toolCallId || "") !== (m.toolCallId || "")) continue;
+        // The snapshot copy's text must be a prefix of (or equal to) the
+        // finalized text: a growing message upgrades, a different message
+        // does not match.
+        const st = textOf(sm.content) || "";
+        if (!text.startsWith(st)) continue;
+        this.views.delete(sm);
+        return v;
+      }
+      return null;
+    },
+    // True while the snapshot's trailing message is an assistant turn — the
+    // in-flight message a mid-stream resync would have captured partially.
+    tailIsAssistant() {
+      const last = messages[messages.length - 1];
+      return !!(last && last.role === "assistant");
+    },
+  };
+}
+
 function handleEvent(ev) {
   if (resyncing) { resyncing.buffer.push(ev); return; }
   apply(ev);
@@ -769,27 +842,65 @@ function apply(ev, known) {
     case "agent_end":
     case "agent_settled":
       setStreaming(false);
+      pendingTrailingView = null; // issue #915: the run finished; no late deltas
       refreshStats();
       maybeRecordAuditVerdict();
       break;
     case "message_start": {
       const m = ev.message;
-      if (!m || (known && known.has(msgKey(m)))) break;
-      if (m.role === "assistant") T.cur = assistantEntry();
+      if (!m || (known && known.hasKey(m))) break;
+      if (m.role === "assistant") {
+        // Issue #915: an unfinalized in-flight entry (e.g. after a reconnect
+        // that missed the previous message_end) must not be orphaned in the
+        // DOM by the new message's entry.
+        if (T.cur) { T.cur.el.remove(); T.cur = null; }
+        T.cur = assistantEntry();
+      }
       break;
     }
     case "message_update": {
+      // Issue #915: during a resync replay, buffered deltas for the
+      // snapshot's in-flight trailing assistant message must not open a
+      // fresh entry — the snapshot render already covers it and the
+      // buffered message_end upgrades that entry in place.
+      if (!T.cur && known && known.tailIsAssistant()) break;
+      if (!T.cur && pendingTrailingView) {
+        // Issue #915: post-replay live delta for the snapshot's trailing
+        // in-flight message (replay done, `known` gone): re-open the
+        // snapshot's entry and keep streaming into it.
+        T.cur = pendingTrailingView;
+        pendingTrailingView = null;
+        if (!T.cur.el.isConnected) append(T.cur.el);
+      }
       if (!T.cur) T.cur = assistantEntry();
       const ame = ev.assistantMessageEvent || {};
       const i = ame.contentIndex;
-      if (ame.type === "text_start") T.cur.blocks.set(i, textBlock(T.cur.el));
-      else if (ame.type === "text_delta") {
+      // Issue #915: text_start/thinking_start are idempotent per
+      // contentIndex — a repeated _start reuses (and resets) the live block
+      // instead of appending a duplicate node the blocks map would abandon.
+      if (ame.type === "text_start") {
+        const prev = T.cur.blocks.get(i);
+        if (prev && prev.kind === "text") {
+          if (prev.text) { prev.text = ""; prev.paint(); }
+          T.dirty.delete(prev);
+        } else {
+          if (prev) { T.dirty.delete(prev); prev.el.remove(); }
+          T.cur.blocks.set(i, textBlock(T.cur.el));
+        }
+      } else if (ame.type === "text_delta") {
         let b = T.cur.blocks.get(i);
         if (!b) { b = textBlock(T.cur.el); T.cur.blocks.set(i, b); }
         b.text += ame.delta || "";
         markDirty(b);
       } else if (ame.type === "thinking_start") {
-        const b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b);
+        const prev = T.cur.blocks.get(i);
+        if (prev && prev.kind === "thinking") {
+          if (prev.text) { prev.text = ""; prev.paint(); }
+          prev.live = true;
+        } else {
+          if (prev) { T.dirty.delete(prev); prev.el.remove(); }
+          const b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b);
+        }
       } else if (ame.type === "thinking_delta") {
         let b = T.cur.blocks.get(i);
         if (!b) { b = thinkingBlock(T.cur.el); b.live = true; T.cur.blocks.set(i, b); }
@@ -805,10 +916,36 @@ function apply(ev, known) {
     }
     case "message_end": {
       const m = ev.message;
-      if (!m || (known && known.has(msgKey(m)))) break;
+      if (!m) break;
+      if (known) {
+        if (m.role === "assistant") {
+          // Issue #915: mid-stream resync — upgrade the snapshot's partial
+          // render in place with the full content instead of finalizing a
+          // duplicate turn.
+          const v = known.takeView(m);
+          if (v) {
+            if (T.cur) { T.cur.el.remove(); T.cur = null; }
+            // Issue #915: finalizeAssistant detaches an entry whose content
+            // is empty (the snapshot can catch the in-flight message between
+            // message_start and its first block). Re-attach before upgrading
+            // in place, or the finalized turn renders into a detached tree
+            // and drops from view until the next full resync.
+            if (!v.el.isConnected) append(v.el);
+            finalizeAssistant(v, m);
+            auditLastAssistantText = textOf(m.content);
+            break;
+          }
+        }
+        if (known.hasKey(m)) break;
+      }
       if (m.role === "assistant") {
-        const v = T.cur || assistantEntry();
+        // Issue #915: a post-replay message_end for the snapshot's trailing
+        // in-flight message (no delta re-opened it) finalizes that view in
+        // place rather than a fresh duplicate entry.
+        const v = T.cur || pendingTrailingView || assistantEntry();
+        pendingTrailingView = null;
         T.cur = null;
+        if (!v.el.isConnected) append(v.el);
         finalizeAssistant(v, m);
         auditLastAssistantText = textOf(m.content);
       } else if (m.role === "user") {
@@ -2311,6 +2448,11 @@ async function refreshAutomatedTranscript() {
 }
 
 function connectActiveSession(id) {
+  // Issue #915: guarantee at most one live session EventSource — close any
+  // existing connection before overwriting H.es, so a racing second connect
+  // (e.g. selectSession's fetch window vs the starting→live session_updated
+  // path) cannot leak a listener that keeps feeding handleEvent.
+  if (H.es) { H.es.close(); H.es = null; }
   const es = new EventSource(sessionAPI("/api/events"));
   H.es = es;
   es.onopen = () => { $("#conn").hidden = true; resyncActive(); };
@@ -2322,13 +2464,26 @@ function connectActiveSession(id) {
   };
 }
 
+// Issue #915: overlapping resyncActive() calls (es.onopen firing twice on a
+// reconnect, /reload during a reconnect) must not double-replay or silently
+// drop buffered events: every call takes a generation; only the newest
+// generation replays, and a newer call steals whatever the older one
+// buffered since its snapshot began (mirrors the transcriptFetchSeq guard).
+let resyncGen = 0;
+
 async function resyncActive() {
-  resyncing = { buffer: [] };
+  const gen = ++resyncGen;
+  const buffer = resyncing && resyncing.buffer ? resyncing.buffer : [];
+  resyncing = { buffer };
   const [st, msgs, info] = await Promise.all([
     cmd("get_state"),
     cmd("get_messages"),
     fetch(sessionAPI("/api/info")).then((r) => r.json()).catch(() => ({})),
   ]);
+  // Issue #915: a newer resync superseded this one — bail before touching
+  // state, the DOM, or resyncing, so the newer generation owns the replay
+  // (and the buffer it inherited) and two full replays never interleave.
+  if (resyncGen !== gen) return;
   S.info = info || {};
   if (st.success) S.state = st.data;
   clearTranscript();
@@ -2340,10 +2495,16 @@ async function resyncActive() {
   // agent_start (new run) still resets afterwards via apply().
   auditVerdict = null; auditLastAssistantText = ""; auditFirstUserText = "";
   const messages = msgs.success ? msgs.data.messages || [] : [];
+  const known = makeResyncKnown(messages);
   for (const m of messages) {
+    if (m.role === "assistant") {
+      const v = historyMessage(m);
+      if (v) known.views.set(m, v);
+    } else {
+      historyMessage(m);
+    }
     if (m.role === "assistant") auditLastAssistantText = textOf(m.content);
     else if (m.role === "user" && !auditFirstUserText) auditFirstUserText = textOf(m.content);
-    historyMessage(m);
   }
   maybeRecordAuditVerdict();
   if (!messages.length) {
@@ -2351,10 +2512,17 @@ async function resyncActive() {
     wrap.append(el("div", "", `Session ready · ${S.state?.model?.name || "model"}`), el("div", "hints", "/ commands · ! bash · /pause · /close"));
     T.root.append(wrap);
   }
-  const known = new Set(messages.map(msgKey));
   const buffered = resyncing.buffer;
   resyncing = null;
   for (const ev of buffered) apply(ev, known);
+  // Issue #915: if the snapshot's trailing assistant message is still in
+  // flight after the buffered replay (its message_end has not arrived, so it
+  // is still in known.views), stash its view so post-replay live deltas and
+  // the eventual message_end upgrade it in place instead of duplicating the
+  // turn beside the partial render.
+  const tail = messages[messages.length - 1];
+  const tv = tail && tail.role === "assistant" ? known.views.get(tail) : null;
+  pendingTrailingView = tv && tv.el.isConnected ? tv : null;
   setStreaming(!!S.state?.isStreaming);
   refreshStats();
   loadMeta();
@@ -2666,7 +2834,10 @@ function connectHubEvents() {
                 // the composer.
                 hideProvisionBanner();
                 $("#editor").hidden = false;
-                connectActiveSession(ev.session.session_id);
+                // Issue #915: only attach when no session stream is open —
+                // selectSession's in-flight fetch window may already have
+                // connected, and a duplicate connect would needlessly resync.
+                if (!H.es) connectActiveSession(ev.session.session_id);
                 stagePromptIntoInput(H.currentId);
               } else if (wasStarting && ev.session.status === "paused" && ev.session.error) {
                 // Provisioning failed: flip the banner to the failed state
