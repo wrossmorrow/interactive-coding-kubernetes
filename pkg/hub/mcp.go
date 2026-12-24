@@ -1035,16 +1035,35 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 		out["latest_tag"] = latest
 	}
 
-	// Trim-to-fit (get_session_progress precedent): shed trailing rows until
-	// the response fits the mcpMaxResponseBytes envelope instead of letting
-	// mcpJSONResult hard-error the whole call. Deployments go first, then
-	// jobs, so the most query-relevant rows degrade last. A *_truncated flag
-	// is emitted whenever rows were shed but at least one row survives; when
-	// a listing is shed entirely its key is dropped (indistinguishable from
-	// the fail-open omission above).
+	trimReleaseStatusToFit(out)
+	return mcpJSONResult(out)
+}
+
+// trimReleaseStatusToFit sheds trailing deployment rows from out and then
+// trailing job rows until the marshaled get_release_status payload fits the
+// mcpMaxResponseBytes envelope (get_session_progress precedent), so the tool
+// degrades rows instead of letting mcpJSONResult hard-error the whole call.
+// Deployments go first, then jobs, so the most query-relevant rows degrade
+// last. A *_truncated flag is emitted whenever rows were shed but at least
+// one row survives; when a listing is shed entirely its key is dropped
+// (indistinguishable from the fail-open omission above).
+//
+// The fit check reserves headroom (mcpReleaseStatusFlagReserve) for the
+// post-trim flags it emits (jobs_truncated / deployments_truncated /
+// jobs_tag_matched): without the reserve, a payload landing within a few
+// dozen bytes of the cap could be pushed over it by a flag and hard-error
+// in mcpJSONResult — the exact failure the trim pass exists to avoid.
+// jobs_tag_matched fires on every jobs-present response, including the
+// untruncated common path, so the reserve applies even when nothing is shed.
+func trimReleaseStatusToFit(out map[string]any) {
+	// Largest flag combination reachable: jobs are only shed after
+	// deployments are shed entirely (key dropped, deployments_truncated not
+	// emitted), so jobs_truncated + jobs_tag_matched (~42 bytes) is the worst
+	// case; 64 bytes covers it with margin.
+	const mcpReleaseStatusFlagReserve = 64
 	jobsTruncated, deploymentsTruncated := false, false
 	for {
-		if b, err := json.Marshal(out); err == nil && len(b) <= mcpMaxResponseBytes {
+		if b, err := json.Marshal(out); err == nil && len(b) <= mcpMaxResponseBytes-mcpReleaseStatusFlagReserve {
 			break
 		}
 		if deps, ok := out["deployments"].([]mcpReleaseDeployment); ok && len(deps) > 0 {
@@ -1087,8 +1106,6 @@ func (s *Server) mcpGetReleaseStatus(ctx context.Context, tok *MCPToken, rawArgs
 	if deps, ok := out["deployments"].([]mcpReleaseDeployment); ok && len(deps) > 0 && deploymentsTruncated {
 		out["deployments_truncated"] = true
 	}
-
-	return mcpJSONResult(out)
 }
 
 func (s *Server) mcpGetSessionSummary(ctx context.Context, tok *MCPToken, rawArgs json.RawMessage) mcpToolResult {
