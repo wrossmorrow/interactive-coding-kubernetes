@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -321,5 +322,102 @@ func TestCloseIsNoOp(t *testing.T) {
 	b := NewBlobStateStore(newMemStore())
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close = %v, want nil", err)
+	}
+}
+
+// blockingPutStore wraps a sessions.Store and blocks the first Put of
+// blockKey until release is closed, signaling entry via entered. It lets a
+// test hold a slow store write inside an Update closure open while it
+// attempts concurrent Updates.
+type blockingPutStore struct {
+	sessions.Store
+	blockKey string
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (b *blockingPutStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if key == b.blockKey {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return b.Store.Put(ctx, key, data, contentType)
+}
+
+// TestUpdateShardsLockBySession covers issue #948: the Update serialization
+// lock is per-session, so a slow store.Put inside one session's Update (e.g.
+// a fenced large-object upload running under the lock) must not block a
+// concurrent Update on a different session, while a second Update on the
+// SAME session still waits (the same-session atomicity the
+// stale-generation fence and the rebase/compose serialization rely on).
+func TestUpdateShardsLockBySession(t *testing.T) {
+	t.Parallel()
+	base := newMemStore()
+	seed(t, base, sessions.Metadata{SessionID: "sess-a", Status: sessions.StatusActive})
+	seed(t, base, sessions.Metadata{SessionID: "sess-b", Status: sessions.StatusActive})
+	gated := &blockingPutStore{
+		Store:    base,
+		blockKey: sessions.MetadataKey("sess-a"),
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	b := NewBlobStateStore(gated)
+
+	// An Update on sess-a whose save (the blocked Put) stalls mid-closure.
+	aDone := make(chan error, 1)
+	go func() {
+		_, err := b.Update(context.Background(), "sess-a", func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			return existing, nil // non-nil return triggers the Save → blocked Put
+		})
+		aDone <- err
+	}()
+	select {
+	case <-gated.entered:
+	case err := <-aDone:
+		t.Fatalf("sess-a Update finished before its save blocked: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("sess-a Update never reached its store Put")
+	}
+
+	// A concurrent Update on a different session must not wait behind the
+	// blocked Put.
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := b.Update(context.Background(), "sess-b", func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			return existing, nil
+		})
+		bDone <- err
+	}()
+	select {
+	case err := <-bDone:
+		if err != nil {
+			t.Fatalf("sess-b Update while the sess-a save is blocked: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sess-b Update blocked behind a slow Put on sess-a; the Update lock is not sharded per session")
+	}
+
+	// Same-session serialization is preserved: a second Update on sess-a
+	// still waits for the in-flight one.
+	aDone2 := make(chan error, 1)
+	go func() {
+		_, err := b.Update(context.Background(), "sess-a", func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			return existing, nil
+		})
+		aDone2 <- err
+	}()
+	select {
+	case <-aDone2:
+		t.Fatal("same-session Update committed while the first sess-a Update was still in flight")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	close(gated.release)
+	if err := <-aDone; err != nil {
+		t.Fatalf("sess-a Update: %v", err)
+	}
+	if err := <-aDone2; err != nil {
+		t.Fatalf("second sess-a Update: %v", err)
 	}
 }

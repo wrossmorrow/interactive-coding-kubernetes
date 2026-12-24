@@ -763,8 +763,9 @@ func TestLegacyGenerationRebaseUnfenced(t *testing.T) {
 
 // blockingPutStore wraps a sessions.Store and blocks the first Put of
 // blockKey until release is closed, signaling entry via entered. It lets a
-// test hold an in-flight object PUT (and the state-layer lock the fenced
-// object-PUT path runs under) open while it attempts a concurrent write.
+// test hold an in-flight object PUT (and the per-session state-layer lock
+// the fenced object-PUT path runs under, issue #948) open while it attempts
+// a concurrent write.
 type blockingPutStore struct {
 	sessions.Store
 	blockKey string
@@ -784,11 +785,14 @@ func (b *blockingPutStore) Put(ctx context.Context, key string, data []byte, con
 // TestObjectPutFenceSerializesWithRejoinBump covers the issue #939 review
 // follow-up: the object-PUT stale-generation fence must be atomic with the
 // object write, not a lockless check-then-act. A fenced PUT that has passed
-// the fence check and holds the state-layer Update lock (writing its object)
-// must block a concurrent rejoin generation bump — the bump commits under the
-// same lock, so it cannot land mid-write the way a pre-check + later Put
-// would allow. A lockless fence would let the bump commit while the object
-// write is still in flight.
+// the fence check and holds its session's Update lock (writing its object)
+// must block a concurrent rejoin generation bump on the SAME session — the
+// bump commits under the same lock, so it cannot land mid-write the way a
+// pre-check + later Put would allow. A lockless fence would let the bump
+// commit while the object write is still in flight. (Issue #948 sharded the
+// lock per session; this same-session guarantee is unchanged — see
+// TestObjectPutFenceDoesNotBlockOtherSessionsUpdates for the cross-session
+// half.)
 func TestObjectPutFenceSerializesWithRejoinBump(t *testing.T) {
 	t.Parallel()
 	base, err := sessions.NewDirStore(t.TempDir())
@@ -836,7 +840,7 @@ func TestObjectPutFenceSerializesWithRejoinBump(t *testing.T) {
 	}()
 
 	// Wait until the fenced PUT is blocked inside its object write (the
-	// check already passed and the state-layer lock is held).
+	// check already passed and the session's Update lock is held).
 	select {
 	case <-gated.entered:
 	case <-time.After(5 * time.Second):
@@ -870,6 +874,85 @@ func TestObjectPutFenceSerializesWithRejoinBump(t *testing.T) {
 	}
 }
 
+// TestObjectPutFenceDoesNotBlockOtherSessionsUpdates covers issue #948: the
+// state-layer Update lock the stale-generation fence holds across its object
+// Put is per-session, so a fenced upload stalled inside a slow store.Put on
+// one session must not stall a concurrent Update on a DIFFERENT session.
+// Before issue #948 the lock was hub-global: a burst of large object uploads
+// (workspace.bundle up to 64 MB) serialized every session's flushes, rebase,
+// and compose behind object-store latency.
+func TestObjectPutFenceDoesNotBlockOtherSessionsUpdates(t *testing.T) {
+	t.Parallel()
+	base, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const idA, idB = "sess-fence-shard-a", "sess-fence-shard-b"
+	const rel = "workspace.bundle"
+	gated := &blockingPutStore{
+		Store:    base,
+		blockKey: "sessions/" + idA + "/" + rel,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	for _, id := range []string{idA, idB} {
+		seedMeta(t, base, sessions.Metadata{
+			SessionID:     id,
+			SessionKind:   sessions.KindInteractive,
+			Status:        sessions.StatusActive,
+			StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+			ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+			PodGeneration: 2,
+		})
+	}
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: gated, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	tokA := srv.tokens.Issue(idA)
+	body := make([]byte, 4096)
+	putDone := make(chan int, 1)
+	go func() {
+		code, _ := putObjectGen(t, ts.URL, idA, rel, body, tokA, "2")
+		putDone <- code
+	}()
+
+	// Wait until the fenced PUT on session A is blocked inside its object
+	// write (its per-session Update lock is held).
+	select {
+	case <-gated.entered:
+	case <-time.After(5 * time.Second):
+		close(gated.release)
+		t.Fatal("fenced PUT never reached its object write")
+	}
+
+	// A concurrent Update on session B must complete, not wait behind the
+	// stalled upload.
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := srv.state.Update(context.Background(), idB, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+			return existing, nil
+		})
+		bDone <- err
+	}()
+	select {
+	case err := <-bDone:
+		if err != nil {
+			t.Fatalf("session B Update while the session A upload is stalled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(gated.release)
+		t.Fatal("session B Update blocked behind a stalled object Put on session A; the fence lock is not per-session")
+	}
+
+	close(gated.release)
+	if code := <-putDone; code != http.StatusOK {
+		t.Fatalf("fenced PUT at the current generation = %d, want 200", code)
+	}
+}
+
 // failingUpdateStateStore simulates a state layer whose Update load fails
 // before the closure runs (mirroring BlobStateStore.Update short-circuiting
 // on a non-ErrNotFound read error).
@@ -885,8 +968,9 @@ func (f *failingUpdateStateStore) Update(_ context.Context, _ string, _ func(*se
 }
 
 // TestObjectPutFenceFailsOpenOnStateLoadError covers the issue #939 review
-// follow-up's semantic decision: the atomic (Update-lock) fence keeps the
-// pre-lock fence's fail-open contract. When the state layer fails to load the
+// follow-up's semantic decision: the Update-lock fence keeps the pre-lock
+// fence's fail-open contract (and issue #948 sharded that lock per session
+// without touching this path). When the state layer fails to load the
 // record, the closure never runs and the object write falls back to an
 // unguarded Put instead of failing the upload — the fence only tightens when
 // the state layer is healthy.
