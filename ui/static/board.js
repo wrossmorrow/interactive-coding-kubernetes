@@ -1310,10 +1310,10 @@ function renderBoardSession(s, card) {
   // row carries the single task pill (issue #734 repeated it once per
   // session pill on cards with many sessions).
   if (out) {
-    // Issue #501: completed-with-findings reviews read "changes" (warn),
+    // Issue #501 + #953: review outcomes read "changes"/"commented" (warn),
     // not a red "error"; btn.title keeps the full outcome text.
     const changes = terminalVerdict(s);
-    btn.append(el("span", changes ? "badge warn" : "badge fail", changes ? "changes" : "error"));
+    btn.append(el("span", changes ? "badge warn" : "badge fail", changes ? reviewVerdictLabel(changes) : "error"));
   } else if (s.status) btn.append(el("span", "badge " + s.status, s.status));
   btn.onclick = () => {
     setView(VIEWS.SESSIONS);
@@ -2163,8 +2163,9 @@ function cardTimelineSessions(card) {
 // throttle / peak RAM), and an Open transcript button.
 function renderCardSessionRun(s) {
   const out = terminalOutcome(s);
-  // Issue #501: completed-with-findings reviews are not failures — no red
-  // `failed` class or ✗ block; a warn-styled marker stands in instead.
+  // Issue #501 + #953: review-outcome sessions (changes-requested or
+  // comment-only) are not failures — no red `failed` class or ✗ block; a
+  // warn-styled marker stands in instead.
   const changes = out ? terminalVerdict(s) : null;
   const run = el("div", "card-run" + (s.archived ? " archived" : "") + (out && !changes ? " failed" : ""));
   const started = String((s && s.started_at) || (s && s.updated_at) || "");

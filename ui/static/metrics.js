@@ -753,9 +753,9 @@ function paintMetricsChipInner() {
       if (rs.peak_pids) parts.push(`${rs.peak_pids}p`);
     }
     // A terminal failure keeps the chip visible (even with no uptime or
-    // resource_summary) and forces the fail highlight. Issue #501:
-    // completed-with-findings reviews render as a warn "changes" segment,
-    // not a red failure.
+    // resource_summary) and forces the fail highlight. Issue #501 + #953:
+    // review-outcome sessions (changes-requested or comment-only) render as
+    // a warn "changes"/"commented" segment, not a red failure.
     const out = terminalOutcome(meta);
     if (out) {
       const changes = terminalVerdict(meta);
@@ -818,7 +818,7 @@ function renderMetricsPopover({ samples, summary }) {
   // Running time for automated (CI) sessions (issue #228): live uptime or
   // static total, paired with the deadline budget when deadline_at exists.
   if (up) metricsRow(pop, "Running time", up.text, up.level);
-  // Issue #501: a completed-with-findings review is warn, not a failure.
+  // Issue #501 + #953: review-outcome sessions are warn, not a failure.
   if (out) metricsRow(pop, "Terminal", out.full, terminalVerdict(H.currentMeta) ? "warn" : "fail");
 
   // Resource rows only when there is actual resource data to summarize; an

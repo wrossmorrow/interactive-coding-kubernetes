@@ -2200,16 +2200,18 @@ function terminalOutcome(s) {
   return { short, full };
 }
 
-// Issue #501: a review/suggest session that completed by requesting changes
-// (verdict "REQUEST_CHANGES" — archived GitHub review-event spelling — or
-// the board's derived "changes_requested") is an on-purpose, successful review outcome,
-// not a failure. terminalVerdict(s) classifies those sessions: it returns
-// "changes_requested" only when terminalOutcome(s) is non-null AND the
-// session kind is review/suggest AND the archive-reported verdict matches
-// (case-insensitive; "-"/spaces normalized to "_"). Any other kind (the
-// planner reuses `verdict` for READY/HOLD audits), an absent/unrecognized
-// verdict, or a failure with no verdict stays null — real errors keep the
-// red "error" badge.
+// Issue #501 + #953: a review/suggest session that completed by requesting
+// changes (verdict "REQUEST_CHANGES" — archived GitHub review-event spelling
+// — or the board's derived "changes_requested") or by leaving comments
+// (verdict "COMMENT", the normal GitHub review-event spelling) is an
+// on-purpose, successful review outcome, not a failure. terminalVerdict(s)
+// classifies those sessions: it returns "changes_requested" or "commented"
+// only when terminalOutcome(s) is non-null AND the session kind is
+// review/suggest AND the archive-reported verdict matches (case-insensitive;
+// "-"/spaces normalized to "_"). Any other kind (the planner reuses
+// `verdict` for READY/HOLD audits), an absent/unrecognized verdict, or a
+// failure with no verdict stays null — real errors keep the red "error"
+// badge.
 function terminalVerdict(s) {
   if (!s || !terminalOutcome(s)) return null;
   const kind = String(s.session_kind || "");
@@ -2217,8 +2219,18 @@ function terminalVerdict(s) {
   const v = String(s.verdict || "").trim().toLowerCase().replace(/[-\s]+/g, "_");
   // Accept both spellings: archives carry GitHub review-event
   // "REQUEST_CHANGES" (normalizes to "request_changes"); "changes_requested"
-  // only exists for the board card's derived review_state.
-  return (v === "changes_requested" || v === "request_changes") ? "changes_requested" : null;
+  // only exists for the board card's derived review_state. Issue #953:
+  // comment-only reviews archive as "COMMENT" ("commented" tolerated).
+  if (v === "changes_requested" || v === "request_changes") return "changes_requested";
+  if (v === "comment" || v === "commented") return "commented";
+  return null;
+}
+
+// Issue #953: shared badge label for recognized review verdicts so the
+// topbar/sidebar/board-pill surfaces agree: changes-requested verdicts read
+// "changes", comment verdicts read "commented".
+function reviewVerdictLabel(v) {
+  return v === "commented" ? "commented" : "changes";
 }
 
 function paintTopbar(meta) {
@@ -2228,10 +2240,11 @@ function paintTopbar(meta) {
   const out = terminalOutcome(meta);
   const changes = out ? terminalVerdict(meta) : null;
   if (out) {
-    // Issue #501: completed-with-findings reviews read "changes" (warn),
-    // not a red "error"; the tooltip keeps the full outcome text.
+    // Issue #501 + #953: completed-with-findings reviews read "changes"
+    // and comment-only reviews read "commented" (warn), not a red "error";
+    // the tooltip keeps the full outcome text.
     badge.className = changes ? "badge warn" : "badge fail";
-    badge.textContent = changes ? "changes" : "error";
+    badge.textContent = changes ? reviewVerdictLabel(changes) : "error";
     badge.title = out.full;
   } else {
     badge.className = "badge " + (meta.status || "paused");
@@ -2246,7 +2259,7 @@ function paintTopbar(meta) {
   if (out) metaParts.push(out.short);
   tbMeta.textContent = metaParts.join(" · ");
   tbMeta.title = out ? out.full : "";
-  // Issue #501: match the badge — completed-with-findings reviews get warn
+  // Issue #501 + #953: match the badge — review-outcome sessions get warn
   // styling in the meta line, not the red error color.
   tbMeta.className = out ? (changes ? "dim warn" : "dim err") : "dim";
 
@@ -2399,9 +2412,10 @@ function fmtEndedAt(iso) {
 function showArchiveBanner(meta) {
   const banner = $("#archive-banner");
   banner.hidden = false;
-  // Issue #501: completed-with-findings reviews are not failures — keep the
-  // banner neutral and word it as a review outcome (metrics.js chip/popover
-  // route through terminalVerdict for the same reason).
+  // Issue #501 + #953: review-outcome sessions (changes-requested or
+  // comment-only) are not failures — keep the banner neutral and word it as
+  // a review outcome (metrics.js chip/popover route through terminalVerdict
+  // for the same reason).
   const changes = terminalVerdict(meta);
   if (meta.status === "closed" && terminalOutcome(meta) && !changes) banner.classList.add("failed");
   else banner.classList.remove("failed");
@@ -2415,7 +2429,9 @@ function showArchiveBanner(meta) {
       if (meta.ended_at) extras.push(`ended ${fmtEndedAt(meta.ended_at)}`);
       if (meta.end_reason) extras.push(`reason: ${meta.end_reason}`);
       const tail = extras.length ? ` · ${extras.join(" · ")}` : "";
-      const label = changes ? "Archived review requested changes" : "Archived session failed";
+      const label = changes
+        ? (changes === "commented" ? "Archived review completed with comments" : "Archived review requested changes")
+        : "Archived session failed";
       $("#archive-msg").textContent = `${label}: ${out.full}${tail}. Fork to continue in a new session.`;
     } else {
       $("#archive-msg").textContent = "Read-only archived session (0 running daemons). Fork to continue in a new session.";
@@ -2864,9 +2880,9 @@ function paintSidebar() {
     const row = el("div", "sb-row");
     row.append(el("span", "sb-name", s.session_name || s.session_id.slice(0, 8)));
     if (out) {
-      // Issue #501: completed-with-findings reviews read "changes" (warn).
+      // Issue #501 + #953: review outcomes read "changes"/"commented" (warn).
       const changes = terminalVerdict(s);
-      const badge = el("span", changes ? "badge warn" : "badge fail", changes ? "changes" : "error");
+      const badge = el("span", changes ? "badge warn" : "badge fail", changes ? reviewVerdictLabel(changes) : "error");
       badge.title = out.full;
       row.append(badge);
     } else row.append(el("span", "badge " + (s.status || "paused"), s.status || "paused"));
