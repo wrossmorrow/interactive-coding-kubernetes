@@ -194,6 +194,10 @@ func TestWebhookWorkflowRunJobIngest(t *testing.T) {
 		job.ExternalRef.URL == "" || job.ExternalRef.HeadSHA != "abc123" || job.ExternalRef.Attempt != 1 {
 		t.Fatalf("job ExternalRef = %+v", job.ExternalRef)
 	}
+	// Issue #926: the trigger ref rides on the row.
+	if job.ExternalRef.Ref != "bot/issue-7" {
+		t.Fatalf("job ExternalRef.Ref = %q, want the head branch %q", job.ExternalRef.Ref, "bot/issue-7")
+	}
 	if job.StartedAt != nil {
 		t.Fatalf("queued job must not carry started_at, got %v", job.StartedAt)
 	}
@@ -274,6 +278,89 @@ func TestWebhookWorkflowRunJobKinds(t *testing.T) {
 	}
 	if job.Kind != state.JobKindCI || job.Status != state.JobStatusSucceeded {
 		t.Fatalf("CI job = kind %q status %q, want ci/succeeded", job.Kind, job.Status)
+	}
+}
+
+// TestWebhookWorkflowRunRecordsTriggerRef (issue #926): the stored row's
+// ExternalRef.Ref carries the head branch — the tag on a tag-push delivery,
+// the branch name on a branch push.
+func TestWebhookWorkflowRunRecordsTriggerRef(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+
+	postWorkflowRun(t, srv, `{"action":"completed","workflow_run":{"id":910,"name":"Release","path":".github/workflows/release.yml","run_attempt":1,"head_branch":"v1.2.3","status":"completed","conclusion":"success"},"repository":{"full_name":"o/r"}}`)
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "910", 1)
+	if err != nil {
+		t.Fatalf("lookup tag-push job: %v", err)
+	}
+	if job.ExternalRef == nil || job.ExternalRef.Ref != "v1.2.3" {
+		t.Fatalf("tag-push job ExternalRef.Ref = %+v, want ref v1.2.3", job.ExternalRef)
+	}
+
+	postWorkflowRun(t, srv, `{"action":"completed","workflow_run":{"id":911,"name":"x","path":".github/workflows/release.yml","run_attempt":1,"head_branch":"main","status":"completed","conclusion":"success"},"repository":{"full_name":"o/r"}}`)
+	job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "911", 1)
+	if err != nil {
+		t.Fatalf("lookup branch-push job: %v", err)
+	}
+	if job.ExternalRef == nil || job.ExternalRef.Ref != "main" {
+		t.Fatalf("branch-push job ExternalRef.Ref = %+v, want ref main", job.ExternalRef)
+	}
+}
+
+// TestWebhookWorkflowRunDispatchContext (issue #926): a workflow_dispatch
+// delivery is release context when its own ref is version-style, or when a
+// hub-dispatched ledger row (queued, run-id-less, version-style recorded
+// ref, same workflow) correlates — and stays untracked when neither holds
+// (never guessed from timing or the workflow name).
+func TestWebhookWorkflowRunDispatchContext(t *testing.T) {
+	t.Parallel()
+	jobs := state.NewMemoryJobStore()
+	srv := newJobWebhookEnv(t, jobs, nil)
+	ctx := context.Background()
+
+	// Seed a hub-dispatched ledger row the way GitHubActionsRunner.Dispatch
+	// writes it: queued, no run id, version-style recorded ref.
+	if _, err := jobs.CreateJob(ctx, &state.Job{
+		Repo:   "o/r",
+		Kind:   state.JobKindRelease,
+		Status: state.JobStatusQueued,
+		ExternalRef: &state.JobExternalRef{
+			Provider: "github_actions",
+			Workflow: "containers.yml",
+			Ref:      "v1.2.3",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ref-less dispatch delivery for the correlated workflow: the catch-all
+	// applies through the ledger row's recorded ref.
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":950,"name":"containers","path":".github/workflows/containers.yml","run_attempt":1,"head_branch":"","status":"requested","event":"workflow_dispatch"},"repository":{"full_name":"o/r"}}`)
+	job, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "950", 1)
+	if err != nil {
+		t.Fatalf("lookup correlated dispatch job: %v", err)
+	}
+	if job.Kind != state.JobKindRelease {
+		t.Fatalf("correlated dispatch job = kind %q, want release", job.Kind)
+	}
+
+	// Payload ref version-style: release context without any ledger row.
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":951,"name":"publish","path":".github/workflows/publish.yml","run_attempt":1,"head_branch":"v9.9.9","status":"requested","event":"workflow_dispatch"},"repository":{"full_name":"o/r"}}`)
+	if job, err = jobs.LookupByExternalRef(ctx, "github_actions", "o/r", "951", 1); err != nil {
+		t.Fatalf("lookup tag-ref dispatch job: %v", err)
+	} else if job.Kind != state.JobKindRelease {
+		t.Fatalf("tag-ref dispatch job = kind %q, want release", job.Kind)
+	}
+
+	// No correlation and no ref: untracked (no row).
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":952,"name":"mystery","path":".github/workflows/mystery.yml","run_attempt":1,"head_branch":"","status":"requested","event":"workflow_dispatch"},"repository":{"full_name":"o/r"}}`)
+	postWorkflowRun(t, srv, `{"action":"requested","workflow_run":{"id":953,"name":"containers","path":".github/workflows/containers.yml","run_attempt":1,"head_branch":"main","status":"requested","event":"workflow_dispatch"},"repository":{"full_name":"o/r"}}`)
+	for _, id := range []string{"952", "953"} {
+		if _, err := jobs.LookupByExternalRef(ctx, "github_actions", "o/r", id, 1); err == nil {
+			t.Fatalf("run %s must stay untracked, got a job row", id)
+		}
 	}
 }
 

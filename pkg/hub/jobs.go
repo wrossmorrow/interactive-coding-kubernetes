@@ -35,15 +35,29 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	}
 	// classifyWorkflowKindOnTagRelease adds the issue #925 catch-all
 	// (widening the issue #849 containers*/chart* carve-out): in
-	// release-tag context (a "release" trigger, or a push whose head ref is
-	// a version-style tag) any non-housekeeping workflow a tag fired
+	// release-tag context (a "release" trigger, or a push/dispatch whose head
+	// ref is a version-style tag) any non-housekeeping workflow a tag fired
 	// classifies as JobKindRelease; everywhere else classification is
 	// unchanged (containers/pages stay untracked on non-tag pushes).
-	kind, ok := classifyWorkflowKindOnTagRelease(wr.Path, wr.Name, wr.Event, wr.HeadBranch)
+	//
+	// Issue #926: a workflow_dispatch delivery whose payload carries no
+	// usable ref can still be release context when it corresponds to a
+	// hub-dispatched ledger row recorded with a version-style ref. The
+	// classifier stays pure (event/ref in, kind out), so that correlation is
+	// resolved here — a store lookup — and the resolved ref is passed into
+	// the classifier as the head ref.
+	repo := strings.TrimSpace(wr.Repo.FullName)
+	headRef := strings.TrimSpace(wr.HeadBranch)
+	if repo != "" && headRef == "" &&
+		strings.EqualFold(strings.TrimSpace(wr.Event), "workflow_dispatch") {
+		if ref := dispatchRecordedTagRef(ctx, w.hub.jobs, repo, strings.TrimSpace(wr.Path)); ref != "" {
+			headRef = ref
+		}
+	}
+	kind, ok := classifyWorkflowKindOnTagRelease(wr.Path, wr.Name, wr.Event, headRef)
 	if !ok {
 		return // housekeeping glue / postponed scope: no Job row
 	}
-	repo := strings.TrimSpace(wr.Repo.FullName)
 	if repo == "" || wr.ID <= 0 {
 		return
 	}
@@ -90,10 +104,13 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 			URL:      strings.TrimSpace(wr.HTMLURL),
 			HeadSHA:  strings.TrimSpace(wr.HeadSHA),
 			// Ref carries the run's git ref: the tag name on tag-triggered
-			// runs (workflow_run head_branch carries it), the branch name
-			// elsewhere — the per-tag attribution the release watch counts
-			// (issue #927).
-			Ref: strings.TrimSpace(wr.HeadBranch),
+			// runs (workflow_run head_branch carries it), the dispatched ref
+			// on dispatch deliveries, or — on a ref-less dispatch delivery
+			// correlated with a hub-dispatched ledger row (issue #926) — that
+			// row's recorded ref, so webhook rows and dispatched ledger rows
+			// read the same way; the branch name elsewhere. It is the per-tag
+			// attribution the release watch counts (issue #927).
+			Ref: headRef,
 		},
 	}
 	if status != state.JobStatusQueued {
@@ -219,11 +236,45 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 			ref.HeadSHA = incoming.ExternalRef.HeadSHA
 		}
 		if ref.Ref == "" {
-			ref.Ref = incoming.ExternalRef.Ref
+			ref.Ref = incoming.ExternalRef.Ref // issue #926: fill the trigger ref like the other metadata fields
 		}
 		out.ExternalRef = &ref
 	}
 	return &out, nil
+}
+
+// dispatchRecordedTagRef resolves the release-tag ref of a hub-dispatched
+// ledger row for a workflow_dispatch delivery whose payload carries no
+// usable ref (issue #926). Dispatch-mode CutRelease rows carry no RunID
+// (GitHub answers 204 with no run object), so the queued ledger row and the
+// later webhook row are different natural keys — the correlation is
+// repo + workflow + queued + run-id-less + a version-style recorded Ref.
+// Returns "" when no such row exists (the delivery then stays unclassified,
+// never guessed). Fail-open: a store error yields "".
+func dispatchRecordedTagRef(ctx context.Context, jobs state.JobStore, repo, workflow string) string {
+	if jobs == nil || repo == "" {
+		return ""
+	}
+	rows, err := jobs.ListJobsByRepo(ctx, repo, 50)
+	if err != nil {
+		log.Printf("job ingest: dispatch-ref correlation lookup for %s: %v", repo, err)
+		return ""
+	}
+	want := normalizeWorkflowTarget(workflow, "")
+	for _, j := range rows {
+		if j.ExternalRef == nil || j.ExternalRef.RunID != "" || j.Status != state.JobStatusQueued {
+			continue // only the run-id-less queued rows Dispatch leaves behind qualify
+		}
+		ref := strings.TrimSpace(j.ExternalRef.Ref)
+		if !versionTagRef.MatchString(ref) {
+			continue
+		}
+		if got := normalizeWorkflowTarget(j.ExternalRef.Workflow, ""); want != "" && got != "" && got != want {
+			continue // a different workflow's dispatch row is not this run's parent
+		}
+		return ref
+	}
+	return ""
 }
 
 // resolveJobTaskID stitches a workflow run's head branch to its Task through
