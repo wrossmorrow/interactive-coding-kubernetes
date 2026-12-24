@@ -89,6 +89,11 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 			Workflow: workflow,
 			URL:      strings.TrimSpace(wr.HTMLURL),
 			HeadSHA:  strings.TrimSpace(wr.HeadSHA),
+			// Ref carries the run's git ref: the tag name on tag-triggered
+			// runs (workflow_run head_branch carries it), the branch name
+			// elsewhere — the per-tag attribution the release watch counts
+			// (issue #927).
+			Ref: strings.TrimSpace(wr.HeadBranch),
 		},
 	}
 	if status != state.JobStatusQueued {
@@ -212,6 +217,9 @@ func mergeWorkflowRunJob(existing, incoming *state.Job) (*state.Job, error) {
 		}
 		if ref.HeadSHA == "" {
 			ref.HeadSHA = incoming.ExternalRef.HeadSHA
+		}
+		if ref.Ref == "" {
+			ref.Ref = incoming.ExternalRef.Ref
 		}
 		out.ExternalRef = &ref
 	}

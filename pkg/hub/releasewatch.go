@@ -28,14 +28,15 @@ package hub
 //   - settled: at least one release/deploy observation, all terminal, and
 //     no new/updated observation for the quiet window (so a chained
 //     workflow's later rows are not raced). The settle is also corroborated
-//     with the tag-scoped deployment source: when the repo posts
-//     deployment records, at least one record for this tag must have been
-//     updated at/after the cut, so a second release in the same repo (or a
-//     deploy of another tag) cannot supply the observation that settles
-//     this tag's watch — a zero-workflow miss still lands TIMEOUT. A repo
-//     that posts no deployment records at all has no tag-scoped corroboration
-//     available (jobs carry no tag), so its settles fall back to the
-//     ledger-only rule — the documented v1 limitation;
+//     with the tag-scoped sources: when the repo posts deployment records,
+//     at least one piece of tag-scoped evidence is required — either a
+//     deployment record for this tag updated at/after the cut, or a ledger
+//     row whose git ref (ExternalRef.Ref) equals this tag (issue #927) — so
+//     a second release in the same repo (or a deploy of another tag) cannot
+//     supply the observation that settles this tag's watch; a zero-workflow
+//     miss still lands TIMEOUT. A repo that posts no deployment records at
+//     all has no tag-scoped corroboration demanded, so its settles fall
+//     back to the ledger-only rule — the documented v1 limitation;
 //   - timeout (~25m) with nothing terminal: delivers anyway, which is what
 //     catches both a ghost-wedged run and a silent zero-workflow miss.
 //
@@ -96,9 +97,12 @@ const (
 // releaseWatchKinds are the ledger kinds an observation counts: the release
 // pipeline plus post-release deploys. CI rows are deliberately excluded — a
 // tag cut's check runs are not release-artifact evidence and would hold
-// every release in "not yet settled". Note the ledger scan is scoped
-// repo+kind+since only (ledger jobs carry no tag), which is why settles are
-// corroborated with the tag-filtered deployment source (releaseWatchScope).
+// every release in "not yet settled". Note the ledger scan is repo+kind+since
+// scoped: rows carry the run's git ref (ExternalRef.Ref — the tag on
+// tag-triggered runs, issue #927), and a row whose ref matches the watched
+// tag is tag-attributable evidence, but untagged rows remain repo+kind+since
+// only — which is why settles are corroborated with the tag-scoped sources
+// (releaseWatchScope).
 var releaseWatchKinds = []state.JobKind{state.JobKindRelease, state.JobKindDeploy}
 
 // The three hub-side outcomes the release watch can reach. The value is the
@@ -160,34 +164,40 @@ type releaseWatch struct {
 	deliverd bool
 }
 
-// releaseWatchScope pins what the two observation sources say about this
-// (repo, tag) cut. The ledger scan is repo+kind+since only (jobs carry no
-// tag), so a settle on ledger evidence alone could be attributed to a second
-// release cut in the same repo inside the window, or a chart/container deploy
-// of another tag. DeploymentStore records are tag-keyed and are counted here
-// for the corroborating source:
+// releaseWatchScope pins what the observation sources say about this
+// (repo, tag) cut:
 //
 //   - TagRecords counts the watched tag's deployment records updated at/after
-//     the cut — the per-tag evidence this watch can actually attribute.
+//     the cut — per-tag evidence from the deployment source.
+//   - TagJobRows counts the watch's ledger rows whose git ref
+//     (ExternalRef.Ref) equals the watched tag — per-tag evidence from the
+//     ledger (issue #927). The scan's own created_at >= cutAt cutoff keeps a
+//     pre-cut row for a re-cut tag out of the count: it is not evidence about
+//     this cut.
 //   - RepoRecords counts every deployment record the repo posts (any tag):
 //     a non-zero count means the repo is deploy-tracking, so settles demand
-//     tag-scoped corroboration instead of trusting the untagged ledger rows.
+//     tag-scoped corroboration (TagRecords or TagJobRows) instead of trusting
+//     untagged ledger rows.
 //
-// A repo that posts no deployment records at all has no tag-scoped evidence
-// to corroborate with, so its watch falls back to the ledger-only settle rule
-// (the documented v1 limitation).
+// A repo that posts no deployment records at all demands no tag-scoped
+// corroboration, so its watch falls back to the ledger-only settle rule (the
+// documented v1 limitation).
 type releaseWatchScope struct {
 	TagRecords  int
 	RepoRecords int
+	TagJobRows  int
 }
 
 // corroboratesSettle reports whether the settle verdict may stand on the
-// current observations.
+// current observations: a deploy-tracking repo (any deployment record) needs
+// tag-scoped evidence — a deployment record for this tag or a tag-attributable
+// ledger row (ExternalRef.Ref == tag, issue #927); a repo that posts no
+// deployment records keeps the ledger-only fallback.
 func (sc releaseWatchScope) corroboratesSettle() bool {
 	if sc.RepoRecords == 0 {
 		return true
 	}
-	return sc.TagRecords > 0
+	return sc.TagRecords > 0 || sc.TagJobRows > 0
 }
 
 // releaseWatchDecision is the watcher's verdict for one poll.
@@ -203,7 +213,7 @@ type releaseWatchDecision struct {
 //     block a fast-fail once an observation exists);
 //   - with at least one observation, past grace, every observation terminal,
 //     nothing updated within the quiet window, and the settle corroborated by
-//     the tag-scoped deployment source (releaseWatchScope), the release settles;
+//     the tag-scoped sources (releaseWatchScope), the release settles;
 //   - past the timeout, deliver TIMEOUT (nothing terminal, an uncorroborated
 //     settle candidate, or a chain that keeps producing rows past the budget).
 func releaseWatchDecide(w *releaseWatch, obs []releaseWatchObservation, scope releaseWatchScope, now time.Time) releaseWatchDecision {
@@ -418,11 +428,15 @@ func releaseWatchReadContext(ctx context.Context, w *releaseWatch) (context.Cont
 
 // releaseWatchObserve collects the hub-side facts for one watch: the release/
 // deploy ledger rows created since the cut (kind-scoped through the store
-// query, so busy-repo rows never starve the release rows) plus every
-// DeploymentStore record for the tag updated at/after the cut. The cut pin on
-// the deployment source keeps a stale pre-cut record — e.g. a verified row a
-// previous incarnation of a deleted, re-cut release left behind for the same
-// tag — from settling this watch on arbitrarily old evidence. Both sources
+// query, so busy-repo rows never starve the release rows), counting the rows
+// whose git ref (ExternalRef.Ref) equals the watched tag as tag-attributable
+// evidence (issue #927), plus every DeploymentStore record for the repo. The
+// cut pin on the deployment source keeps a stale pre-cut record — e.g. a
+// verified row a previous incarnation of a deleted, re-cut release left
+// behind for the same tag — from settling this watch on arbitrarily old
+// evidence; on the ledger side the scan's own created_at >= cutAt cutoff
+// serves the same pin (a pre-cut row for a re-cut tag never enters the
+// observation set, so it cannot corroborate either). Both sources
 // fail open: a failing read contributes nothing and is combined with the
 // other's via errors.Join (so neither error is silently lost); the surviving
 // source's observations still reach the verdict step, including an
@@ -443,6 +457,14 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			}
 			if j.Status != "" {
 				label += "=" + string(j.Status)
+			}
+			// Tag-attributable evidence (issue #927): a row whose git ref
+			// equals the watched tag pins the ledger evidence to this cut.
+			// The scan's own created_at >= cutAt cutoff keeps pre-cut rows
+			// for a re-cut tag out of both the observation set and this
+			// count, so the cut pin holds by construction.
+			if j.ExternalRef != nil && strings.TrimSpace(j.ExternalRef.Ref) == w.tag {
+				scope.TagJobRows++
 			}
 			// Cancelled counts as failure evidence (a cancelled release
 			// run never produced artifacts). Note the #925 tag
