@@ -2252,9 +2252,10 @@ const ciToolMsg = {
   ],
 };
 const ciToolResult = { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "hi" }] };
-// Dedupe by element identity: the fake DOM's append() pushes rather than
-// moves (real DOM), so blocks appended by their builder AND by
-// finalizeAssistant surface twice in the test tree.
+// Dedupe by element identity: FakeElement.append() uses real-DOM move
+// semantics (re-appending splices the node out of its old parent), so this
+// detects duplicated *rendered cells* rather than relying on push-only
+// semantics.
 const uniqueCells = (env, cls) => [...new Set(findChildrenByClass(env.element("#transcript"), cls))];
 const toolCell = (env) => uniqueCells(env, "tool")[0];
 const thinkingCell = (env) => uniqueCells(env, "thinking")[0];
@@ -15881,8 +15882,9 @@ test("#915: overlapping resyncActive calls replay exactly once and keep buffered
   env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "buffered turn" }] } });
   env.releaseResyncMessages();
   await waitFor(() => textTree(env.element("#transcript")).includes("buffered turn"), { what: "buffered event applied after the losing generation bails" });
-  // The fake DOM's append() pushes rather than moves (real DOM), so count
-  // unique md cells per text instead of raw textTree occurrences.
+  // FakeElement.append() uses real-DOM move semantics (a re-appended node is
+  // spliced out of its old parent), so count unique md cells per text to
+  // detect duplicated *rendered cells* rather than raw textTree occurrences.
   const mdCells = uniqueCells(env, "md");
   assert.equal(mdCells.filter((c) => textTree(c).includes("reply one")).length, 1, "the assistant turn replays exactly once");
   assert.equal(mdCells.filter((c) => textTree(c).includes("buffered turn")).length, 1, "the buffered event applied exactly once");
@@ -15900,10 +15902,11 @@ test("#915: mid-stream resync renders the finalized turn exactly once (no duplic
   env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " — this message streamed to completion." } });
   env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: full }] } });
   await new Promise((r) => setTimeout(r, 60));
-  // The fake DOM's append() pushes rather than moves (real DOM), so count
-  // unique md cells instead of raw textTree occurrences: the finalized turn
-  // must be a single cell carrying the FULL text (the partial snapshot copy
-  // upgraded in place, not duplicated alongside it).
+  // FakeElement.append() uses real-DOM move semantics (a re-appended node is
+  // spliced out of its old parent), so count unique md cells instead of raw
+  // textTree occurrences to detect duplicated *rendered cells*: the
+  // finalized turn must be a single cell carrying the FULL text (the partial
+  // snapshot copy upgraded in place, not duplicated alongside it).
   const mdCells = uniqueCells(env, "md").filter((c) => textTree(c).trim() !== "");
   assert.equal(mdCells.length, 1, "exactly one non-empty text cell after the mid-stream resync");
   assert.equal(textTree(mdCells[0]).trim(), full, "the cell carries the finalized full text");
