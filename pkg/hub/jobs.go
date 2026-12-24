@@ -408,12 +408,15 @@ func dispatchRecordedTagRef(cands []state.Job) string {
 // Returns the chosen candidate (ok=true), or ok=false plus a human-readable
 // refusal reason for the caller to log ("" when there are no candidates at
 // all — ordinary traffic, nothing to report). Residual window (accepted,
-// issue #945): a delivery whose payload carries neither a head_sha nor a
-// created_at (and a candidate with no recorded HeadSHA) cannot be
-// distinguished from an immediate same-workflow+ref re-dispatch; the
-// delivery's own run creation timestamp is GitHub's, so a real
-// workflow_run delivery always carries one — the window only stays open
-// for a payload without it.
+// issue #945): hub-dispatched cut placeholders never record a head-sha (no
+// Dispatch call site sets JobSpec.HeadSHA), so the sha gate has no
+// candidate-side evidence in the ordinary cut scenario and can refuse
+// nothing there; a same-workflow+ref re-dispatch delivered within
+// dispatchCorrelationSkew of the placeholder's commit is
+// indistinguishable and still adopts. The skew bound (applied via the
+// delivery's created_at, which GitHub always sends on workflow_run) only
+// refuses re-dispatches further from the placeholder's commit time than
+// the skew.
 func dispatchAdoptionCandidate(cands []state.Job, wr *GitHubWebhookWorkflowRun, delivered time.Time) (state.Job, bool, string) {
 	if len(cands) == 0 {
 		return state.Job{}, false, ""
