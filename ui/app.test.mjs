@@ -15841,6 +15841,112 @@ test("#settings cost rates card: edits the ephemeral rate and per-kind pod-reque
   assert.equal(puts[0].compute.defaultPodRequests.default.mem_bytes, 2147483648, "untouched fields preserved");
 });
 
+test("#settings cost rates card: per-row Remove drops one pod-request row, others + scalar rates intact (issue #924)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+      compute: {
+        cpuPerHour: 0.05, gbPerHour: 0.005, ephemeralGbPerHour: 0.02,
+        defaultPodRequests: {
+          default: { cpu_millis: 1000, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+          "write-branch": { cpu_millis: 500, mem_bytes: 1073741824, ephemeral_bytes: 0 },
+        },
+      },
+    },
+    defaults: { models: {}, compute: { cpuPerHour: 0.1, gbPerHour: 0.01 } },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  const tables = settingsByClass(view, "settings-users-table");
+  const podTable = tables.find((t) => settingsTexts(t).includes("CPU cores"));
+  assert.ok(podTable, "pod-request fallback table renders");
+  // Rows render reserved-first: ["default", "write-branch"] alphabetical.
+  const removeBtns = [];
+  settingsWalk(podTable, (n) => { if (n.tagName === "BUTTON" && n._text === "Remove") removeBtns.push(n); });
+  assert.equal(removeBtns.length, 2, "every pod-request row gets a per-row Remove");
+
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  // Remove the "write-branch" row; the re-render must keep the default row.
+  removeBtns[1].click();
+  await waitFor(() => !settingsTexts(view).includes("write-branch"), { what: "removed row disappears" });
+  const save = settingsButton(view, "Save rates");
+  assert.ok(save, "Save button still renders after the row removal");
+  save.click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.deepEqual(Object.keys(puts[0].compute.defaultPodRequests), ["default"], "PUT body omits the removed kind");
+  assert.equal(puts[0].compute.defaultPodRequests.default.cpu_millis, 1000, "other rows untouched");
+  assert.equal(puts[0].compute.defaultPodRequests.default.mem_bytes, 2147483648);
+  assert.equal(puts[0].compute.cpuPerHour, 0.05, "scalar compute rates untouched");
+  assert.equal(puts[0].compute.gbPerHour, 0.005);
+  assert.equal(puts[0].compute.ephemeralGbPerHour, 0.02);
+  assert.equal(puts[0].models.default.output, 15, "model rate rows untouched");
+});
+
+test("#settings cost rates card: per-row Remove drops one model row; reserved default stays locked (issue #924)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: {
+        default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+        "claude-x": { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
+      },
+      compute: { cpuPerHour: 0.05, gbPerHour: 0.005 },
+    },
+    defaults: { models: {}, compute: {} },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  const tables = settingsByClass(view, "settings-users-table");
+  const modelTable = tables.find((t) => settingsTexts(t).includes("Input $/1M"));
+  assert.ok(modelTable, "model rate table renders");
+  // The reserved "default" row is locked (no Remove); only "claude-x" is
+  // removable — keeps CostRates.Normalize's default-key guarantee intact.
+  const removeBtns = [];
+  settingsWalk(modelTable, (n) => { if (n.tagName === "BUTTON" && n._text === "Remove") removeBtns.push(n); });
+  assert.equal(removeBtns.length, 1, "only the non-reserved model row is removable");
+
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  removeBtns[0].click();
+  await waitFor(() => !settingsTexts(view).includes("claude-x"), { what: "removed model row disappears" });
+  assert.ok(settingsTexts(view).includes("default"), "reserved default row stays");
+  settingsButton(view, "Save rates").click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.deepEqual(Object.keys(puts[0].models), ["default"], "PUT body omits the removed model key");
+  assert.equal(puts[0].models.default.output, 15, "reserved default rates intact");
+  assert.equal(puts[0].compute.cpuPerHour, 0.05, "compute rates untouched");
+});
+
 test("#settings cost rates card: fractional CPU cores serialize to integer millicores (issue #922 review)", async () => {
   const rates = {
     success: true,
