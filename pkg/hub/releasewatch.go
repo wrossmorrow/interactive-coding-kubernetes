@@ -16,7 +16,15 @@ package hub
 //   - fast-fail: the first observed release/deploy job in failed or
 //     cancelled (or a failed/rolled-back deployment record) delivers
 //     immediately — grace never blocks a fast-fail once an observation
-//     exists;
+//     exists. Amplification note (issue #925 catch-all): since any
+//     non-housekeeping workflow a tag fires is a release-kind row, a
+//     routine cancellation (concurrency supersession, operator re-push) or
+//     an `if:`-gated skipped run (#822, mapped onto cancelled) of a
+//     non-artifact workflow (lint, scorecard, pages) also counts as
+//     fast-fail evidence — the delivered FAILED hint may be misleading
+//     before the release pipeline finishes; the audit session's own
+//     verdict line (which must call out cancelled work explicitly) stays
+//     authoritative.
 //   - settled: at least one release/deploy observation, all terminal, and
 //     no new/updated observation for the quiet window (so a chained
 //     workflow's later rows are not raced). The settle is also corroborated
@@ -436,6 +444,13 @@ func (s *Server) releaseWatchObserve(ctx context.Context, w *releaseWatch) ([]re
 			if j.Status != "" {
 				label += "=" + string(j.Status)
 			}
+			// Cancelled counts as failure evidence (a cancelled release
+			// run never produced artifacts). Note the #925 tag
+			// catch-all widens the release-kind population, so
+			// routinely cancelled superseded runs and skipped
+			// (`if:`-gated no-op, #822) rows of non-artifact workflows
+			// also fast-fail the watch — see the header's fast-fail
+			// amplification note.
 			obs = append(obs, releaseWatchObservation{
 				Label:     label,
 				Terminal:  jobStatusIsTerminal(j.Status),

@@ -33,11 +33,12 @@ func (w *TaskWatcher) webhookJobRun(ctx context.Context, wr *GitHubWebhookWorkfl
 	if wr == nil || w.hub == nil || w.hub.jobs == nil {
 		return // fail-open: JobStore unconfigured (local DirStore / dev mode)
 	}
-	// classifyWorkflowKindOnTagRelease adds the issue #849 carve-out: in
+	// classifyWorkflowKindOnTagRelease adds the issue #925 catch-all
+	// (widening the issue #849 containers*/chart* carve-out): in
 	// release-tag context (a "release" trigger, or a push whose head ref is
-	// a version-style tag) containers*.yml/chart*.yml artifact workflows
-	// classify as JobKindRelease; everywhere else classification is
-	// unchanged (containers stays untracked, chart stays dropped).
+	// a version-style tag) any non-housekeeping workflow a tag fired
+	// classifies as JobKindRelease; everywhere else classification is
+	// unchanged (containers/pages stay untracked on non-tag pushes).
 	kind, ok := classifyWorkflowKindOnTagRelease(wr.Path, wr.Name, wr.Event, wr.HeadBranch)
 	if !ok {
 		return // housekeeping glue / postponed scope: no Job row

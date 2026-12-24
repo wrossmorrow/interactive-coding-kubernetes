@@ -49,12 +49,14 @@ func TestClassifyWorkflowKind(t *testing.T) {
 	}
 }
 
-// TestClassifyWorkflowKindOnTagRelease pins the issue #849 release-tag
-// carve-out: containers*.yml/chart*.yml classify as JobKindRelease only in
-// release-tag context (a "release" trigger, or a push whose head ref is a
-// version-style tag); outside it, classification is unchanged (containers
-// stays untracked, chart stays dropped), and the carve-out never overrides
-// other untracked substrings.
+// TestClassifyWorkflowKindOnTagRelease pins the release-tag catch-all
+// (issues #849, #925): in release-tag context (a "release" trigger, or a
+// push whose head ref is a version-style tag), any workflow classifyWorkflow
+// Kind did not classify becomes JobKindRelease — regardless of naming
+// convention — except housekeeping workflows (sync-prs/chain-issues/
+// automerge), which stay untracked. Outside release-tag context,
+// classification is unchanged (containers stays untracked, chart stays
+// dropped).
 func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -62,17 +64,33 @@ func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
 		want                         state.JobKind
 		ok                           bool
 	}{
-		// Release-tag context: the artifact-workflow carve-out.
+		// Release-tag context: naming-convention-independent catch-all.
 		{".github/workflows/containers.yml", "", "push", "v0.0.74", state.JobKindRelease, true},
 		{".github/workflows/chart.yml", "", "push", "v1.2.3-rc1", state.JobKindRelease, true},
 		{".github/workflows/containers.yml", "", "release", "", state.JobKindRelease, true},
 		{".github/workflows/chart.yml", "", "release", "main", state.JobKindRelease, true},
 		{".github/workflows/containers-publish.yml", "", "push", "v2.0.0", state.JobKindRelease, true},
+		// Any non-housekeeping workflow ran for a tag: release evidence.
+		{".github/workflows/publish.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/images-sdk.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/maven.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		{".github/workflows/crates.yml", "", "release", "", state.JobKindRelease, true},
+		// Pages on a version tag: site publishing of a release cut is part
+		// of the cut (deliberate issue #925 flip).
+		{".github/workflows/pages.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
+		// Housekeeping is never release evidence, even on a tag.
+		{".github/workflows/agent-sync-prs.yml", "", "release", "v1.0.0", "", false},
+		{".github/workflows/agent-chain-issues.yml", "", "release", "v1.0.0", "", false},
+		{".github/workflows/agent-automerge.yml", "", "release", "v1.0.0", "", false},
+		{".github/workflows/containers-automerge.yml", "", "release", "v1.0.0", "", false},
+		// An empty target stays unclassified.
+		{"", "", "release", "v1.0.0", "", false},
 		// Outside release-tag context: unchanged classification.
 		{".github/workflows/containers.yml", "", "push", "main", "", false},
 		{".github/workflows/containers.yml", "", "", "", "", false},
 		{".github/workflows/chart.yml", "", "push", "main", "", false},
 		{".github/workflows/chart.yml", "", "push", "feature/chart-redraw", "", false},
+		{".github/workflows/pages.yml", "", "push", "main", "", false},
 		// Non-version head refs are never tag context.
 		{".github/workflows/containers.yml", "", "push", "vnext", "", false},
 		{".github/workflows/chart.yml", "", "push", "v", "", false},
@@ -82,10 +100,6 @@ func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
 		{".github/workflows/release-notes.yml", "", "release", "v1.0.0", state.JobKindRelease, true},
 		{".github/workflows/release.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
 		{".github/workflows/release.yml", "", "push", "main", state.JobKindRelease, true},
-		// The carve-out does not override other untracked substrings or
-		// non-carve-out untracked/postponed entries.
-		{".github/workflows/containers-automerge.yml", "", "release", "v1.0.0", "", false},
-		{".github/workflows/pages.yml", "", "push", "v1.0.0", "", false},
 	}
 	for _, c := range cases {
 		got, ok := classifyWorkflowKindOnTagRelease(c.path, c.name, c.trigger, c.headRef)
