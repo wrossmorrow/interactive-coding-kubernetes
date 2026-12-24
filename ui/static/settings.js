@@ -259,7 +259,12 @@ function renderCostRatesCard(root, isAdmin) {
       compute: {
         cpuPerHour: Number(rates.compute && rates.compute.cpuPerHour) || 0,
         gbPerHour: Number(rates.compute && rates.compute.gbPerHour) || 0,
+        ephemeralGbPerHour: Number(rates.compute && rates.compute.ephemeralGbPerHour) || 0,
       },
+      // Per-kind pod-request fallbacks (issue #914) live under compute.
+      // defaultPodRequests on the wire; keep them as a separate form field
+      // for editing and fold them back into compute on save/reset.
+      defaultPodRequests: cloneModels(rates.compute && rates.compute.defaultPodRequests),
     };
 
     const wrap = el("div", "settings-cost");
@@ -275,6 +280,19 @@ function renderCostRatesCard(root, isAdmin) {
       const n = Number(v);
       return isFinite(n) ? n : 0;
     };
+    // Default-pod-request rows are edited in human units (CPU cores, GiB);
+    // the wire shape is sessions.PodRequests (cpu_millis / mem_bytes /
+    // ephemeral_bytes). The reserved "default" kind sorts first.
+    const POD_REQ_FIELDS = [
+      { key: "cpu_millis", header: "CPU cores", toForm: (v) => num(v) / 1000, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1000) },
+      { key: "mem_bytes", header: "Mem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1073741824) },
+      { key: "ephemeral_bytes", header: "Ephem GiB", toForm: (v) => num(v) / 1073741824, fromForm: (v) => Math.round(Math.max(0, num(v)) * 1073741824) },
+    ];
+    const podReqKeys = () => Object.keys(form.defaultPodRequests).sort((a, b) => {
+      if (a === "default") return -1;
+      if (b === "default") return 1;
+      return a.localeCompare(b);
+    });
 
     function draw() {
       wrap.textContent = "";
@@ -326,8 +344,44 @@ function renderCostRatesCard(root, isAdmin) {
         }
         return lb;
       };
-      computeRow.append(mk("Compute $/CPU-hr", "cpuPerHour"), mk("Compute $/GB-hr", "gbPerHour"));
+      computeRow.append(mk("Compute $/CPU-hr", "cpuPerHour"), mk("Compute $/GB-hr", "gbPerHour"), mk("Compute $/eph-GB-hr", "ephemeralGbPerHour"));
       wrap.append(computeRow);
+
+      // Per-kind default pod-request fallback rows (issue #914): sessions
+      // without an exact pod_requests stamp are reservation-billed on these
+      // requests; the reserved "default" kind applies to any kind without an
+      // explicit row. Empty table = the UI's size-preset fallback.
+      const prTable = el("table", "settings-users-table");
+      const prHead = el("tr");
+      for (const h of ["Kind", ...POD_REQ_FIELDS.map((f) => f.header), ""]) {
+        prHead.append(el("th", "", h));
+      }
+      prTable.append(prHead);
+      for (const k of podReqKeys()) {
+        const pr = form.defaultPodRequests[k] || {};
+        const tr = el("tr");
+        tr.append(el("td", "", k));
+        for (const f of POD_REQ_FIELDS) {
+          const td = el("td");
+          if (isAdmin) {
+            const inp = el("input", "settings-cost-num");
+            inp.type = "number";
+            inp.min = "0";
+            inp.step = "any";
+            inp.value = String(f.toForm(pr[f.key]));
+            inp.oninput = () => {
+              if (!form.defaultPodRequests[k]) form.defaultPodRequests[k] = { cpu_millis: 0, mem_bytes: 0, ephemeral_bytes: 0 };
+              form.defaultPodRequests[k][f.key] = f.fromForm(inp.value);
+            };
+            td.append(inp);
+          } else {
+            td.textContent = String(f.toForm(pr[f.key]));
+          }
+          tr.append(td);
+        }
+        prTable.append(tr);
+      }
+      if (podReqKeys().length || isAdmin) wrap.append(prTable);
 
       if (isAdmin) {
         const put = async (payload) => {
@@ -351,6 +405,11 @@ function renderCostRatesCard(root, isAdmin) {
             return false;
           }
         };
+        // The wire shape nests defaultPodRequests under compute.
+        const putPayload = () => ({
+          models: form.models,
+          compute: { ...form.compute, defaultPodRequests: cloneModels(form.defaultPodRequests) },
+        });
         const actions = el("div", "settings-cost-actions");
         const addBtn = el("button", "mini-btn", "Add model");
         addBtn.type = "button";
@@ -362,10 +421,20 @@ function renderCostRatesCard(root, isAdmin) {
           status.textContent = "";
           draw();
         };
+        const addPrBtn = el("button", "mini-btn", "Add kind");
+        addPrBtn.type = "button";
+        addPrBtn.onclick = () => {
+          const key = (window.prompt("Session kind for the new pod-request row (e.g. write-branch):") || "").trim();
+          if (!key) return;
+          if (form.defaultPodRequests[key]) { status.textContent = `kind ${key} already has a pod-request row`; return; }
+          form.defaultPodRequests[key] = { cpu_millis: 0, mem_bytes: 0, ephemeral_bytes: 0 };
+          status.textContent = "";
+          draw();
+        };
         const saveBtn = el("button", "mini-btn", "Save rates");
         saveBtn.type = "button";
         saveBtn.onclick = async () => {
-          await put({ models: form.models, compute: form.compute });
+          await put(putPayload());
         };
         const resetBtn = el("button", "mini-btn", "Reset to defaults");
         resetBtn.type = "button";
@@ -375,11 +444,13 @@ function renderCostRatesCard(root, isAdmin) {
           form.compute = {
             cpuPerHour: num(defaults.compute && defaults.compute.cpuPerHour),
             gbPerHour: num(defaults.compute && defaults.compute.gbPerHour),
+            ephemeralGbPerHour: num(defaults.compute && defaults.compute.ephemeralGbPerHour),
           };
+          form.defaultPodRequests = cloneModels(defaults.compute && defaults.compute.defaultPodRequests);
           draw();
-          await put({ models: form.models, compute: form.compute });
+          await put(putPayload());
         };
-        actions.append(addBtn, saveBtn, resetBtn);
+        actions.append(addBtn, addPrBtn, saveBtn, resetBtn);
         wrap.append(actions);
       }
     }

@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
+	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
 // SettingKeyCostRates is the hub_settings key holding the cost-estimation
@@ -54,13 +55,38 @@ type ModelTokenRates struct {
 	CacheWrite float64 `json:"cacheWrite"`
 }
 
-// ComputeRates is the sandbox compute rate table: USD per CPU-hour and USD
-// per GB of peak memory-hour (the ResourceSummary cpu_sec / peak_mem_bytes
-// telemetry each session already carries).
+// ComputeRates is the sandbox compute rate table (issue #914): GKE Autopilot
+// bills a sandbox as pod resource requests × pod-running lifetime across
+// every pod container (agent + envoy / decision-point / github-auth
+// sidecars), so the UI rollups price the reservation: the resolved pod
+// requests (sessions.Metadata.pod_requests, else DefaultPodRequests, else
+// the size-preset fallback) × the pod-running lifetime (sessions.Metadata
+// active_sec + the open interval). CPUPerHour/GBPerHour/EphemeralGBPerHour
+// price the CPU / memory / ephemeral-storage dimensions of that reservation;
+// the telemetry-derived cpu_sec / peak_mem_bytes survive only as the
+// secondary utilization detail.
 type ComputeRates struct {
 	CPUPerHour float64 `json:"cpuPerHour"`
 	GBPerHour  float64 `json:"gbPerHour"`
+	// EphemeralGBPerHour is the USD per GB-hour rate of the pod's
+	// ephemeral-storage request. 0 (the default) leaves the ephemeral
+	// dimension of the reservation bill unpriced.
+	EphemeralGBPerHour float64 `json:"ephemeralGbPerHour"`
+	// DefaultPodRequests is the per-kind pod-request fallback used when a
+	// session's metadata carries no exact pod_requests stamp (historical and
+	// ARC/CI sessions the hub stamped before the stamp existed): keyed by
+	// session kind (write-branch, suggest, review, release-draft,
+	// interactive, planner, analyst) with the reserved
+	// DefaultPodRequestsKindKey applied when the session's kind has no
+	// entry. Values use the same shape as sessions.Metadata.PodRequests.
+	// A nil/missing map means every unstamped session falls back to the
+	// UI-side size-preset requests.
+	DefaultPodRequests map[string]sessions.PodRequests `json:"defaultPodRequests,omitempty"`
 }
+
+// DefaultPodRequestsKindKey is the reserved DefaultPodRequests key applied
+// when a session's kind has no explicit pod-request fallback entry.
+const DefaultPodRequestsKindKey = "default"
 
 // CostRates is the full hub_settings "cost_rates" value.
 type CostRates struct {
@@ -89,7 +115,9 @@ func DefaultCostRates() CostRates {
 }
 
 // Validate checks the rate table: model keys are non-empty after trim, no
-// rate is negative or non-finite, and the compute rates are non-negative.
+// rate is negative or non-finite, the compute rates (including the ephemeral
+// dimension) are non-negative, and every defaultPodRequests entry has a
+// non-empty key after trim and non-negative request values.
 func (c CostRates) Validate() error {
 	for k, r := range c.Models {
 		if strings.TrimSpace(k) == "" {
@@ -107,13 +135,28 @@ func (c CostRates) Validate() error {
 	if math.IsNaN(c.Compute.GBPerHour) || math.IsInf(c.Compute.GBPerHour, 0) || c.Compute.GBPerHour < 0 {
 		return errors.New("cost_rates: compute gbPerHour must be finite and >= 0")
 	}
+	if math.IsNaN(c.Compute.EphemeralGBPerHour) || math.IsInf(c.Compute.EphemeralGBPerHour, 0) || c.Compute.EphemeralGBPerHour < 0 {
+		return errors.New("cost_rates: compute ephemeralGbPerHour must be finite and >= 0")
+	}
+	for k, pr := range c.Compute.DefaultPodRequests {
+		if strings.TrimSpace(k) == "" {
+			return errors.New("cost_rates: defaultPodRequests keys must be non-empty")
+		}
+		if pr.CPUMillis < 0 || pr.MemBytes < 0 || pr.EphemeralBytes < 0 {
+			return fmt.Errorf("cost_rates: defaultPodRequests[%q] requests must be >= 0", k)
+		}
+	}
 	return nil
 }
 
-// Normalize trims model rate keys (and rejects a key that trims to empty),
-// returning a fresh table. An empty Models map gains the reserved "default"
-// key from DefaultCostRates so a stored table can never price every session
-// at $0 by accident.
+// Normalize trims model rate keys and defaultPodRequests kind keys (and
+// rejects a key that trims to empty), returning a fresh table. An empty
+// Models map gains the reserved "default" key from DefaultCostRates so a
+// stored table can never price every session at $0 by accident. A nil
+// DefaultPodRequests map stays nil (the UI's size-preset fallback covers
+// unstamped sessions); a stored table predating issue #914 (no
+// ephemeralGbPerHour / defaultPodRequests keys) unmarshals to the zero
+// defaults unchanged.
 func (c CostRates) Normalize() CostRates {
 	models := make(map[string]ModelTokenRates, len(c.Models)+1)
 	for k, r := range c.Models {
@@ -123,6 +166,13 @@ func (c CostRates) Normalize() CostRates {
 		models[DefaultModelRateKey] = DefaultCostRates().Models[DefaultModelRateKey]
 	}
 	c.Models = models
+	if c.Compute.DefaultPodRequests != nil {
+		requests := make(map[string]sessions.PodRequests, len(c.Compute.DefaultPodRequests))
+		for k, pr := range c.Compute.DefaultPodRequests {
+			requests[strings.TrimSpace(k)] = pr
+		}
+		c.Compute.DefaultPodRequests = requests
+	}
 	return c
 }
 

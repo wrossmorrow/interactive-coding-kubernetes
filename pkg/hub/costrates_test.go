@@ -2,8 +2,10 @@ package hub_test
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub"
@@ -86,7 +88,7 @@ func TestCostRatesReadGate(t *testing.T) {
 		}
 		// Unconfigured store serves the sensible defaults.
 		def := hub.DefaultCostRates()
-		if out.CostRates.Compute != def.Compute {
+		if !reflect.DeepEqual(out.CostRates.Compute, def.Compute) {
 			t.Fatalf("GET as %q compute rates = %+v, want defaults %+v", user, out.CostRates.Compute, def.Compute)
 		}
 		if r := out.CostRates.Models[hub.DefaultModelRateKey]; r != def.Models[hub.DefaultModelRateKey] {
@@ -175,6 +177,88 @@ func TestCostRatesNormalizeDefault(t *testing.T) {
 	}
 	if _, ok := out.CostRates.Models["model-x"]; !ok {
 		t.Fatalf("normalized models missing trimmed key model-x: %+v", out.CostRates.Models)
+	}
+}
+
+// TestCostRatesLegacyBackwardCompat pins the issue #914 backward
+// compatibility: a stored cost_rates table predating the reservation fields
+// (no ephemeralGbPerHour / defaultPodRequests keys) unmarshals to the zero
+// defaults, and Normalize keeps a nil defaultPodRequests map nil.
+func TestCostRatesLegacyBackwardCompat(t *testing.T) {
+	t.Parallel()
+	var rates hub.CostRates
+	legacy := `{"models":{"default":{"input":3,"output":15}},"compute":{"cpuPerHour":0.05,"gbPerHour":0.005}}`
+	if err := json.Unmarshal([]byte(legacy), &rates); err != nil {
+		t.Fatal(err)
+	}
+	if rates.Compute.EphemeralGBPerHour != 0 || rates.Compute.DefaultPodRequests != nil {
+		t.Fatalf("legacy table = %+v, want zero ephemeral rate and nil defaultPodRequests", rates.Compute)
+	}
+	norm := rates.Normalize()
+	if norm.Compute.DefaultPodRequests != nil {
+		t.Fatalf("Normalize materialized a defaultPodRequests map: %+v", norm.Compute.DefaultPodRequests)
+	}
+	if err := norm.Validate(); err != nil {
+		t.Fatalf("Validate on the normalized legacy table: %v", err)
+	}
+}
+
+// TestCostRatesReservationFields exercises the issue #914 reservation fields
+// end to end: an admin PUT with ephemeralGbPerHour + per-kind
+// defaultPodRequests round-trips through the settings store with trimmed
+// kind keys, and invalid values are rejected with 400.
+func TestCostRatesReservationFields(t *testing.T) {
+	t.Parallel()
+	srv, _ := newRoleTestServer(t)
+	h := srv.Routes()
+
+	put := `{"models":{"default":{"input":3,"output":15}},"compute":{"cpuPerHour":0.1,"gbPerHour":0.01,"ephemeralGbPerHour":0.02,"defaultPodRequests":{" write-branch ":{"cpu_millis":2000,"mem_bytes":4294967296,"ephemeral_bytes":8589934592},"default":{"cpu_millis":1000,"mem_bytes":2147483648,"ephemeral_bytes":4294967296}}}}`
+	if rec := costRatesPut(t, h, "alice", put); rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	rec := costRatesGet(t, h, "bob")
+	var out struct {
+		CostRates hub.CostRates `json:"cost_rates"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.CostRates.Compute.EphemeralGBPerHour != 0.02 {
+		t.Fatalf("GET ephemeralGbPerHour = %v, want 0.02", out.CostRates.Compute.EphemeralGBPerHour)
+	}
+	wb, ok := out.CostRates.Compute.DefaultPodRequests["write-branch"]
+	if !ok || wb.CPUMillis != 2000 || wb.MemBytes != 4294967296 || wb.EphemeralBytes != 8589934592 {
+		t.Fatalf("GET defaultPodRequests[write-branch] = %+v (ok=%v), want the trimmed-key entry", wb, ok)
+	}
+	if _, ok := out.CostRates.Compute.DefaultPodRequests[hub.DefaultPodRequestsKindKey]; !ok {
+		t.Fatalf("GET defaultPodRequests missing reserved default key: %+v", out.CostRates.Compute.DefaultPodRequests)
+	}
+
+	// Negative ephemeral rate and negative request values are rejected.
+	for _, body := range []string{
+		`{"compute":{"cpuPerHour":0,"gbPerHour":0,"ephemeralGbPerHour":-1}}`,
+		`{"compute":{"cpuPerHour":0,"gbPerHour":0,"defaultPodRequests":{"write-branch":{"cpu_millis":-1}}}}`,
+		`{"compute":{"cpuPerHour":0,"gbPerHour":0,"defaultPodRequests":{"  ":{"cpu_millis":1}}}}`,
+	} {
+		if rec := costRatesPut(t, h, "alice", body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT %s status = %d, want 400 (body=%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Validate/Normalize directly: NaN ephemeral rate is rejected, kind keys
+	// are trimmed, and nil maps stay nil.
+	nan := hub.CostRates{Compute: hub.ComputeRates{EphemeralGBPerHour: math.NaN()}}
+	if err := nan.Validate(); err == nil {
+		t.Fatal("Validate accepted a NaN ephemeralGbPerHour")
+	}
+	norm := hub.CostRates{Compute: hub.ComputeRates{
+		DefaultPodRequests: map[string]sessions.PodRequests{" review ": {CPUMillis: 500}},
+	}}.Normalize()
+	if _, ok := norm.Compute.DefaultPodRequests["review"]; !ok {
+		t.Fatalf("Normalize did not trim the kind key: %+v", norm.Compute.DefaultPodRequests)
+	}
+	if err := norm.Validate(); err != nil {
+		t.Fatalf("Validate on the trimmed table: %v", err)
 	}
 }
 

@@ -3249,18 +3249,86 @@ test("estimateSessionCost returns null for telemetry-less sessions (issue #878 r
   vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
   const c = env.context;
   c.COST_TEST_RATES = { models: { default: { input: 3, output: 15 } }, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  // A costable session needs tokens, a resource summary, a pod_requests
+  // stamp, or a real reservation lifetime; the 1h closed fixture prices
+  // compute on its reservation below.
+  c.COST_CLOSED_SESSION = { started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T01:00:00Z" };
   const r = JSON.parse(vm.runInContext(`JSON.stringify({
-    nullTelemetry: estimateSessionCost(null, null, "m", COST_TEST_RATES),
-    emptyMaps: estimateSessionCost({}, {}, "m", COST_TEST_RATES),
-    tokensOnly: estimateSessionCost({ input: 1000000, output: 500000 }, null, "m", COST_TEST_RATES),
-    rsOnly: estimateSessionCost(null, { cpu_sec: 3600 }, "m", COST_TEST_RATES),
-    noRates: estimateSessionCost({ input: 1 }, null, "m", null),
+    nullTelemetry: estimateSessionCost(null, COST_TEST_RATES),
+    emptyMaps: estimateSessionCost({}, COST_TEST_RATES),
+    tokensOnly: estimateSessionCost({ tokens: { input: 1000000, output: 500000 } }, COST_TEST_RATES),
+    rsOnly: estimateSessionCost(Object.assign({ resource_summary: { cpu_sec: 3600 } }, COST_CLOSED_SESSION), COST_TEST_RATES),
+    noRates: estimateSessionCost({ tokens: { input: 1 } }, null),
   })`, c));
-  assert.equal(r.nullTelemetry, null, "no tokens + no resource_summary → null");
+  assert.equal(r.nullTelemetry, null, "no tokens + no resource_summary + no pod_requests → null");
   assert.equal(r.emptyMaps, null, "empty maps carry no telemetry → null");
   assert.ok(r.tokensOnly && r.tokensOnly.total > 0, "tokens-only sessions still cost");
-  assert.ok(r.rsOnly && r.rsOnly.compute > 0, "resource-summary-only sessions still cost");
+  assert.ok(r.rsOnly && r.rsOnly.compute > 0, "resource-summary-only sessions still cost (reservation × lifetime)");
   assert.equal(r.noRates, null, "fail closed when rates are unavailable");
+});
+
+test("estimateSessionCost prices Compute $ as pod reservation × lifetime (issue #914)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+  const rates = {
+    models: { default: { input: 3, output: 15 } },
+    compute: {
+      cpuPerHour: 0.05, gbPerHour: 0.005, ephemeralGbPerHour: 0.01,
+      defaultPodRequests: {
+        "write-branch": { cpu_millis: 4000, mem_bytes: 8589934592, ephemeral_bytes: 8589934592 },
+        default: { cpu_millis: 1000, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+      },
+    },
+  };
+  c.COST_TEST_RATES = rates;
+  const stamped = { cpu_millis: 2000, mem_bytes: 4294967296, ephemeral_bytes: 8589934592 };
+  const nowMs = Date.parse("2025-01-01T02:00:00Z");
+  const r = JSON.parse(vm.runInContext(`JSON.stringify({
+    // Exact stamp × settled active_sec (1h): 2×$0.05 + 4×$0.005 + 8×$0.01 = $0.20.
+    stampedActive: estimateSessionCost({ pod_requests: ${JSON.stringify(stamped)}, active_sec: 3600, status: "closed" }, COST_TEST_RATES),
+    // Legacy closed session without active_sec: ended_at − started_at span.
+    legacyClosed: estimateSessionCost({ pod_requests: ${JSON.stringify(stamped)}, started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T01:00:00Z", status: "closed" }, COST_TEST_RATES),
+    // Running session: open interval from resumed_at counts on top of active_sec.
+    running: estimateSessionCost({ pod_requests: ${JSON.stringify(stamped)}, active_sec: 1800, running: true, resumed_at: "2025-01-01T01:30:00Z" }, COST_TEST_RATES, ${nowMs}),
+    // Fallbacks: kind row → reserved "default" row → size preset.
+    kindRow: estimateSessionCost({ session_kind: "write-branch", active_sec: 3600 }, COST_TEST_RATES),
+    defaultRow: estimateSessionCost({ session_kind: "review", active_sec: 3600 }, COST_TEST_RATES),
+    sizePreset: estimateSessionCost({ session_kind: "write-branch", size: "medium", active_sec: 3600 }, { models: {}, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } }),
+    // Utilization detail: usage vs the reservation the $ is priced on.
+    util: estimateSessionCost({ pod_requests: ${JSON.stringify(stamped)}, active_sec: 3600, resource_summary: { cpu_sec: 900, peak_mem_bytes: 1073741824 } }, COST_TEST_RATES),
+    utilTitle: costUtilTitle(estimateSessionCost({ pod_requests: ${JSON.stringify(stamped)}, active_sec: 3600, resource_summary: { cpu_sec: 900, peak_mem_bytes: 1073741824 } }, COST_TEST_RATES)),
+    noUtil: estimateSessionCost({ tokens: { input: 1 } }, COST_TEST_RATES),
+  })`, c));
+  const near = (a, b) => Math.abs(a - b) < 1e-9;
+  assert.ok(near(r.stampedActive.compute, 0.2), `stamp × active_sec prices $0.20, got ${r.stampedActive.compute}`);
+  assert.ok(near(r.legacyClosed.compute, 0.2), "legacy closed falls back to ended_at − started_at, got " + r.legacyClosed.compute);
+  assert.ok(near(r.running.compute, 0.2), "running adds the open interval (30m + 30m), got " + r.running.compute);
+  assert.ok(near(r.kindRow.compute, 4 * 0.05 + 8 * 0.005 + 8 * 0.01), "write-branch kind row prices, got " + r.kindRow.compute);
+  assert.ok(near(r.defaultRow.compute, 1 * 0.05 + 2 * 0.005 + 4 * 0.01), "reserved default row prices, got " + r.defaultRow.compute);
+  // No defaultPodRequests map at all → size preset (medium: 2 cores / 4GiB /
+  // 8GiB): 2×0.05 + 4×0.005 + 8×0 = $0.12.
+  assert.ok(near(r.sizePreset.compute, 0.12), "size-preset fallback prices medium, got " + r.sizePreset.compute);
+  assert.ok(r.util && near(r.util.util.cpuUsedSec, 900) && near(r.util.util.cpuReservedSec, 7200), "utilization detail carries usage vs reservation");
+  assert.ok(String(r.utilTitle).includes("CPU util 13%"), `utilization tooltip renders, got: ${r.utilTitle}`);
+  assert.equal(r.noUtil.util, null, "no lifetime/telemetry → no utilization detail");
+});
+
+test("size-preset fallback maps bare java17/java21 toolchains to medium (issue #922 review)", async () => {
+  const env = makeEnv();
+  vm.runInContext(readUI("app.js"), env.context, { filename: "app.js" });
+  const c = env.context;
+  const bareRates = { models: {}, compute: { cpuPerHour: 0.05, gbPerHour: 0.005 } };
+  const r = JSON.parse(vm.runInContext(`JSON.stringify([
+    sizePresetPodRequests({ toolchain: "java17", session_kind: "write-branch" }),
+    sizePresetPodRequests({ toolchain: "java21", session_kind: "write-branch" }),
+    sizePresetPodRequests({ toolchain: "python", session_kind: "write-branch" }),
+    sizePresetPodRequests({ toolchain: "", session_kind: "write-branch" }),
+  ])`, c));
+  assert.equal(r[0].cpu_millis, 2000, "bare java17 (NormalizeToolchain → medium) prices 2 cores, got " + r[0].cpu_millis);
+  assert.equal(r[1].cpu_millis, 2000, "bare java21 (NormalizeToolchain → medium) prices 2 cores, got " + r[1].cpu_millis);
+  assert.equal(r[2].cpu_millis, 1000, "python falls back to small, got " + r[2].cpu_millis);
+  assert.equal(r[3].cpu_millis, 1000, "no toolchain falls back to small, got " + r[3].cpu_millis);
 });
 
 test("factory board omits the cost chip for telemetry-less cards (issue #878 review)", async () => {
@@ -15678,9 +15746,9 @@ test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-ra
   assert.ok(env.calls.some((c) => c.url === "/api/settings/cost-rates"), "GET /api/settings/cost-rates fired");
   assert.ok(settingsTexts(view).includes("last updated by alice"), "provenance line renders");
 
-  // Admins get numeric inputs: 4 token-rate fields + 2 compute fields.
+  // Admins get numeric inputs: 4 token-rate fields + 3 compute fields.
   const inputs = settingsByClass(view, "settings-cost-num");
-  assert.equal(inputs.length, 6, "4 token-rate fields + 2 compute fields for the one model");
+  assert.equal(inputs.length, 7, "4 token-rate fields + 3 compute fields for the one model");
 
   // Edit the output rate, then Save PUTs { models, compute }.
   inputs[1].value = "20"; // fields order: input, output, cacheRead, cacheWrite
@@ -15700,6 +15768,8 @@ test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-ra
   assert.equal(puts[0].models.default.output, 20, "edited output rate rides along");
   assert.equal(puts[0].compute.cpuPerHour, 0.05, "untouched compute rate preserved");
   assert.equal(puts[0].compute.gbPerHour, 0.005);
+  assert.equal(puts[0].compute.ephemeralGbPerHour, 0, "missing ephemeral rate defaults to 0");
+  assert.deepEqual(puts[0].compute.defaultPodRequests, {}, "empty pod-request fallback map serializes empty");
 
   // Reset re-submits the server-provided defaults.
   const reset = settingsButton(view, "Reset to defaults");
@@ -15708,6 +15778,171 @@ test("#settings cost rates card: admins edit rates and PUT /api/settings/cost-ra
   await waitFor(() => puts.length === 2, { what: "reset PUT" });
   assert.equal(puts[1].models.default.output, 2, "reset restores default output rate");
   assert.equal(puts[1].compute.cpuPerHour, 0.1, "reset restores default compute rate");
+  assert.equal(puts[1].compute.ephemeralGbPerHour, 0, "reset restores the default ephemeral rate");
+});
+
+test("#settings cost rates card: edits the ephemeral rate and per-kind pod-request rows (issue #914)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+      compute: {
+        cpuPerHour: 0.05, gbPerHour: 0.005, ephemeralGbPerHour: 0.02,
+        defaultPodRequests: {
+          default: { cpu_millis: 1000, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+        },
+      },
+    },
+    defaults: { models: {}, compute: { cpuPerHour: 0.1, gbPerHour: 0.01 } },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  // The pod-request fallback table renders one row per kind (the reserved
+  // "default" row here), editable in CPU cores / Mem GiB / Ephem GiB. It is
+  // located by its own column header (the Users card also carries a
+  // settings-users-table).
+  const tables = settingsByClass(view, "settings-users-table");
+  const podTable = tables.find((t) => settingsTexts(t).includes("CPU cores"));
+  assert.ok(podTable, `pod-request fallback table renders, tables=${tables.length}`);
+  assert.ok(settingsTexts(podTable).includes("default"), "the reserved default row renders");
+  const podInputs = settingsByClass(podTable, "settings-cost-num");
+  assert.equal(podInputs.length, 3, "3 request fields (cores, mem GiB, ephem GiB) for the one kind row");
+  assert.equal(podInputs[0].value, "1", "cpu_millis 1000 renders as 1 core");
+  assert.equal(podInputs[1].value, "2", "mem_bytes 2Gi renders as 2 GiB");
+
+  // Bump the ephemeral rate + the kind row's CPU, then Save PUTs the
+  // reservation fields nested under compute.defaultPodRequests.
+  const ephemeral = settingsByClass(view, "settings-cost-num")[6];
+  assert.equal(ephemeral.value, "0.02", "stored ephemeral rate renders");
+  ephemeral.value = "0.04";
+  ephemeral.oninput();
+  podInputs[0].value = "2";
+  podInputs[0].oninput();
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  settingsButton(view, "Save rates").click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.equal(puts[0].compute.ephemeralGbPerHour, 0.04, "edited ephemeral rate rides along");
+  assert.equal(puts[0].compute.defaultPodRequests.default.cpu_millis, 2000, "edited kind row serializes as cpu_millis");
+  assert.equal(puts[0].compute.defaultPodRequests.default.mem_bytes, 2147483648, "untouched fields preserved");
+});
+
+test("#settings cost rates card: fractional CPU cores serialize to integer millicores (issue #922 review)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15 } },
+      compute: {
+        cpuPerHour: 0.05, gbPerHour: 0.005,
+        defaultPodRequests: {
+          default: { cpu_millis: 2010, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+        },
+      },
+    },
+    defaults: { models: {}, compute: {} },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  const tables = settingsByClass(view, "settings-users-table");
+  const podTable = tables.find((t) => settingsTexts(t).includes("CPU cores"));
+  assert.ok(podTable, "pod-request fallback table renders");
+  const podInputs = settingsByClass(podTable, "settings-cost-num");
+  assert.equal(podInputs[0].value, "2.01", "cpu_millis 2010 renders as 2.01 cores");
+  // Fractional-core inputs (e.g. 2.01) must round to the nearest integer
+  // millicore before PUT; a fractional cpu_millis literal is rejected by the
+  // hub's int64 decoder with a misleading 400 "invalid JSON body".
+  podInputs[0].value = "2.01";
+  podInputs[0].oninput();
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(opts.body);
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  settingsButton(view, "Save rates").click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.ok(!/cpu_millis":\d+\.\d/.test(puts[0]), "cpu_millis serializes without a fractional literal");
+  const body = JSON.parse(puts[0]);
+  assert.equal(body.compute.defaultPodRequests.default.cpu_millis, 2010, "2.01 cores rounds to 2010 millicores");
+  assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.cpu_millis), "cpu_millis is an integer");
+});
+
+test("#settings cost rates card: fractional GiB inputs serialize to integer bytes (issue #922 review)", async () => {
+  const rates = {
+    success: true,
+    cost_rates: {
+      models: { default: { input: 3, output: 15 } },
+      compute: {
+        cpuPerHour: 0.05, gbPerHour: 0.005,
+        defaultPodRequests: {
+          default: { cpu_millis: 1000, mem_bytes: 2147483648, ephemeral_bytes: 4294967296 },
+        },
+      },
+    },
+    defaults: { models: {}, compute: {} },
+    updated_by: "alice",
+    is_default: false,
+  };
+  const env = await bootApp({
+    hash: "#settings",
+    meResponse: { user: "alice", role: "admin" },
+    adminUsersResponse: { success: true, users: [] },
+    costRatesResponse: rates,
+  });
+  const view = env.element("#settings-view");
+  await waitFor(() => settingsTexts(view).includes("Cost Estimation Rates"), { what: "cost rates card" });
+  const tables = settingsByClass(view, "settings-users-table");
+  const podTable = tables.find((t) => settingsTexts(t).includes("Mem GiB"));
+  assert.ok(podTable, "pod-request fallback table renders");
+  const podInputs = settingsByClass(podTable, "settings-cost-num");
+  // Non-power-of-two GiB inputs (e.g. 2.1) must round to the nearest integer
+  // byte before PUT; a fractional mem_bytes/ephemeral_bytes literal is
+  // rejected by the hub's int64 decoder with a misleading 400.
+  podInputs[1].value = "2.1";
+  podInputs[1].oninput();
+  podInputs[2].value = "0.1";
+  podInputs[2].oninput();
+  const puts = [];
+  env.context.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings/cost-rates" && (opts.method || "GET") === "PUT") {
+      puts.push(opts.body);
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  settingsButton(view, "Save rates").click();
+  await waitFor(() => puts.length === 1, { what: "PUT cost rates" });
+  assert.ok(!/"mem_bytes":\d+\.\d/.test(puts[0]), "mem_bytes serializes without a fractional literal");
+  assert.ok(!/"ephemeral_bytes":\d+\.\d/.test(puts[0]), "ephemeral_bytes serializes without a fractional literal");
+  const body = JSON.parse(puts[0]);
+  assert.equal(body.compute.defaultPodRequests.default.mem_bytes, Math.round(2.1 * 1073741824), "2.1 GiB rounds to nearest byte");
+  assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.mem_bytes), "mem_bytes is an integer");
+  assert.equal(body.compute.defaultPodRequests.default.ephemeral_bytes, Math.round(0.1 * 1073741824), "0.1 GiB rounds to nearest byte");
+  assert.ok(Number.isInteger(body.compute.defaultPodRequests.default.ephemeral_bytes), "ephemeral_bytes is an integer");
 });
 
 test("#settings cost rates card: read-only for non-admins", async () => {
