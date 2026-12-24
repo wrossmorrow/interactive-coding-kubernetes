@@ -128,15 +128,20 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			// so the merge below cannot race a concurrent hub write.
 			_, err = s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 				if existing != nil {
+					// The daemon's raw pre-merge status is what reports the
+					// daemon-driven transition out of running: gate on it, not
+					// the post-merge status, because mergeHubMetadata preserves
+					// needs-attention across an idle-pause flush — gating on
+					// the merged status would strand the interval open forever
+					// (the daemon is gone after the idle pause, and
+					// ReconcileActiveSandboxes only sweeps active sessions).
+					rawStatus := incoming.Status
 					mergeHubMetadata(&incoming, existing, s.enforceAuthz)
 					// Daemon-driven transition out of running (idle pause or
 					// daemon close) settles the open pod-running interval
-					// (issue #913). Only the post-merge terminal status
-					// counts: daemon-driven paused/closed transitions win
-					// the merge, while preserved starting/needs-attention
-					// keeps the interval open. Idempotent: settleActiveInterval
-					// no-ops once ResumedAt is cleared.
-					if incoming.Status == sessions.StatusPaused || incoming.Status == sessions.StatusClosed {
+					// (issue #913). Idempotent: settleActiveInterval no-ops
+					// once ResumedAt is cleared.
+					if rawStatus == sessions.StatusPaused || rawStatus == sessions.StatusClosed {
 						settleActiveInterval(&incoming, time.Now())
 					}
 				} else {

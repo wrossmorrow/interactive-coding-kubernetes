@@ -1950,6 +1950,17 @@ func (s *Server) ReconcileStartingSessions(minAge time.Duration) {
 						existing.ResumedAt = time.Now().UTC().Format(time.RFC3339)
 					}
 				}
+				// Issue #913 review: this path leaves "starting" without
+				// re-running provisionSession's settle (which owns the
+				// PodRequests stamp), so stamp the requests here from the
+				// stored record's spec inputs — otherwise a session recovered
+				// from a hub restart mid-provision carries no reservation-cost
+				// data until a later pause/rejoin cycle.
+				if existing.PodRequests == nil {
+					if pr := s.podRequestsFor(s.recoverySpec(existing)); pr != nil {
+						existing.PodRequests = pr
+					}
+				}
 			} else {
 				existing.Status = sessions.StatusPaused
 				existing.Error = "hub restarted while the session was provisioning; sandbox not running"

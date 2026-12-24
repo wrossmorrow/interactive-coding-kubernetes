@@ -234,6 +234,35 @@ func putDaemonMeta(t *testing.T, url, id string, meta sessions.Metadata, tok str
 	}
 }
 
+// postArchiveMeta POSTs an archive-update payload (terminal or active) to
+// /internal/archive with the sink token.
+func postArchiveMeta(t *testing.T, url, metaJSON string) {
+	t.Helper()
+	var form bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	part, err := mw.CreateFormFile("metadata", "metadata.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte(metaJSON)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, url+"/internal/archive", &form)
+	req.Header.Set("Authorization", "Bearer sink-tok")
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("archive status = %d", resp.StatusCode)
+	}
+}
+
 // TestPodRequestsAndActiveIntervalLifecycle exercises the full hub-side
 // costing flow over the HTTP surface: spawn stamps PodRequests + ResumedAt,
 // daemon flushes preserve them, pause settles the interval, rejoin re-opens
@@ -450,29 +479,7 @@ func TestArchiveDerivesActiveSecForAutomatedSessions(t *testing.T) {
 
 	postArchive := func(t *testing.T, sessionID, kind, metaJSON string) {
 		t.Helper()
-		var form bytes.Buffer
-		mw := multipart.NewWriter(&form)
-		part, err := mw.CreateFormFile("metadata", "metadata.json")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := part.Write([]byte(metaJSON)); err != nil {
-			t.Fatal(err)
-		}
-		if err := mw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/archive", &form)
-		req.Header.Set("Authorization", "Bearer sink-tok")
-		req.Header.Set("Content-Type", mw.FormDataContentType())
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("archive status = %d", resp.StatusCode)
-		}
+		postArchiveMeta(t, ts.URL, metaJSON)
 	}
 
 	// Automated session with a 1h span and explicit pod_requests.
@@ -500,5 +507,147 @@ func TestArchiveDerivesActiveSecForAutomatedSessions(t *testing.T) {
 	m = getSessionMeta(t, ts.URL, "sess-planner-913")
 	if m.ActiveSec != 0 {
 		t.Fatalf("ActiveSec = %v, want 0 (derivation is automated-only)", m.ActiveSec)
+	}
+}
+
+// TestRearchiveTerminalUpdateClosesOpenInterval verifies the terminal archive
+// path never persists a dangling open interval: an automated record with a
+// hub-stamped ResumedAt (provisionSession stamps it for every spawned
+// session) re-archived terminally drops the interval instead of restoring it
+// (the derivation already covers the full span), and a non-automated record
+// settles the preserved interval at EndedAt on top of the ledger.
+func TestRearchiveTerminalUpdateClosesOpenInterval(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{Store: store, Catalog: piconfig.DefaultCatalog(), ArchiveSinkToken: "sink-tok"})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	t.Run("automated drops the preserved interval", func(t *testing.T) {
+		seedMeta(t, store, sessions.Metadata{
+			SessionID:   "sess-arc-open-auto",
+			SessionKind: sessions.KindReview,
+			Status:      sessions.StatusActive,
+			StartedAt:   "2026-01-01T00:00:00Z",
+			ResumedAt:   "2026-01-01T00:10:00Z",
+		})
+		postArchiveMeta(t, ts.URL, `{"session_id":"sess-arc-open-auto","session_kind":"review","session_name":"arc","started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T01:00:00Z","end_reason":"closed"}`)
+		m := getSessionMeta(t, ts.URL, "sess-arc-open-auto")
+		if m.Status != sessions.StatusClosed {
+			t.Fatalf("status = %q, want closed", m.Status)
+		}
+		if m.ResumedAt != "" {
+			t.Fatalf("ResumedAt = %q, want cleared (no dangling interval on a closed record)", m.ResumedAt)
+		}
+		if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+			t.Fatalf("ActiveSec = %v, want ~3600 (derived span), not the span plus the open interval", m.ActiveSec)
+		}
+	})
+
+	t.Run("non-automated settles the preserved interval at EndedAt", func(t *testing.T) {
+		seedMeta(t, store, sessions.Metadata{
+			SessionID:   "sess-arc-open-na",
+			SessionKind: sessions.KindInteractive,
+			Status:      sessions.StatusActive,
+			StartedAt:   "2026-01-01T00:00:00Z",
+			ResumedAt:   "2026-01-01T00:30:00Z",
+			ActiveSec:   100,
+		})
+		postArchiveMeta(t, ts.URL, `{"session_id":"sess-arc-open-na","session_kind":"interactive","session_name":"na","started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T01:00:00Z","end_reason":"closed"}`)
+		m := getSessionMeta(t, ts.URL, "sess-arc-open-na")
+		if m.ResumedAt != "" {
+			t.Fatalf("ResumedAt = %q, want cleared", m.ResumedAt)
+		}
+		if m.ActiveSec < 1899 || m.ActiveSec > 1901 {
+			t.Fatalf("ActiveSec = %v, want ~1900 (100 ledger + the 00:30..01:00 interval)", m.ActiveSec)
+		}
+	})
+}
+
+// TestNeedsAttentionIdlePauseFlushSettlesInterval verifies the ingest settle
+// gates on the daemon's raw pre-merge status: a needs-attention session whose
+// daemon idle-pauses (mergeHubMetadata preserves needs-attention across the
+// flush) still settles the open pod interval — otherwise nothing would ever
+// close it (the daemon is gone and ReconcileActiveSandboxes only sweeps
+// active sessions).
+func TestNeedsAttentionIdlePauseFlushSettlesInterval(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-na-idle",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusNeedsAttention,
+		StartedAt:   time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:   time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	putDaemonMeta(t, ts.URL, "sess-na-idle", sessions.Metadata{
+		SessionID: "sess-na-idle", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+	}, srv.tokens.Issue("sess-na-idle"))
+
+	m := getSessionMeta(t, ts.URL, "sess-na-idle")
+	if m.Status != sessions.StatusNeedsAttention {
+		t.Fatalf("status = %q, want needs-attention preserved across the flush", m.Status)
+	}
+	if m.ResumedAt != "" {
+		t.Fatalf("ResumedAt = %q, want cleared by the raw paused flush", m.ResumedAt)
+	}
+	if m.ActiveSec < 3599 || m.ActiveSec > 3601 {
+		t.Fatalf("ActiveSec = %v, want ~3600 (the hour before the idle-pause flush)", m.ActiveSec)
+	}
+}
+
+// TestReconcileStartingSurvivorStampsPodRequests verifies the pod-survived
+// recovery branch of ReconcileStartingSessions re-stamps PodRequests: a
+// session recovered from a hub restart mid-provision would otherwise stay
+// Active with no reservation-cost data until a later pause/rejoin cycle.
+func TestReconcileStartingSurvivorStampsPodRequests(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+
+	old := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-rec-913",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusStarting,
+		StartedAt:   old,
+		UpdatedAt:   old,
+		Toolchain:   "golang",
+		Size:        "small",
+	})
+	if _, err := sp.Spawn(context.Background(), SpawnSpec{SessionID: "sess-rec-913"}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.ReconcileStartingSessions(0)
+
+	m, err := srv.state.Get(context.Background(), "sess-rec-913")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != sessions.StatusActive {
+		t.Fatalf("status = %q, want active", m.Status)
+	}
+	if m.ResumedAt != old {
+		t.Fatalf("ResumedAt = %q, want the back-filled StartedAt %q", m.ResumedAt, old)
+	}
+	if m.PodRequests == nil || m.PodRequests.CPUMillis != 1550 {
+		t.Fatalf("PodRequests = %+v, want the spawner-reported stamp", m.PodRequests)
 	}
 }

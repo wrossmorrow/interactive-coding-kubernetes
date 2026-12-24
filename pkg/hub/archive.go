@@ -427,8 +427,27 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 			if meta.ActiveSec == 0 {
 				meta.ActiveSec = existing.ActiveSec
 			}
-			if meta.ResumedAt == "" {
-				meta.ResumedAt = existing.ResumedAt
+			if isActiveUpdate {
+				if meta.ResumedAt == "" {
+					meta.ResumedAt = existing.ResumedAt
+				}
+			} else {
+				// Terminal record: the ResumedAt contract requires the open
+				// pod interval to close on pause/close, so the preserved
+				// interval must not dangle on it. Automated updates already
+				// derived the full StartedAt..EndedAt span into ActiveSec
+				// above, so the preserved interval is simply dropped; for
+				// other kinds (no derivation ran) it is settled at EndedAt
+				// first. In both cases a later settle (e.g. handleCloseSession
+				// 's finalize branch, which has no already-closed guard) must
+				// not accrue (now - ResumedAt) on top of a closed record.
+				if !kind.IsAutomated() && existing.ResumedAt != "" {
+					meta.ResumedAt = existing.ResumedAt
+					if en, eerr := time.Parse(time.RFC3339, endedAt); eerr == nil {
+						settleActiveInterval(meta, en)
+					}
+				}
+				meta.ResumedAt = ""
 			}
 		}
 		// Hub-owned planner draft-submission ledger (issue #594): written solely
