@@ -3243,13 +3243,16 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 	pr := s.podRequestsFor(forkSpec)
 	updated, uerr := s.state.Update(context.WithoutCancel(ctx), newID, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
-			return nil, fmt.Errorf("fork metadata record not found")
+			// Deleted mid-spawn: typed as forkError so the caller can tell a
+			// terminal abort apart from a transient store failure.
+			return nil, &forkError{status: http.StatusNotFound, msg: "fork session record not found"}
 		}
 		if existing.Status == sessions.StatusClosed {
 			// The fork closed mid-spawn: keep the closed terminal state
-			// (EndedAt/EndReason) instead of resurrecting it. The close path
-			// owns stopping the pod, so no orphan-stop is needed here.
-			return nil, fmt.Errorf("fork session was closed during spawn")
+			// (EndedAt/EndReason) instead of resurrecting it. With no live
+			// row to serve, the just-spawned pod would be orphaned — the
+			// caller's forkError branch stops it.
+			return nil, &forkError{status: http.StatusConflict, msg: "fork session was closed during spawn"}
 		}
 		existing.ResumedAt = stamp
 		existing.UpdatedAt = stamp
@@ -3259,8 +3262,28 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		return existing, nil
 	})
 	if uerr != nil {
+		var fe *forkError
+		if errors.As(uerr, &fe) {
+			// Terminal mid-spawn close/delete (e.g. handleCloseSession's
+			// no-endpoint finalize branch): the just-spawned pod has no live
+			// metadata row to serve, so don't leave it running orphaned
+			// (mirroring rejoinSession/commitRejoinActive). Detach from the
+			// request context so a canceled client request can't leave the
+			// sandbox running, and revoke the session token.
+			if serr := s.spawner.Stop(context.WithoutCancel(ctx), newID); serr != nil {
+				log.Printf("fork %s: orphan stop after aborted spawn failed: %v", newID, serr)
+			}
+			s.tokens.Revoke(newID)
+			return nil, &forkError{status: fe.status, msg: fe.msg}
+		}
+		// Transient store failure: the pod is healthy — leave it running —
+		// but never broadcast the stale pre-spawn snapshot. Reload best-
+		// effort so SSE subscribers still track the stored record.
 		log.Printf("fork %s: failed to stamp active interval: %v", newID, uerr)
-		s.broadcastSessionUpdate(meta)
+		if fresh, rerr := s.loadMetadata(context.WithoutCancel(ctx), newID); rerr == nil {
+			s.broadcastSessionUpdate(fresh)
+			return fresh, nil
+		}
 		return meta, nil
 	}
 	s.broadcastSessionUpdate(updated)
