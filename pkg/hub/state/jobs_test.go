@@ -41,7 +41,7 @@ func TestJobJSONRoundTrip(t *testing.T) {
 		ExternalRef: &JobExternalRef{
 			Provider: "github_actions", RunID: "42", Attempt: 2,
 			Workflow: "ci.yml", URL: "https://example.invalid/run/42",
-			HeadSHA: "abc123", TreeSHA: "tree456",
+			HeadSHA: "abc123", TreeSHA: "tree456", Ref: "v1.2.3",
 		},
 		CreatedAt: time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC),
 		StartedAt: &started,
@@ -62,6 +62,7 @@ func TestJobJSONRoundTrip(t *testing.T) {
 		`"run_id":"42"`,
 		`"head_sha":"abc123"`,
 		`"tree_sha":"tree456"`,
+		`"ref":"v1.2.3"`,
 		`"started_at"`,
 		`"ended_at"`,
 		`"created_at"`,
@@ -322,7 +323,7 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		// the job it returns is inserted.
 		job := itestJob(JobKindSolve, JobStatusQueued)
 		job.Error = "webhook delivery failure"
-		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1}
+		job.ExternalRef = &JobExternalRef{Provider: "github_actions", RunID: runID, Attempt: 1, Ref: "v1.2.3"}
 		first, err := st.UpsertByExternalRef(ctx, job, func(existing, incoming *Job) (*Job, error) {
 			if existing != nil {
 				t.Fatalf("create-path merge must see nil existing, got %+v", existing)
@@ -334,6 +335,10 @@ func TestJobStoreUpsertByExternalRefParity(t *testing.T) {
 		}
 		if first.Error != job.Error {
 			t.Fatalf("upsert insert dropped error: %q, want %q", first.Error, job.Error)
+		}
+		// Issue #926: the dispatch/trigger ref survives the store round-trip.
+		if first.ExternalRef == nil || first.ExternalRef.Ref != "v1.2.3" {
+			t.Fatalf("upsert round-trip dropped ref: %+v", first.ExternalRef)
 		}
 		if _, err := uuid.Parse(first.ID); err != nil {
 			t.Fatalf("assigned id %q is not a UUID: %v", first.ID, err)

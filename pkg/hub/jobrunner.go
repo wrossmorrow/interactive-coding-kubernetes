@@ -160,8 +160,11 @@ func (r *GitHubActionsRunner) dispatchWorkflow(ctx context.Context, spec JobSpec
 			Workflow: spec.Workflow,
 			URL:      spec.URL,
 			HeadSHA:  spec.HeadSHA,
-			// Ref carries the dispatched git ref on the queued placeholder
-			// (the webhook's later deliveries merge their own ref into it).
+			// Issue #926: the dispatch ref rides on the ledger row — this row
+			// never gets a RunID (GitHub answers 204), and the queued row and
+			// the later webhook row are different natural keys, so Ref is the
+			// only place the dispatched ref/tag is recorded. The webhook's
+			// later deliveries merge their own ref into it (fill-if-empty).
 			Ref: strings.TrimSpace(spec.Ref),
 		},
 	}

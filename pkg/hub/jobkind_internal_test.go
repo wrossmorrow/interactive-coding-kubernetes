@@ -96,6 +96,18 @@ func TestClassifyWorkflowKindOnTagRelease(t *testing.T) {
 		{".github/workflows/chart.yml", "", "push", "v", "", false},
 		// Other triggers are never release context (head ref irrelevant).
 		{".github/workflows/containers.yml", "", "schedule", "v1.0.0", "", false},
+		// workflow_dispatch: release context only on a version-style ref
+		// (issue #926) — a third way a release gets cut, never guessed
+		// from timing or the workflow name.
+		{".github/workflows/containers.yml", "", "workflow_dispatch", "v1.2.3", state.JobKindRelease, true},
+		{".github/workflows/containers.yml", "", "workflow_dispatch", "main", "", false},
+		{".github/workflows/containers.yml", "", "workflow_dispatch", "", "", false},
+		{".github/workflows/containers.yml", "", "workflow_dispatch", "release-v1", "", false},
+		// Housekeeping stays vetoed in dispatch context too.
+		{".github/workflows/agent-sync-prs.yml", "", "workflow_dispatch", "v1.0.0", "", false},
+		// A release-rule workflow resolves through the ordinary rule
+		// regardless of dispatch context.
+		{".github/workflows/release.yml", "", "workflow_dispatch", "main", state.JobKindRelease, true},
 		// Existing release-rule workflows are unchanged.
 		{".github/workflows/release-notes.yml", "", "release", "v1.0.0", state.JobKindRelease, true},
 		{".github/workflows/release.yml", "", "push", "v1.0.0", state.JobKindRelease, true},
