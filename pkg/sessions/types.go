@@ -220,6 +220,14 @@ type Metadata struct {
 	// rejoin (paused → active), and cleared when the pod stops on
 	// pause/close. Hub-owned across daemon flushes.
 	ResumedAt string `json:"resumed_at,omitempty"`
+	// PodGeneration is the monotonic sandbox-generation counter of the pod
+	// whose lifecycle the record reflects (issue #923): stamped by the hub
+	// (1 at create/fork, incremented on every rejoin respawn), echoed back
+	// by pi-sessiond on every flush, and used by ingest to ignore
+	// stale-generation flushes from a dead pod generation. Hub-owned across
+	// daemon flushes; 0 means legacy/unknown (pre-issue-#923 rows), which
+	// preserves the pre-generation merge behavior.
+	PodGeneration int64 `json:"pod_generation,omitempty"`
 	// MetricSamplesFolded is the number of leading samples in the caller's
 	// stable, in-order sample history that have already been folded into
 	// ResourceSummary. Persisted across flushes and hydrate so that a

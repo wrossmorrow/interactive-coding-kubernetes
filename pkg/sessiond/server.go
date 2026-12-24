@@ -58,9 +58,14 @@ type Config struct {
 	Toolchain   string
 	AuthToken   string
 	BuildSHA    string
-	Store       sessions.Store
-	Uploader    *sessions.Uploader
-	OnShutdown  func()
+	// PodGeneration is the hub-stamped sandbox generation the daemon was
+	// spawned with (SESSION_POD_GENERATION, issue #923). It rides every
+	// metadata flush back to the hub so ingest can ignore flushes from a
+	// dead pod generation. 0 = unset/legacy.
+	PodGeneration int64
+	Store         sessions.Store
+	Uploader      *sessions.Uploader
+	OnShutdown    func()
 	// Metrics is the optional resource metrics collector. When set,
 	// GET /api/metrics returns the ring-buffer snapshot under the auth
 	// middleware. Nil disables the route entirely.
@@ -150,14 +155,15 @@ func (s *Server) SessionRef(ctx context.Context) (*sessions.Ref, error) {
 		id = sessions.SessionIDFromFile(path)
 	}
 	ref := &sessions.Ref{
-		SessionID:   id,
-		SessionKind: s.cfg.SessionKind,
-		Path:        path,
-		State:       state,
-		Stats:       stats,
-		Git:         workspace.Inspect(ctx, s.cfg.WorkDir),
-		Toolchain:   s.cfg.Toolchain,
-		ClientHost:  clientHost(),
+		SessionID:     id,
+		SessionKind:   s.cfg.SessionKind,
+		Path:          path,
+		State:         state,
+		Stats:         stats,
+		Git:           workspace.Inspect(ctx, s.cfg.WorkDir),
+		Toolchain:     s.cfg.Toolchain,
+		ClientHost:    clientHost(),
+		PodGeneration: s.cfg.PodGeneration,
 	}
 	s.syncMetricsHistory(ref)
 	return ref, nil

@@ -49,6 +49,11 @@ func main() {
 	// rewrite nor a distinct RPC token, so the pre-#407 SESSION_HUB_TOKEN
 	// fallback stays the RPC bearer there.
 	hubToken := strings.TrimSpace(os.Getenv("SESSION_HUB_TOKEN"))
+	// SESSION_POD_GENERATION (issue #923): the hub-stamped sandbox generation
+	// this daemon was spawned with. The daemon echoes it back on every
+	// metadata flush so the hub can ignore flushes that arrive late from a
+	// previous (dead) pod generation. Unset/0 = legacy, unchanged behavior.
+	podGeneration := int64(envIntOr("SESSION_POD_GENERATION", 0))
 	authToken := envOr("PI_SESSIOND_TOKEN", hubToken)
 	toolchain := os.Getenv("TOOLCHAIN")
 	flushInterval := time.Duration(envIntOr("PI_FLUSH_INTERVAL_SECONDS", 30)) * time.Second
@@ -280,17 +285,18 @@ func main() {
 	}
 
 	d := sessiond.NewServer(rpc, sessiond.Config{
-		SessionID:   sessionID,
-		SessionKind: sessionKind,
-		SessionFile: sessionFile,
-		WorkDir:     workDir,
-		Toolchain:   toolchain,
-		AuthToken:   authToken,
-		BuildSHA:    os.Getenv("PI_BUILD_SHA"),
-		Store:       store,
-		Uploader:    uploader,
-		OnShutdown:  triggerShutdown,
-		Metrics:     metrics,
+		SessionID:     sessionID,
+		SessionKind:   sessionKind,
+		SessionFile:   sessionFile,
+		WorkDir:       workDir,
+		Toolchain:     toolchain,
+		AuthToken:     authToken,
+		BuildSHA:      os.Getenv("PI_BUILD_SHA"),
+		PodGeneration: podGeneration,
+		Store:         store,
+		Uploader:      uploader,
+		OnShutdown:    triggerShutdown,
+		Metrics:       metrics,
 		// Turn-end signals (issue #554) ride the same hub ingest path and
 		// per-session daemon bearer (PI_SESSIOND_TOKEN, or the
 		// pre-#407 SESSION_HUB_TOKEN fallback in local/dev mode).

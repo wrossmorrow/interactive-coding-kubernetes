@@ -136,12 +136,29 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					// (the daemon is gone after the idle pause, and
 					// ReconcileActiveSandboxes only sweeps active sessions).
 					rawStatus := incoming.Status
+					// Issue #923: a flush from a dead pod generation (its
+					// echoed generation is older than the stored one — e.g.
+					// a late paused/closed upload that lands after a fast
+					// pause→rejoin stamped a fresh generation) describes a
+					// pod that is no longer the live one: accept its payload
+					// fields per the merge rules below, but skip the
+					// daemon-driven status transition and the interval settle
+					// so the new generation's open interval survives.
+					// Legacy rows (stored generation 0) keep the pre-generation
+					// behavior exactly.
+					staleGeneration := existing.PodGeneration > 0 && incoming.PodGeneration > 0 && incoming.PodGeneration < existing.PodGeneration
+					storedStatus := existing.Status
 					mergeHubMetadata(&incoming, existing, s.enforceAuthz)
-					// Daemon-driven transition out of running (idle pause or
-					// daemon close) settles the open pod-running interval
-					// (issue #913). Idempotent: settleActiveInterval no-ops
-					// once ResumedAt is cleared.
-					if rawStatus == sessions.StatusPaused || rawStatus == sessions.StatusClosed {
+					if staleGeneration {
+						// The dead pod's terminal status must not replace the
+						// live generation's status (mirror the starting /
+						// needs-attention guards in mergeHubMetadata).
+						incoming.Status = storedStatus
+					} else if rawStatus == sessions.StatusPaused || rawStatus == sessions.StatusClosed {
+						// Daemon-driven transition out of running (idle pause or
+						// daemon close) settles the open pod-running interval
+						// (issue #913). Idempotent: settleActiveInterval no-ops
+						// once ResumedAt is cleared.
 						settleActiveInterval(&incoming, time.Now())
 					}
 				} else {
@@ -162,6 +179,10 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 					incoming.PodRequests = nil
 					incoming.ActiveSec = 0
 					incoming.ResumedAt = ""
+					// Same invariant for the pod generation (issue #923): only
+					// the hub's spawn/rejoin stamp owns it; a first flush must
+					// not seed a daemon-supplied generation.
+					incoming.PodGeneration = 0
 				}
 				return &incoming, nil
 			})
@@ -371,6 +392,11 @@ func mergeHubMetadata(incoming, existing *sessions.Metadata, pinRepo bool) {
 	incoming.PodRequests = existing.PodRequests
 	incoming.ActiveSec = existing.ActiveSec
 	incoming.ResumedAt = existing.ResumedAt
+	// Hub-owned pod generation (issue #923): the daemon only echoes the
+	// generation it was spawned with, so the stored value stays authoritative
+	// across flushes (a stale echo must not regress it, and a legacy 0 echo
+	// must not wipe it).
+	incoming.PodGeneration = existing.PodGeneration
 }
 
 // settleActiveInterval closes the current pod-running interval on meta

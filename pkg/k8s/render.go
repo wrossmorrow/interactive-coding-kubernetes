@@ -1027,6 +1027,17 @@ func BuildSandboxPod(cfg PodConfig, spec hub.SpawnSpec) *corev1.Pod {
 		corev1.EnvVar{Name: "PI_IDLE_PAUSE_SECONDS", Value: fmt.Sprintf("%d", cfg.IdlePauseSeconds)},
 		corev1.EnvVar{Name: "PI_FLUSH_INTERVAL_SECONDS", Value: fmt.Sprintf("%d", cfg.FlushIntervalSeconds)},
 	)
+	// Issue #923: hand the sandbox its hub-assigned pod generation so
+	// pi-sessiond echoes it back on metadata flushes and ingest can ignore
+	// flushes from a dead pod generation. Unset/legacy specs (0) inject
+	// nothing and keep the pre-generation behavior (parity with
+	// LocalSpawner).
+	if spec.PodGeneration > 0 {
+		agentEnv = append(agentEnv, corev1.EnvVar{
+			Name:  "SESSION_POD_GENERATION",
+			Value: fmt.Sprintf("%d", spec.PodGeneration),
+		})
+	}
 	// EGR-14a (issue #407): SESSION_HUB_TOKEN rides the /session-sink hop's
 	// SDS file, not this env. The daemon's RPC bearer becomes the separate
 	// per-session rpc-token instead (the upload token never authenticates
