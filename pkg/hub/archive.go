@@ -419,8 +419,13 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// Issue #913: the pod requests and active-lifetime ledger are
 		// hub-owned across archive updates (mirror mergeHubMetadata): the
 		// archive payload never carries ActiveSec/ResumedAt, and a re-archive
-		// omitting pod_requests must not wipe the stamped requests.
+		// omitting pod_requests must not wipe the stamped requests. Same
+		// invariant for PodGeneration (issue #923): the archive payload never
+		// carries it, so an archive update must not reset the hub-stamped
+		// generation to 0 — a dropped stamp would neuter the stale-generation
+		// flush guard in handleInternalPutObject for the record.
 		if existing != nil {
+			meta.PodGeneration = existing.PodGeneration
 			if meta.PodRequests == nil {
 				meta.PodRequests = existing.PodRequests
 			}

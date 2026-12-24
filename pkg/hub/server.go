@@ -1708,6 +1708,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		StartedAt:              now,
 		UpdatedAt:              now,
 		Running:                false,
+		// Issue #923: first pod of a fresh session is generation 1; the same
+		// value rides the spawn spec into the sandbox env so daemon flushes
+		// can be matched against the live generation.
+		PodGeneration: InitialPodGeneration,
 	}
 	if req.ThinkingLevel != "" {
 		meta.ModelConfig["thinkingLevel"] = req.ThinkingLevel
@@ -1745,6 +1749,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		AnalystToken:  analystTok,
 		McpToken:      mcpTok,
 		ThinkingLevel: req.ThinkingLevel,
+		PodGeneration: meta.PodGeneration,
 	}
 	// Provision in the background with a detached context: the create request
 	// answers 201 immediately, and a slow cold pull (or a client hanging up /
@@ -2342,6 +2347,9 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 		Provider:      provider,
 		Model:         modelID,
 		ThinkingLevel: thinkingLevel,
+		// Issue #923: a respawn (below) bumps the pod generation; the live-pod
+		// fast path keeps the stored generation (podGen=0 = no bump).
+		PodGeneration: meta.PodGeneration + 1,
 	}
 	if s.spawner.Running(id) {
 		if meta.Status != sessions.StatusPaused {
@@ -2351,7 +2359,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 			// flipping the in-memory snapshot, so concurrent metadata
 			// writes survive and a row closed under the lock is not
 			// resurrected.
-			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), false)
+			updated, cerr := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), false, 0)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -2386,8 +2394,28 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	spec.HubToken = tok
 	spec.AnalystToken = analystTok
 	spec.McpToken = mcpTok
-	if _, err := s.spawner.Spawn(ctx, spec); err != nil {
-		return nil, err
+	// Issue #923: only bump the pod generation when the spawn genuinely
+	// created a fresh pod. Spawners that can adopt an already-running pod
+	// (PodSpawner's cached-endpoint / live-pod preflight / concurrent-replacement
+	// paths, reachable when Running under-reported against a healthy pod —
+	// e.g. a transient Kubernetes API error) report that via
+	// spawnFreshnessReporter: the adopted pod still runs its original
+	// SESSION_POD_GENERATION env, so stamping N+1 here would permanently
+	// classify its flushes as stale. Spawners without the capability always
+	// create fresh (spawnedFresh stays true).
+	spawnedFresh := true
+	if rep, ok := s.spawner.(spawnFreshnessReporter); ok {
+		_, created, serr := rep.SpawnFresh(ctx, spec)
+		if serr != nil {
+			return nil, serr
+		}
+		spawnedFresh = created
+	} else if _, serr := s.spawner.Spawn(ctx, spec); serr != nil {
+		return nil, serr
+	}
+	podGen := int64(0)
+	if spawnedFresh {
+		podGen = spec.PodGeneration
 	}
 
 	// Re-sync the in-memory token to the shared token secret: when a
@@ -2402,7 +2430,7 @@ func (s *Server) rejoinSession(ctx context.Context, meta *sessions.Metadata) (*s
 	// bookkeeping) survive, and if the session closed mid-spawn the rejoin
 	// aborts — stopping the orphaned sandbox — instead of writing
 	// Status=active back over the closed row.
-	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), true)
+	updated, err := s.commitRejoinActive(context.WithoutCancel(ctx), id, s.podRequestsFor(spec), spawnedFresh, podGen)
 	if err != nil {
 		var re *rejoinError
 		if errors.As(err, &re) {
@@ -2437,7 +2465,11 @@ const rejoinShutdownGrace = 5 * time.Second
 // interval is re-stamped unconditionally (issue #913 review) — an interval
 // left open by a crashed pod (SIGKILL/eviction: no daemon flush ever
 // settled it) must not bill the new pod from the pre-crash stamp.
-func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions.PodRequests, freshPod bool) (*sessions.Metadata, error) {
+// podGen is the new pod generation for a post-Spawn commit (issue #923),
+// or 0 for the fast path / no bump: it is only adopted when newer than the
+// stored generation, so a legacy row (0) gets stamped and a concurrent bump
+// is never regressed.
+func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions.PodRequests, freshPod bool, podGen int64) (*sessions.Metadata, error) {
 	updatedAt := time.Now().UTC().Format(time.RFC3339)
 	return s.state.Update(ctx, id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
 		if existing == nil {
@@ -2460,6 +2492,12 @@ func (s *Server) commitRejoinActive(ctx context.Context, id string, pr *sessions
 		}
 		if pr != nil {
 			existing.PodRequests = pr
+		}
+		// Issue #923: stamp the respawn's pod generation (post-Spawn commit
+		// only): late flushes from the previous generation carry a lower
+		// number and ingest skips their interval bookkeeping.
+		if podGen > existing.PodGeneration {
+			existing.PodGeneration = podGen
 		}
 		return existing, nil
 	})
@@ -3142,6 +3180,9 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		StartedAt:   now,
 		UpdatedAt:   now,
 		Running:     true,
+		// Issue #923: a fork is a fresh session with its own first pod, so
+		// it starts at generation 1 like a create.
+		PodGeneration: InitialPodGeneration,
 	}
 	if err := s.saveMetadata(ctx, meta); err != nil {
 		return nil, fmt.Errorf("save fork metadata: %w", err)
@@ -3201,6 +3242,7 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		AnalystToken:  analystTok,
 		McpToken:      mcpTok,
 		ThinkingLevel: thinkingLevel,
+		PodGeneration: meta.PodGeneration,
 	}); err != nil {
 		// Mark the fork paused through the guarded read-modify-write Update:
 		// a blind Save of the creation-time meta would clobber hub-owned
@@ -3238,6 +3280,7 @@ func (s *Server) forkSessionCore(ctx context.Context, srcID string, opts forkOpt
 		Provider:      provider,
 		Model:         modelID,
 		ThinkingLevel: thinkingLevel,
+		PodGeneration: meta.PodGeneration,
 	}
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	pr := s.podRequestsFor(forkSpec)

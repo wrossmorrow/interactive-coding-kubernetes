@@ -751,7 +751,7 @@ func TestCommitRejoinRestampsDanglingInterval(t *testing.T) {
 	srv := NewServer(Config{Store: store, Spawner: newPodCostSpawner(), Catalog: piconfig.DefaultCatalog()})
 	ctx := context.Background()
 
-	fresh, err := srv.commitRejoinActive(ctx, "sess-rejoin-fresh", nil, true)
+	fresh, err := srv.commitRejoinActive(ctx, "sess-rejoin-fresh", nil, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,7 +762,7 @@ func TestCommitRejoinRestampsDanglingInterval(t *testing.T) {
 		t.Fatalf("rejoin did not commit the active transition: %+v", fresh)
 	}
 
-	fast, err := srv.commitRejoinActive(ctx, "sess-rejoin-fast", nil, false)
+	fast, err := srv.commitRejoinActive(ctx, "sess-rejoin-fast", nil, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

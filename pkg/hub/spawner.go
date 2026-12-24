@@ -17,6 +17,12 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
 )
 
+// InitialPodGeneration is the pod generation stamped on sessions.Metadata
+// and SpawnSpec.PodGeneration for the first pod of a created or forked
+// session (issue #923). Rejoin respawns increment it; 0 stays reserved for
+// legacy rows that predate generation tracking.
+const InitialPodGeneration int64 = 1
+
 // SpawnSpec describes the runtime parameters for launching a pi-sessiond instance.
 type SpawnSpec struct {
 	SessionID   string
@@ -28,6 +34,14 @@ type SpawnSpec struct {
 	Size        string
 	Provider    string
 	Model       string
+	// PodGeneration is the hub-assigned monotonic sandbox generation for this
+	// spawn (issue #923): 1 for the first pod of a create/fork, incremented
+	// on every rejoin respawn. Spawners inject it into the sandbox env
+	// (SESSION_POD_GENERATION) so pi-sessiond echoes it back on metadata
+	// flushes and ingest can ignore flushes from a dead pod generation.
+	// The hub persists the same value on sessions.Metadata.PodGeneration.
+	// 0 = unset/legacy (no generation env injected; flush handling unchanged).
+	PodGeneration int64
 	// ThinkingLevel is the pi thinking level requested at spawn time (e.g.
 	// "high"). Empty means inherit pi's default (no --thinking flag).
 	ThinkingLevel string
@@ -49,6 +63,20 @@ type Spawner interface {
 	WaitExit(ctx context.Context, sessionID string)
 	Stop(ctx context.Context, sessionID string) error
 	CloseAll() error
+}
+
+// spawnFreshnessReporter is an optional Spawner capability (issue #923):
+// Spawn can short-circuit to an already-running pod instead of creating a
+// fresh one — PodSpawner adopts a live pod via its cached endpoint, its
+// preflight live-pod Get, or a concurrent-spawn replacement, and the
+// rejoin respawn path only bumps the session's PodGeneration when the pod
+// is genuinely new. An adopted pod still runs with its original
+// SESSION_POD_GENERATION env, so stamping the bumped generation on the
+// record would classify every one of its flushes as stale forever. Spawners
+// that can adopt implement SpawnFresh; a spawner that does not is assumed
+// to always create a fresh pod.
+type spawnFreshnessReporter interface {
+	SpawnFresh(ctx context.Context, spec SpawnSpec) (endpoint string, created bool, err error)
 }
 
 // PodRequestsProvider is an optional Spawner capability (same pattern as
@@ -258,6 +286,13 @@ func (l *LocalSpawner) Spawn(ctx context.Context, spec SpawnSpec) (string, error
 		"PI_AGENT_DIR="+agentDir,
 		"TOOLCHAIN="+spec.Toolchain,
 	)
+	// Issue #923: hand the sandbox its hub-assigned pod generation so
+	// pi-sessiond echoes it back on metadata flushes (parity with the k8s
+	// render's SESSION_POD_GENERATION injection). Unset/legacy specs (0)
+	// inject nothing and keep the pre-generation behavior.
+	if spec.PodGeneration > 0 {
+		env = append(env, fmt.Sprintf("SESSION_POD_GENERATION=%d", spec.PodGeneration))
+	}
 	if spec.AnalystToken != "" {
 		env = append(env,
 			"SESSION_ANALYST_URL="+spec.HubURL,

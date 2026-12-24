@@ -1298,3 +1298,66 @@ func TestHandleInternalArchivePinsRepoUnderRepoScope(t *testing.T) {
 		t.Fatalf("archived Repo = %q, want %q", m.Repo, "o/victim")
 	}
 }
+
+// TestAgentrunnerArchivePreservesPodGeneration verifies the hub-owned
+// pod generation stamp (issue #923) survives archive updates: the
+// `if existing != nil` preservation block mirrors mergeHubMetadata, so an
+// archive update (active resync or terminal close) must carry the stored
+// generation forward instead of resetting it to 0, and an archive payload
+// carrying pod_generation must not seed or forge it.
+func TestAgentrunnerArchivePreservesPodGeneration(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedSessionMeta(t, store, sessions.Metadata{
+		SessionID:     "ar-gen-1234",
+		Status:        sessions.StatusActive,
+		PodGeneration: 3,
+		ResumedAt:     time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+	})
+	srv := hub.NewServer(hub.Config{
+		Store:            store,
+		ArchiveSinkToken: "sink-secret-token",
+	})
+	h := srv.Routes()
+
+	getGen := func() int64 {
+		t.Helper()
+		data, err := store.Get(context.Background(), sessions.MetadataKey("ar-gen-1234"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m sessions.Metadata
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m.PodGeneration
+	}
+
+	// 1. Mid-run active resync: the stored generation must survive and the
+	// payload must not forge it (pod_generation 99 in the payload).
+	active := archiveMeta("ar-gen-1234", "active")
+	active["pod_generation"] = 99
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveMultipart(t, "sink-secret-token", active, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("active archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := getGen(); got != 3 {
+		t.Fatalf("PodGeneration after active resync = %d, want the stored 3", got)
+	}
+
+	// 2. Terminal close update: same preservation invariant.
+	closed := archiveMeta("ar-gen-1234", "closed")
+	closed["end_reason"] = "completed"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, buildArchiveMultipart(t, "sink-secret-token", closed, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("closed archive status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := getGen(); got != 3 {
+		t.Fatalf("PodGeneration after close = %d, want the stored 3", got)
+	}
+}

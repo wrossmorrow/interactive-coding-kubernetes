@@ -46,6 +46,11 @@ type Ref struct {
 	// maxMetricSamples samples. Empty slice = no-op; the archive keeps
 	// whatever was already on disk.
 	Metrics []ResourceSample
+	// PodGeneration is the hub-stamped sandbox generation the daemon
+	// received via its spawn environment (SESSION_POD_GENERATION, issue
+	// #923). The uploader echoes it onto the metadata flush so ingest can
+	// identify flushes from a dead pod generation. 0 = unset/legacy.
+	PodGeneration int64
 }
 
 // State is the per-session upload bookkeeping.
@@ -599,6 +604,12 @@ func (u *Uploader) updateMetaFromRef(ctx context.Context, st *State, ref *Ref) {
 	}
 	if ref.Toolchain != "" {
 		m.Toolchain = ref.Toolchain
+	}
+	// Echo the hub-stamped pod generation (issue #923) so the hub can tell
+	// which sandbox generation a flush describes. 0 (unset/legacy) never
+	// overwrites a generation hydrated from the persisted metadata.
+	if ref.PodGeneration > 0 {
+		m.PodGeneration = ref.PodGeneration
 	}
 	if len(ref.AgentEnvironment) > 0 {
 		m.AgentEnvironment = ref.AgentEnvironment

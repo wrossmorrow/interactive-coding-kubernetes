@@ -138,7 +138,20 @@ func (p *PodSpawner) ensureConfigMap(ctx context.Context, cm *corev1.ConfigMap) 
 	return nil
 }
 
+// Spawn implements hub.Spawner. See SpawnFresh for the freshness report.
 func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, error) {
+	ep, _, err := p.SpawnFresh(ctx, spec)
+	return ep, err
+}
+
+// SpawnFresh implements hub's spawnFreshnessReporter (issue #923): the
+// created result distinguishes a genuinely fresh pod from an adoption of an
+// already-running one (cached endpoint, live-pod preflight, or a concurrent
+// Spawn's replacement). The hub only bumps the session's PodGeneration on
+// real creation — an adopted pod still runs its original
+// SESSION_POD_GENERATION env, so a bumped stamp would classify every one of
+// its flushes as stale.
+func (p *PodSpawner) SpawnFresh(ctx context.Context, spec hub.SpawnSpec) (string, bool, error) {
 	// Mute the old pod generation's watchExit for the entire Spawn: it
 	// would otherwise report the terminated pod's exit mid-replacement
 	// (spurious pause broadcast, token revocation), and the mute must
@@ -148,10 +161,12 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	defer p.unmarkReplacing(spec.SessionID)
 
 	if ep, ok := p.Endpoint(spec.SessionID); ok {
-		return ep, nil
+		// Adoption: a cached (or rediscoverable) endpoint means the pod was
+		// not created by this call.
+		return ep, false, nil
 	}
 	if err := p.ensureNamespacePolicies(ctx, spec); err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	ns := p.cfg.Namespace
@@ -169,13 +184,16 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 		// secret re-create would clobber a live pod's bearer token; fail
 		// clearly and let the caller retry, matching the post-waitDeleted
 		// confirmation below.
-		return "", fmt.Errorf("preflight get sandbox pod %s: %w", podName, perr)
+		return "", false, fmt.Errorf("preflight get sandbox pod %s: %w", podName, perr)
 	}
 	if perr == nil {
 		if podActivelyRunning(existing) {
 			ep := fmt.Sprintf("http://%s:%d", existing.Status.PodIP, p.cfg.SessiondPort)
 			p.setEndpoint(spec.SessionID, ep)
-			return ep, nil
+			// Adoption: the preflight found the name already held by a live
+			// pod (e.g. Running under-reported against a healthy pod after a
+			// transient API error).
+			return ep, false, nil
 		}
 
 		graceZero := int64(0)
@@ -191,18 +209,19 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 			// A different pod generation now owns the name: an overlapping
 			// Spawn (there is no per-session spawn lock) has already created
 			// this session's replacement.
-			return p.adoptExistingPod(ctx, spec, podName)
+			ep, aerr := p.adoptExistingPod(ctx, spec, podName)
+			return ep, false, aerr
 		}
 		if gerr == nil {
 			// The stale pod survived the force-delete (stuck finalizer, slow
 			// sidecar teardown); fail with a clear cause instead of an opaque
 			// AlreadyExists from the Create below.
-			return "", fmt.Errorf("stale sandbox pod %s (phase %s) still exists after force-delete; retry once the deletion completes", podName, remaining.Status.Phase)
+			return "", false, fmt.Errorf("stale sandbox pod %s (phase %s) still exists after force-delete; retry once the deletion completes", podName, remaining.Status.Phase)
 		}
 		if !apierrors.IsNotFound(gerr) {
 			// Transient API error: the pod may still hold the name, so do not
 			// fall through to the Create that would race AlreadyExists.
-			return "", fmt.Errorf("confirm deletion of stale sandbox pod %s: %w", podName, gerr)
+			return "", false, fmt.Errorf("confirm deletion of stale sandbox pod %s: %w", podName, gerr)
 		}
 	}
 
@@ -216,11 +235,11 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	// the same error via the bootstrap ConfigMap).
 	var rpcToken string
 	if eps, cerr := p.cfg.credentialProxyEndpoints(spec); cerr != nil {
-		return "", fmt.Errorf("resolve credential proxy endpoints: %w", cerr)
+		return "", false, fmt.Errorf("resolve credential proxy endpoints: %w", cerr)
 	} else if _, ok := credentialEndpointBySlug(eps, sessionSinkCredentialSlug); ok {
 		b := make([]byte, 32)
 		if _, rerr := crand.Read(b); rerr != nil {
-			return "", fmt.Errorf("generate daemon RPC token: %w", rerr)
+			return "", false, fmt.Errorf("generate daemon RPC token: %w", rerr)
 		}
 		rpcToken = hex.EncodeToString(b)
 	}
@@ -239,11 +258,11 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 			// would report a healthy session as failed.
 			createdSec, err = p.client.CoreV1().Secrets(ns).Get(ctx, sec.Name, metav1.GetOptions{})
 			if err != nil {
-				return "", fmt.Errorf("read concurrent session token secret: %w", err)
+				return "", false, fmt.Errorf("read concurrent session token secret: %w", err)
 			}
 			createdByUs = false
 		} else {
-			return "", fmt.Errorf("create session token secret: %w", err)
+			return "", false, fmt.Errorf("create session token secret: %w", err)
 		}
 	}
 
@@ -270,9 +289,10 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 				_, _ = p.client.CoreV1().Secrets(ns).Update(ctx, createdSec, metav1.UpdateOptions{})
 			}
 			if aerr != nil {
-				return "", aerr
+				return "", false, aerr
 			}
-			return ep, nil
+			// Adoption: the concurrent Spawn created the replacement pod.
+			return ep, false, nil
 		}
 		// Only clean up a secret this Spawn created: if the Create was
 		// served by the reuse branch above, the secret belongs to the
@@ -281,7 +301,7 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 		if createdByUs {
 			_ = p.client.CoreV1().Secrets(ns).Delete(context.Background(), sec.Name, metav1.DeleteOptions{})
 		}
-		return "", fmt.Errorf("create sandbox pod: %w", err)
+		return "", false, fmt.Errorf("create sandbox pod: %w", err)
 	}
 
 	// Bind Secret lifetime to the Pod via OwnerReferences for automatic GC.
@@ -298,19 +318,19 @@ func (p *PodSpawner) Spawn(ctx context.Context, spec hub.SpawnSpec) (string, err
 	podIP, err := p.waitPodIP(ctx, podName)
 	if err != nil {
 		_ = p.Stop(context.Background(), spec.SessionID)
-		return "", err
+		return "", false, err
 	}
 	endpoint := fmt.Sprintf("http://%s:%d", podIP, p.cfg.SessiondPort)
 	if !p.skipHealthCheck {
 		if err := waitPodHealthy(ctx, endpoint+"/api/health", p.healthyWait); err != nil {
 			_ = p.Stop(context.Background(), spec.SessionID)
-			return "", fmt.Errorf("sandbox pod health check failed: %w", err)
+			return "", false, fmt.Errorf("sandbox pod health check failed: %w", err)
 		}
 	}
 
 	p.setEndpoint(spec.SessionID, endpoint)
 	go p.watchExit(spec.SessionID, podName, createdPod.UID)
-	return endpoint, nil
+	return endpoint, true, nil
 }
 
 // adoptExistingPod takes over the endpoint for the pod that already occupies
