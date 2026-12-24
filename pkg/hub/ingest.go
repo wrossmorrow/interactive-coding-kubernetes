@@ -595,7 +595,29 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	baseLen := int64(len(base))
+	// Issue #939: extend the stale-generation fence (#923) to the resume
+	// rebase: a late rebase from a dead pod generation (echoed generation
+	// strictly older than the stored one; echo 0 against a stamped record is
+	// stale too, mirroring the object-PUT fence) would swap compacted.jsonl.gz
+	// to the stale, shorter base and delete every stored part at/above the
+	// stale baseLen — exactly the parts the live generation wrote. The check
+	// runs INSIDE the state Update lock (mirroring composeSessionLocked), so
+	// a rejoin stamp landing after the handler started cannot slip between a
+	// pre-check and the swap. An absent header (legacy clients) or a legacy
+	// record (stored generation 0) keeps today's unfenced behavior.
+	var gen int64
+	hasGen := false
+	if hdr := strings.TrimSpace(r.Header.Get(sessions.PodGenerationHeader)); hdr != "" {
+		if g, perr := strconv.ParseInt(hdr, 10, 64); perr == nil {
+			gen, hasGen = g, true
+		}
+	}
+	var staleGen bool
 	_, uerr := s.state.Update(r.Context(), id, func(existing *sessions.Metadata) (*sessions.Metadata, error) {
+		if hasGen && existing != nil && existing.PodGeneration > 0 && gen < existing.PodGeneration {
+			staleGen = true
+			return nil, nil
+		}
 		if err := s.store.Put(r.Context(), sessions.CompactedKey(id), body, sessions.PartContentType); err != nil {
 			return nil, err
 		}
@@ -623,6 +645,10 @@ func (s *Server) handleInternalRebase(w http.ResponseWriter, r *http.Request) {
 	})
 	if uerr != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": uerr.Error()})
+		return
+	}
+	if staleGen {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": fmt.Sprintf("stale pod generation %d cannot rebase the live generation", gen)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})

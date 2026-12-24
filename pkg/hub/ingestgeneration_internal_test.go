@@ -588,3 +588,172 @@ func TestLegacyGenerationObjectUploadsUnfenced(t *testing.T) {
 		t.Fatalf("no-record _closed write did not land: %v", gerr)
 	}
 }
+
+// postRebaseGen POSTs the resume-rebase endpoint with an optional
+// X-Session-Pod-Generation echo header (empty gen = no header) and returns
+// the response status code and body.
+func postRebaseGen(t *testing.T, url, id string, body []byte, tok, gen string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url+"/internal/sessions/"+id+"/rebase", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if gen != "" {
+		req.Header.Set(sessions.PodGenerationHeader, gen)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// TestStaleGenerationRebaseRejectedAfterRejoin covers the issue #939 review
+// follow-up: the stale-generation fence (#923) must also cover the
+// resume-rebase write path, which is strictly more destructive than the
+// object-PUT path it fences — a late rebase from a dead pod generation swaps
+// compacted.jsonl.gz to the stale (shorter) base and deletes every stored
+// part with offset >= the stale baseLen, i.e. exactly the parts the live
+// generation wrote. After a rejoin stamps a fresh generation, a rebase whose
+// echoed generation is strictly older than the stored one (including echo 0,
+// mirroring the object-PUT rule) is rejected 409 and changes nothing.
+// Current-generation and header-less (legacy) rebases are unaffected.
+func TestStaleGenerationRebaseRejectedAfterRejoin(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// A live record post-rejoin: active with an open interval, generation 2.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-rebase",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	// Mark the session running so the REST view's status normalization
+	// (normalizeSessionStatus) does not downgrade the live record's active
+	// status to paused for an "unmanaged" session.
+	sp.mu.Lock()
+	sp.running["sess-gen-rebase"] = true
+	sp.mu.Unlock()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-rebase"
+	tok := srv.tokens.Issue(id)
+
+	// Seed the live compacted base and two live parts (offsets 5 and 10).
+	liveBase := []byte("live base line\n")
+	liveBaseGz, err := sessions.GzipBytes(liveBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, sessions.CompactedKey(id), liveBaseGz, sessions.PartContentType); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int64{5, 10} {
+		gz, gerr := sessions.GzipBytes([]byte("live part line\n"))
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if err := store.Put(ctx, sessions.PartKey(id, off), gz, sessions.PartContentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A stale rebase base ("s", 1 decompressed byte): applying it would swap
+	// the base AND delete both live parts (offsets >= 1).
+	staleGz, err := sessions.GzipBytes([]byte("s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dead-generation echo (generation 1) is rejected and changes nothing.
+	if code, _ := postRebaseGen(t, ts.URL, id, staleGz, tok, "1"); code != http.StatusConflict {
+		t.Fatalf("rebase with generation 1 = %d, want 409", code)
+	}
+	// Echo 0 against a stamped record is stale too (mirror the object-PUT
+	// and metadata-path echo-0 rules).
+	if code, _ := postRebaseGen(t, ts.URL, id, staleGz, tok, "0"); code != http.StatusConflict {
+		t.Fatalf("rebase with generation 0 = %d, want 409", code)
+	}
+	gotBase, gerr := store.Get(ctx, sessions.CompactedKey(id))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if !bytes.Equal(gotBase, liveBaseGz) {
+		t.Fatalf("compacted.jsonl.gz changed under a stale rebase; want the live base preserved")
+	}
+	keys, lerr := store.List(ctx, sessions.PartsPrefix(id))
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("stored parts = %v, want the 2 live parts preserved under stale rebases", keys)
+	}
+
+	// Current-generation rebase succeeds and applies.
+	if code, body := postRebaseGen(t, ts.URL, id, staleGz, tok, "2"); code != http.StatusOK {
+		t.Fatalf("rebase with generation 2 = %d (%s), want 200", code, body)
+	}
+	gotBase, gerr = store.Get(ctx, sessions.CompactedKey(id))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if bytes.Equal(gotBase, liveBaseGz) {
+		t.Fatal("compacted.jsonl.gz unchanged after the current-generation rebase")
+	}
+	keys, lerr = store.List(ctx, sessions.PartsPrefix(id))
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("stored parts = %v, want the at/above-base parts deleted by the rebase", keys)
+	}
+}
+
+// TestLegacyGenerationRebaseUnfenced verifies backward compatibility for
+// issue #939: records with no stored generation (legacy rows) keep the
+// unfenced rebase behavior even when the daemon echoes a generation.
+func TestLegacyGenerationRebaseUnfenced(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-gen-legacy-rebase",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+		// No stored generation: legacy row.
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-legacy-rebase"
+	tok := srv.tokens.Issue(id)
+	gz, err := sessions.GzipBytes([]byte("legacy base\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := postRebaseGen(t, ts.URL, id, gz, tok, "1"); code != http.StatusOK {
+		t.Fatalf("legacy-row rebase = %d (%s), want 200 (stored generation 0 keeps the unfenced path)", code, body)
+	}
+	if _, gerr := store.Get(ctx, sessions.CompactedKey(id)); gerr != nil {
+		t.Fatalf("legacy-row rebase base did not land: %v", gerr)
+	}
+}

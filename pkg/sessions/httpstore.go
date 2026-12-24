@@ -13,9 +13,10 @@ import (
 )
 
 // PodGenerationHeader carries the daemon's hub-stamped sandbox generation
-// (SESSION_POD_GENERATION, issue #923) on object PUTs so session-hub can
-// fence object writes that arrive late from a dead pod generation (issue
-// #939), mirroring the generation echoed on metadata flushes. Sent only
+// (SESSION_POD_GENERATION, issue #923) on object PUTs and the resume-rebase
+// POST so session-hub can fence writes that arrive late from a dead pod
+// generation (issue #939), mirroring the generation echoed on metadata
+// flushes. Sent only
 // when the store carries a positive generation; an absent header (archive
 // sink metrics uploads, legacy clients) leaves the hub's last-writer-wins
 // behavior untouched.
@@ -202,6 +203,14 @@ func (h *HTTPStore) RebaseBase(ctx context.Context, key string, gzippedBase []by
 	req.Header.Set("Content-Type", PartContentType)
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	// Echo the daemon's hub-stamped generation so the hub can fence a
+	// resume-rebase from a dead pod generation the same way it fences the
+	// object-PUT path (issue #939): a stale rebase swaps compacted.jsonl.gz
+	// to a shorter base and deletes at/above-base parts the live generation
+	// wrote.
+	if h.podGeneration > 0 {
+		req.Header.Set(PodGenerationHeader, strconv.FormatInt(h.podGeneration, 10))
 	}
 	resp, err := h.httpClient.Do(req)
 	if err != nil {
