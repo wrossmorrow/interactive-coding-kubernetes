@@ -200,7 +200,7 @@ Focus on executions that already have deep hub integrations today:
 
 ### Postponed / Extensible
 
-- Capturing additional repo workflows (e.g. `pages`, lint-only workflows) or attaching repo-level workflow → `JobKind` overrides can be added later once Phase 1 proves out in production. Exception (issue #849): `containers*.yml` and `chart*.yml` carve into `release` in **release-tag context only** (a `release` trigger, or a push whose head ref is a version-style tag), so the artifact half of a release cut leaves Job rows; `containers.yml` on non-tag pushes stays untracked.
+- Capturing additional repo workflows (e.g. lint-only workflows) or attaching repo-level workflow → `JobKind` overrides can be added later once Phase 1 proves out in production. Exception (issues #849, #925): in **release-tag context only** (a `release` trigger, or a push whose head ref is a version-style tag), anything a tag fired that is not housekeeping glue (`agent-sync-prs`, `agent-chain-issues`, `agent-automerge` — their effects are already first-class `Job`/`Task` rows) is a catch-all `release` classification, whatever the repo names its workflows (`containers.yml`, `publish-sdk.yml`, `maven.yml`, `pages.yml`, …); `containers.yml`/`pages.yml` on non-tag pushes stay untracked. Watch-side effect: the release/deploy observation set (`releaseWatchKinds`, bounded by the quiet window and `releaseWatchJobLimit = 50`) now includes every non-housekeeping workflow a tag fired — the artifact half of a release cut (site publishing included) leaves Job rows.
 
 ---
 

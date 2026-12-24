@@ -13,30 +13,39 @@ import (
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
 
-// untrackedWorkflowSubstrings lists workflows deliberately outside the
-// Phase 1 ingestion scope (docs/notes/job-store.md "Ingestion Scope"):
-//
-//   - housekeeping/orchestrator glue (agent-sync-prs, agent-chain-issues,
-//     agent-automerge): their effects — synced PRs, triggered solve jobs,
-//     merged PRs — are already first-class Job/Task rows;
-//   - postponed scope (pages, containers): deferred until Phase 1 proves
-//     out in production.
-//
-// A match on any of these (checked before the kind rules) makes the
-// workflow untracked: no Job row is ever created for it — with one
-// carve-out (issue #849): in release-tag context (a "release" trigger, or a
-// push whose head ref is a version-style tag), a "containers*.yml" workflow
-// classifies as JobKindRelease via the tag-trigger carve-out in
-// classifyWorkflowKindOnTagRelease, so the container/image builds of a
-// release cut leave Job rows. Outside release-tag context (e.g. containers.yml
-// on main pushes) the deferral stands.
-var untrackedWorkflowSubstrings = []string{
+// housekeepingVetoSubstrings lists housekeeping/orchestrator glue workflows
+// (agent-sync-prs, agent-chain-issues, agent-automerge) whose effects —
+// synced PRs, triggered solve jobs, merged PRs — are already first-class
+// Job/Task rows. A match (checked before the kind rules) makes the workflow
+// untracked unconditionally: a tag-triggered run of one is never release
+// evidence either (issue #925).
+var housekeepingVetoSubstrings = []string{
 	"sync-prs",
 	"chain-issues",
 	"automerge",
+}
+
+// postponedWorkflowSubstrings lists workflows deliberately outside the
+// Phase 1 ingestion scope (docs/notes/job-store.md "Ingestion Scope"),
+// deferred until Phase 1 proves out in production (issue #925):
+// pages (site publishing) and containers (container/image builds). The
+// deferral is context-scoped: outside release-tag context these make the
+// workflow untracked, but in release-tag context (a "release" trigger, or a
+// push whose head ref is a version-style tag) the release-tag catch-all in
+// classifyWorkflowKindOnTagRelease classifies the run as JobKindRelease —
+// the artifact half of a release cut always leaves Job rows.
+var postponedWorkflowSubstrings = []string{
 	"pages",
 	"containers",
 }
+
+// untrackedWorkflowSubstrings is the union of the housekeeping veto and the
+// postponed-scope lists: any match makes classifyWorkflowKind return
+// ok=false (issue #925).
+var untrackedWorkflowSubstrings = append(
+	append([]string{}, housekeepingVetoSubstrings...),
+	postponedWorkflowSubstrings...,
+)
 
 // workflowKindRule is one classifier row: the first rule whose match
 // substring appears in the normalized workflow path/name base wins.
@@ -110,15 +119,6 @@ func classifyWorkflowKind(workflowPath, workflowName string) (state.JobKind, boo
 	return "", false
 }
 
-// releaseTagWorkflowPrefixes are the artifact-workflow file-name prefixes
-// carved into JobKindRelease in release-tag context only (issue #849):
-// containers.yml (container/image builds) is untracked as postponed scope
-// and chart.yml (chart publishing) matches no rule at all, yet both trigger
-// on tag pushes and are the artifact half of a release cut. Outside
-// release-tag context both keep their non-classified status (containers
-// untracked, chart dropped) — existing rules and tests hold.
-var releaseTagWorkflowPrefixes = []string{"containers", "chart"}
-
 // versionTagRef matches a version-style release tag: a "v" immediately
 // followed by a digit ("v0.0.74", "v1.2.3-rc1" — not "vnext" or "release").
 var versionTagRef = regexp.MustCompile(`^v[0-9]`)
@@ -137,15 +137,21 @@ func isReleaseTagContext(triggerEvent, headRef string) bool {
 	return false
 }
 
-// classifyWorkflowKindOnTagRelease layers the issue #849 release-tag
-// carve-out over classifyWorkflowKind for webhookJobRun: classification is
-// unchanged except that, in release-tag context (isReleaseTagContext), a
-// containers*.yml or chart*.yml workflow classifies as JobKindRelease. The
-// carve-out is checked after the untracked-substring scan (it goes through
-// classifyWorkflowKind first and only fires on its ok=false result), so it
-// is explicit: the "containers" untracked entry is the carve-out's own
-// deferral, while any other untracked substring (e.g. a hypothetical
-// "containers-automerge.yml") still vetoes the carve-out.
+// classifyWorkflowKindOnTagRelease layers the release-tag catch-all (issues
+// #849, #925) over classifyWorkflowKind for webhookJobRun: classification
+// is unchanged except that, in release-tag context (isReleaseTagContext),
+// any workflow classifyWorkflowKind did not classify becomes JobKindRelease
+// — anything GitHub actually ran for a release tag is release evidence by
+// definition, whatever the repo names its workflows (containers.yml,
+// publish-sdk.yml, maven.yml, …). The sole exception is the housekeeping
+// veto (housekeepingVetoSubstrings): synced PRs, triggered solve jobs, and
+// merged PRs are already first-class Job/Task rows, so a tag-triggered run
+// of one is never release evidence. Postponed-scope workflows (pages,
+// containers) are deliberately not exempt: their deferral is context-
+// scoped, so e.g. pages.yml on a version-tag push now leaves a release row
+// (site publishing of a release cut is part of the cut). Outside release-
+// tag context classifyWorkflowKind's verdict stands unchanged — including
+// pages.yml and containers.yml on non-tag pushes staying untracked.
 func classifyWorkflowKindOnTagRelease(workflowPath, workflowName, triggerEvent, headRef string) (state.JobKind, bool) {
 	if kind, ok := classifyWorkflowKind(workflowPath, workflowName); ok {
 		return kind, true
@@ -157,21 +163,12 @@ func classifyWorkflowKindOnTagRelease(workflowPath, workflowName, triggerEvent, 
 	if target == "" {
 		return "", false
 	}
-	for _, prefix := range releaseTagWorkflowPrefixes {
-		if !strings.HasPrefix(target, prefix) {
-			continue
+	for _, ex := range housekeepingVetoSubstrings {
+		if strings.Contains(target, ex) {
+			return "", false
 		}
-		for _, ex := range untrackedWorkflowSubstrings {
-			if ex == prefix {
-				continue // the carve-out's own deferral ("containers" only)
-			}
-			if strings.Contains(target, ex) {
-				return "", false
-			}
-		}
-		return state.JobKindRelease, true
 	}
-	return "", false
+	return state.JobKindRelease, true
 }
 
 // workflowRunJobStatus maps a workflow_run webhook's action (falling back to
