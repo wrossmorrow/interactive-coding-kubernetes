@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -214,6 +215,28 @@ func (s *Server) handleInternalPutObject(w http.ResponseWriter, r *http.Request)
 			s.broadcastSessionUpdate(&incoming)
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
 			return
+		}
+	}
+	// Issue #939: extend the stale-generation fence (#923) beyond
+	// metadata.json to every other object upload (_closed, workspace.bundle,
+	// compacted.jsonl.gz, metrics.jsonl.gz, parts): a late object PUT from a
+	// dead pod generation must not overwrite the live generation's
+	// transcript/compact/workspace objects or stamp the _closed marker onto a
+	// running session. pi-sessiond echoes its SESSION_POD_GENERATION on object
+	// PUTs (sessions.PodGenerationHeader); an echoed generation strictly older
+	// than the stored one is rejected 409 (echo 0 against a stamped record is
+	// stale too — a live pod always echoes >= 1, mirroring the metadata-path
+	// echo-0 rule). An absent header (archive-sink metrics uploads, legacy
+	// clients) or a legacy record (stored generation 0) keeps today's exact
+	// last-writer-wins behavior, mirroring the existing.PodGeneration > 0
+	// gate above. Fail-open on state read errors: the fence only tightens.
+	if hdr := strings.TrimSpace(r.Header.Get(sessions.PodGenerationHeader)); hdr != "" {
+		if gen, perr := strconv.ParseInt(hdr, 10, 64); perr == nil {
+			stored, gerr := s.state.Get(r.Context(), id)
+			if gerr == nil && stored != nil && stored.PodGeneration > 0 && gen < stored.PodGeneration {
+				writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": fmt.Sprintf("stale pod generation %d (stored generation %d)", gen, stored.PodGeneration)})
+				return
+			}
 		}
 	}
 	if err := s.store.Put(r.Context(), key, body, ct); err != nil {

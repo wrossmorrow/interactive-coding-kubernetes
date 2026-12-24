@@ -73,6 +73,11 @@ func main() {
 	var store sessions.Store
 	if hubURL != "" {
 		store = sessions.NewHTTPStore(hubURL, sessionID, hubToken)
+		// Issue #939: echo the hub-stamped generation on every object PUT
+		// (sessions.PodGenerationHeader) so the hub can fence object writes
+		// that arrive late from a dead pod generation, mirroring the metadata
+		// flush echo.
+		store.(*sessions.HTTPStore).SetPodGeneration(podGeneration)
 	}
 
 	// Prepare agent config dir (models.json + AGENTS.md) and session file path.

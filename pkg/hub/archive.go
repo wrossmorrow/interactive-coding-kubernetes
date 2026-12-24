@@ -423,7 +423,15 @@ func (s *Server) handleInternalArchive(w http.ResponseWriter, r *http.Request) {
 		// invariant for PodGeneration (issue #923): the archive payload never
 		// carries it, so an archive update must not reset the hub-stamped
 		// generation to 0 — a dropped stamp would neuter the stale-generation
-		// flush guard in handleInternalPutObject for the record.
+		// flush guard in handleInternalPutObject for the record. Issue #939
+		// makes the invariant unconditional on the fresh path as well: a
+		// first archive (existing == nil) must not seed the stamp from a
+		// payload-supplied pod_generation either — mirror the SubmittedDrafts/
+		// TaskID first-flush drops in handleInternalFlush — so only the hub's
+		// spawn/rejoin stamp ever owns the value.
+		if existing == nil {
+			meta.PodGeneration = 0
+		}
 		if existing != nil {
 			meta.PodGeneration = existing.PodGeneration
 			if meta.PodRequests == nil {

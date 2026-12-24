@@ -1,7 +1,11 @@
 package hub
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -421,5 +425,166 @@ func TestMergeHubMetadataPreservesPodGeneration(t *testing.T) {
 	mergeHubMetadata(incoming, existing, false)
 	if incoming.PodGeneration != 3 {
 		t.Fatalf("PodGeneration = %d, want the stored 3 (hub-owned echo)", incoming.PodGeneration)
+	}
+}
+
+// putObjectGen PUTs an object on the internal object route with an optional
+// X-Session-Pod-Generation echo header (empty gen = no header) and returns
+// the response status code and body.
+func putObjectGen(t *testing.T, url, id, rel string, body []byte, tok, gen string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, url+"/internal/sessions/"+id+"/objects/"+rel, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if gen != "" {
+		req.Header.Set(sessions.PodGenerationHeader, gen)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// TestStaleGenerationObjectUploadRejectedAfterRejoin covers issue #939: the
+// stale-generation fence (#923) extends beyond metadata.json to every other
+// object upload. After a rejoin stamps a fresh generation, an object PUT
+// whose echoed generation is strictly older than the stored one (including
+// echo 0, mirroring the metadata-path echo-0 rule) is rejected 409 and
+// never lands — a dead pod cannot overwrite the live generation's
+// transcript/compact/workspace objects or stamp _closed onto the running
+// session. Current-generation and header-less (legacy/sink) writes are
+// unaffected.
+func TestStaleGenerationObjectUploadRejectedAfterRejoin(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A live record post-rejoin: active with an open interval, generation 2.
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:     "sess-gen-obj",
+		SessionKind:   sessions.KindInteractive,
+		Status:        sessions.StatusActive,
+		StartedAt:     time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		ResumedAt:     time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+		PodGeneration: 2,
+	})
+
+	sp := newPodCostSpawner()
+	// Mark the session running so the REST view's status normalization
+	// (normalizeSessionStatus) does not downgrade the live record's active
+	// status to paused for an "unmanaged" session.
+	sp.mu.Lock()
+	sp.running["sess-gen-obj"] = true
+	sp.mu.Unlock()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-obj"
+	tok := srv.tokens.Issue(id)
+	gz, err := sessions.GzipBytes([]byte("{}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stale := []struct {
+		rel  string
+		body []byte
+	}{
+		{"_closed", []byte("{}")},
+		{"workspace.bundle", []byte("bundle-bytes")},
+		{"compacted.jsonl.gz", gz},
+		{"metrics.jsonl.gz", gz},
+		{"parts/part-000000000001.jsonl.gz", gz},
+	}
+	for _, tc := range stale {
+		// Dead-generation echo (generation 1) is rejected.
+		if code, _ := putObjectGen(t, ts.URL, id, tc.rel, tc.body, tok, "1"); code != http.StatusConflict {
+			t.Fatalf("PUT %s with generation 1 = %d, want 409", tc.rel, code)
+		}
+		// Echo 0 against a stamped record is stale too (mirror the
+		// metadata-path echo-0 rule).
+		if code, _ := putObjectGen(t, ts.URL, id, tc.rel, tc.body, tok, "0"); code != http.StatusConflict {
+			t.Fatalf("PUT %s with generation 0 = %d, want 409", tc.rel, code)
+		}
+		if _, gerr := store.Get(context.Background(), "sessions/"+id+"/"+tc.rel); !errors.Is(gerr, sessions.ErrNotFound) {
+			t.Fatalf("PUT %s from the dead generation landed in the store: %v", tc.rel, gerr)
+		}
+	}
+
+	// The live record is untouched: still active with the open interval.
+	m := getSessionMeta(t, ts.URL, id)
+	if m.Status != sessions.StatusActive || m.ResumedAt == "" {
+		t.Fatalf("stale object PUTs disturbed the live record: status=%q ResumedAt=%q", m.Status, m.ResumedAt)
+	}
+
+	// Current-generation writes succeed and land.
+	if code, _ := putObjectGen(t, ts.URL, id, "_closed", []byte("{}"), tok, "2"); code != http.StatusOK {
+		t.Fatalf("PUT _closed with generation 2 = %d, want 200", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+id+"/_closed"); gerr != nil {
+		t.Fatalf("current-generation _closed write did not land: %v", gerr)
+	}
+	if code, _ := putObjectGen(t, ts.URL, id, "metrics.jsonl.gz", gz, tok, "2"); code != http.StatusOK {
+		t.Fatalf("PUT metrics.jsonl.gz with generation 2 = %d, want 200", code)
+	}
+
+	// A header-less write (archive-sink metrics uploads, legacy clients)
+	// keeps today's last-writer-wins behavior.
+	if code, _ := putObjectGen(t, ts.URL, id, "workspace.bundle", []byte("legacy-bytes"), tok, ""); code != http.StatusOK {
+		t.Fatalf("PUT workspace.bundle without a generation header = %d, want 200", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+id+"/workspace.bundle"); gerr != nil {
+		t.Fatalf("header-less workspace.bundle write did not land: %v", gerr)
+	}
+}
+
+// TestLegacyGenerationObjectUploadsUnfenced verifies backward compatibility
+// for issue #939: records with no stored generation (legacy rows, or no
+// record at all) keep today's exact object-write behavior even when the
+// daemon echoes a generation.
+func TestLegacyGenerationObjectUploadsUnfenced(t *testing.T) {
+	t.Parallel()
+	store, err := sessions.NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMeta(t, store, sessions.Metadata{
+		SessionID:   "sess-gen-legacy-obj",
+		SessionKind: sessions.KindInteractive,
+		Status:      sessions.StatusPaused,
+	})
+
+	sp := newPodCostSpawner()
+	srv := NewServer(Config{Store: store, Spawner: sp, Catalog: piconfig.DefaultCatalog()})
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	const id = "sess-gen-legacy-obj"
+	tok := srv.tokens.Issue(id)
+	if code, _ := putObjectGen(t, ts.URL, id, "_closed", []byte("{}"), tok, "1"); code != http.StatusOK {
+		t.Fatalf("legacy-row PUT _closed = %d, want 200 (stored generation 0 keeps last-writer-wins)", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+id+"/_closed"); gerr != nil {
+		t.Fatalf("legacy-row _closed write did not land: %v", gerr)
+	}
+	if code, _ := putObjectGen(t, ts.URL, id, "workspace.bundle", []byte("bytes"), tok, "9"); code != http.StatusOK {
+		t.Fatalf("legacy-row PUT workspace.bundle = %d, want 200", code)
+	}
+
+	// No stored record at all: same unfenced behavior.
+	const nid = "sess-gen-norecord"
+	ntok := srv.tokens.Issue(nid)
+	if code, _ := putObjectGen(t, ts.URL, nid, "_closed", []byte("{}"), ntok, "5"); code != http.StatusOK {
+		t.Fatalf("no-record PUT _closed = %d, want 200", code)
+	}
+	if _, gerr := store.Get(context.Background(), "sessions/"+nid+"/_closed"); gerr != nil {
+		t.Fatalf("no-record _closed write did not land: %v", gerr)
 	}
 }
