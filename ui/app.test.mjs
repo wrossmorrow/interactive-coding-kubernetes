@@ -111,11 +111,24 @@ class FakeElement {
     return false;
   }
   get childElementCount() { return this.children.length; }
+  // Real-DOM fidelity (issue #915 follow-up review): append() MOVES an
+  // already-attached node (removes its previous copy) instead of pushing a
+  // duplicate — mirroring the browser, where re-appending the same element
+  // relocates it. This lets finalizeAssistant re-attach reuse faithfully and
+  // prune regressions surface as real detachments.
   append(...nodes) {
     for (const n of nodes) {
       if (n == null) continue;
-      if (n instanceof FakeElement) { n.parentNode = this; n._detached = false; }
-      this.children.push(n instanceof FakeElement ? n : { text: String(n) });
+      if (n instanceof FakeElement) {
+        if (n.parentNode instanceof FakeElement) {
+          const old = n.parentNode.children.indexOf(n);
+          if (old >= 0) n.parentNode.children.splice(old, 1);
+        }
+        n.parentNode = this; n._detached = false;
+        this.children.push(n);
+      } else {
+        this.children.push({ text: String(n) });
+      }
     }
   }
   // Real-DOM fidelity (issue #915): remove() detaches the element from its
@@ -15836,6 +15849,23 @@ test("#915: finalizeAssistant prunes live blocks the final content no longer inc
   const tree = textTree(env.element("#transcript"));
   assert.ok(!tree.includes("scratch notes"), "no orphaned thought text survives finalization");
   assert.ok(tree.includes("answer"), "the text block survives");
+});
+
+test("#915: finalizeAssistant keeps a tool view re-used at a shifted content index", async () => {
+  const env = await bootApp();
+  env.fireSessionEvent({ type: "message_start", message: { role: "assistant" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "plan" } });
+  env.fireSessionEvent({ type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, block: { id: "call_shift", name: "bash", arguments: { command: "ls" } } } });
+  env.fireSessionEvent({ type: "tool_execution_end", toolCallId: "call_shift", result: "file.txt\n" });
+  // Final content drops the leading thinking block, so the toolCall shifts
+  // from contentIndex 1 down to 0. Tool identity is by id (same view), but
+  // the index-keyed keep entry (1 → view) is never deleted: the prune must
+  // still spare the view because the rebuilt v.blocks references it.
+  env.fireSessionEvent({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", id: "call_shift", name: "bash" }] } });
+  assert.equal(uniqueCells(env, "tool").length, 1, "the re-used tool view survives finalization at its new index");
+  assert.equal(findChildrenByClass(env.element("#transcript"), "assistant").length, 1, "the assistant entry survives once its last block child is spared");
+  assert.ok(textTree(env.element("#transcript")).includes("file.txt"), "tool output stays visible after finalization");
 });
 
 test("#915: overlapping resyncActive calls replay exactly once and keep buffered events", async () => {

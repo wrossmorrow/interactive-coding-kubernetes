@@ -668,7 +668,13 @@ function finalizeAssistant(v, m) {
   // content item would otherwise keep its DOM node inside v.el forever (its
   // map entry is gone, so nothing can ever remove it again) — the duplicated /
   // orphaned "∴ thought" cell and partial-text leftovers this fixes.
+  // A tool view re-used at a *different* content index (identity is by tool
+  // id, but keep is keyed by the live stream's index) is still live in
+  // v.blocks; the index-keyed delete in the toolCall branch missed it, so
+  // skip anything the rebuilt blocks still reference.
+  const reused = new Set(v.blocks.values());
   for (const stale of keep.values()) {
+    if (reused.has(stale)) continue;
     T.dirty.delete(stale);
     stale.el.remove();
   }
