@@ -43,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 	"github.com/wrossmorrow/k8s-agents/pkg/sessions"
@@ -159,6 +160,9 @@ func (r *GitHubActionsRunner) dispatchWorkflow(ctx context.Context, spec JobSpec
 			Workflow: spec.Workflow,
 			URL:      spec.URL,
 			HeadSHA:  spec.HeadSHA,
+			// Ref carries the dispatched git ref on the queued placeholder
+			// (the webhook's later deliveries merge their own ref into it).
+			Ref: strings.TrimSpace(spec.Ref),
 		},
 	}
 	// No run id yet (204, no run object): CreateJob — the row joins the
@@ -204,6 +208,7 @@ func (r *GitHubActionsRunner) dispatchRerun(ctx context.Context, spec JobSpec) (
 			Workflow: spec.Workflow,
 			URL:      spec.URL,
 			HeadSHA:  spec.HeadSHA,
+			Ref:      strings.TrimSpace(spec.Ref),
 		},
 	}
 	// Natural key (github_actions, repo, run_id, attempt): an idempotent

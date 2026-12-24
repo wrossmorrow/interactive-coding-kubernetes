@@ -66,6 +66,7 @@ type JobExternalRef struct {
 	Workflow string `json:"workflow,omitempty"`  // workflow path/name or Pipeline name
 	URL      string `json:"url,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
+	Ref      string `json:"ref,omitempty"`       // git ref the run executed on (tag on tag-triggered runs)
 	TreeSHA  string `json:"tree_sha,omitempty"`  // reserved; no writer today (see below)
 }
 
@@ -91,7 +92,7 @@ type Job struct {
 
 - **`TaskID` on `Job` (denormalized alongside `SessionID`).** Avoids three-table joins (`jobs → sessions → tasks`) for `ListJobsByTask`, and supports non-session jobs (`ci`, `release`, `deploy`) that have no `SessionID`.
 - **`Conclusion` & `Summary`.** Carry the bottom-line verdicts the hub already produces (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`, `READY`, `HOLD`, `success`, `failure`, `cancelled`, etc.) plus a concise reason/summary string. Consumers can render execution history without opening session transcripts.
-- **`ExternalRef` (JSONB).** Keeps provider-specific metadata extensible without schema churn across providers (`github_actions`, `tekton`, `k8s`, `local`). `TreeSHA` is **reserved but unwritten**: no code populates it today. It is deliberately held for a future test-proof-attested enrichment — CI runs have no archive session, so `tree_sha` will arrive from test-proof attestations when attested badges land in the UI, not from webhook/archive ingestion.
+- **`ExternalRef` (JSONB).** Keeps provider-specific metadata extensible without schema churn across providers (`github_actions`, `tekton`, `k8s`, `local`). `Ref` carries the run's git ref — the tag name on tag-triggered runs (workflow_run `head_branch`), the dispatched ref on runner-dispatched rows — the per-tag attribution the release watch uses to pin ledger evidence to a cut (issue #927). `TreeSHA` is **reserved but unwritten**: no code populates it today. It is deliberately held for a future test-proof-attested enrichment — CI runs have no archive session, so `tree_sha` will arrive from test-proof attestations when attested badges land in the UI, not from webhook/archive ingestion.
 - **Telemetry excluded.** Token counts, CPU, throttling, and peak memory remain exclusively on `sessions` — `Job.SessionID` links directly to that record, avoiding dual-write drift and inflated `jobs` rows.
 
 ---

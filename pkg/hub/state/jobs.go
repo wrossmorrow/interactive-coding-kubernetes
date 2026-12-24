@@ -84,7 +84,13 @@ type JobExternalRef struct {
 	Workflow string `json:"workflow,omitempty"` // workflow path/name or Pipeline name
 	URL      string `json:"url,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
-	TreeSHA  string `json:"tree_sha,omitempty"` // optional test-proof git tree SHA
+	// Ref is the git ref the run executed on: the tag name on tag-triggered
+	// runs (workflow_run head_branch carries the tag) or the dispatched ref
+	// on runner-dispatched rows. It is the per-tag attribution the release
+	// watch uses to pin ledger evidence to a cut (issue #927); empty when
+	// the ref is unknown.
+	Ref     string `json:"ref,omitempty"`
+	TreeSHA string `json:"tree_sha,omitempty"` // optional test-proof git tree SHA
 }
 
 // Job is one hub-owned immutable-per-attempt execution record. ID is a
