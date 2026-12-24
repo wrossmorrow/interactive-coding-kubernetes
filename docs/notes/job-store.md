@@ -66,9 +66,8 @@ type JobExternalRef struct {
 	Workflow string `json:"workflow,omitempty"`  // workflow path/name or Pipeline name
 	URL      string `json:"url,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
-	Ref      string `json:"ref,omitempty"`       // git ref the run executed on (tag on tag-triggered runs)
-	TreeSHA  string `json:"tree_sha,omitempty"`  // reserved; no writer today (see below)
 	Ref      string `json:"ref,omitempty"`       // trigger/dispatch ref: tag on tag-push rows, dispatched ref on Dispatch ledger rows
+	TreeSHA  string `json:"tree_sha,omitempty"`  // reserved; no writer today (see below)
 }
 
 // Job is one hub-owned immutable-per-attempt execution record.

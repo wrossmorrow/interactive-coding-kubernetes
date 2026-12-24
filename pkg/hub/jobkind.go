@@ -127,13 +127,18 @@ var versionTagRef = regexp.MustCompile(`^v[0-9]`)
 // release-tag context: a "release" trigger event, a "push" whose head ref
 // is a version-style tag (on tag-push workflow_run deliveries HeadBranch
 // carries the tag name), or a "workflow_dispatch" run whose ref is a
-// version-style tag (issue #926: the third way a release gets cut —
-// including the hub's own dispatch-mode CutRelease). A dispatch payload
-// with no usable ref stays outside release context — the classifier never
-// guesses from timing or the workflow name. When the delivery corresponds
-// to a hub-dispatched ledger row recorded with a version-style ref, the
-// webhookJobRun call site resolves that ref through the JobStore (the
-// classifier stays pure) and passes it in as headRef.
+// version-style tag (issue #926: the third way a release gets cut). The
+// hub's own dispatch-mode CutRelease is NOT covered by this path: it
+// dispatches with Ref = TargetCommitish or the repo default branch
+// (board_release_action.go), never a version-style tag — only a
+// TargetCommitish that is itself a version-style tag would qualify — so its
+// run classifies via the ordinary release.yml rule and its ledger row never
+// correlates. A dispatch payload with no usable ref stays outside release
+// context — the classifier never guesses from timing or the workflow name.
+// When the delivery corresponds to a hub-dispatched ledger row recorded
+// with a version-style ref, the webhookJobRun call site resolves that ref
+// through the JobStore (the classifier stays pure) and passes it in as
+// headRef.
 //
 // Residual gap (issue #926): a dispatch whose payload carries no tag ref
 // and has no correlatable hub-dispatched ledger row cannot be attributed
