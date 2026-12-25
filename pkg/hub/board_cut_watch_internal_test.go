@@ -195,7 +195,9 @@ func TestReleaseWatchArmedByBoardTagAction(t *testing.T) {
 // records no tag, and arms nothing — including a whitespace-only version
 // input, which trims to empty and stamps nothing (issue #969). A padded
 // version is trimmed into the dispatched payload so release.yml cuts the
-// same tag the watch polls, and a padded " true" dry_run never arms.
+// same tag the watch polls, a whitespace-only version is dispatched as an
+// empty string (never verbatim whitespace), and a padded " true" dry_run is
+// dispatched pre-trimmed and never arms.
 func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	t.Parallel()
 
@@ -311,6 +313,12 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	if got := otherBlank[0].ExternalRef; got == nil || got.Tag != "" {
 		t.Fatalf("whitespace-version row ExternalRef = %+v, want no Tag", otherBlank[0].ExternalRef)
 	}
+	// The write-back is unconditional: the dispatched payload carries the
+	// empty trimmed value, not the verbatim whitespace, so release.yml never
+	// receives a whitespace "tag" the ledger row does not track.
+	if got, ok := gh4.dispatchInputs["version"]; !ok || got != "" {
+		t.Fatalf("whitespace-version dispatched input = %q (present=%v), want empty string", got, ok)
+	}
 	if n := len(jobsOf(t, srvBlank, []state.JobKind{state.JobKindRelease})); n != 0 {
 		t.Fatalf("whitespace-version release-kind rows = %d, want 0", n)
 	}
@@ -350,7 +358,9 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	retireReleaseWatches(t, srvPad)
 
 	// Padded " true" dry_run: the trimmed comparison treats it as a dry run,
-	// so nothing arms.
+	// so nothing arms — and the write-back dispatches "true" rather than the
+	// padded original, so a string-comparing release.yml cannot mistake it
+	// for a real cut either.
 	gh6 := &cutWatchGH{}
 	srvPadDry := newCutWatchServer(t, gh6)
 	rec = postBoardCutJSON(t, srvPadDry, "/api/board/workflow-dispatches", map[string]any{
@@ -360,6 +370,9 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("padded-dry-run status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := gh6.dispatchInputs["dry_run"]; got != "true" {
+		t.Fatalf("dispatched dry_run input = %q, want trimmed %q", got, "true")
 	}
 	if n := len(srvPadDry.releaseWatches); n != 0 {
 		t.Fatalf("padded dry-run armed watches = %d, want 0", n)
