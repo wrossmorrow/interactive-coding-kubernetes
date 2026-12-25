@@ -81,6 +81,23 @@ type BoardPolicy struct {
 	// ignoreCommentsInChangedLines) applies. It is omitted otherwise, so
 	// existing consumers and cached JSON see no change.
 	CountedLines int `json:"counted_lines,omitempty"`
+	// AutomergeState is the merged verdict (issue #967): "eligible", "blocked",
+	// or "", stamped on the card whenever a policy and PR record are cached.
+	// It mirrors the verdict the Slack lifecycle events carry, so the Factory
+	// badge and the Slack chip can never disagree; consumers that predate the
+	// field keep deriving it from the detailed stamps below.
+	AutomergeState string `json:"automerge_state,omitempty"`
+	// AutomergeFastPath is the single reason string behind an "eligible"
+	// verdict: "maintainer-approval" when the gar v0.15.0 fast path carries
+	// the PR, "policy" when the opt-in label plus the caps/blocked-path gates
+	// do. Stamped only when AutomergeState == "eligible".
+	AutomergeFastPath string `json:"automerge_fast_path,omitempty"`
+	// AutomergeReasons carries the full ordered gate trail behind a
+	// non-"eligible" verdict (block label, opt-in label, caps with actuals
+	// vs. limits, blocked-path glob), in the same detail class the Slack
+	// chip renders. The first entry is the primary cause (PRLifecycleEvent
+	// .AutomergeReason on lifecycle events).
+	AutomergeReasons []string `json:"automerge_reasons,omitempty"`
 	// MaintainerApproved reports that the gar v0.15.0
 	// automergeOnMaintainerApproval fast path is ACTIVE for this PR: the
 	// policy enables the key and the cached reviews carry a qualifying
@@ -238,9 +255,15 @@ type PRLifecycleEvent struct {
 	// inputs — policy, file list, PR record — are not cached yet; the
 	// notifier renders no chip for unknown). See automergeVerdict.
 	Automerge string `json:"automerge,omitempty"`
-	// AutomergeReason is the human-readable blocked cause (missing
-	// opt-in label / blocked-path glob / over max_changed_files / over
-	// max_changed_lines). Set only when Automerge == "blocked".
+	// AutomergeFastPath names the passing gate behind an "eligible" verdict:
+	// "maintainer-approval" (gar v0.15.0 automergeOnMaintainerApproval fast
+	// path) or "policy" (opt-in label + caps/blocked-path gates). Stamped
+	// only when Automerge == "eligible"; empty on events from older hubs.
+	AutomergeFastPath string `json:"automerge_fast_path,omitempty"`
+	// AutomergeReason is the first failing gate behind a "blocked" verdict
+	// (block label / missing opt-in label / cap over with actuals vs. limits
+	// / blocked-path glob), in the same detail class as the board policy
+	// modal (issue #967). Set only when Automerge == "blocked".
 	AutomergeReason string `json:"automerge_reason,omitempty"`
 }
 
@@ -303,9 +326,21 @@ type ActionsRunInfo struct {
 // The gar v0.15.0 line-counting keys are pointer/presence-aware: nil means
 // the key is absent from the policy file.
 type AutomergePolicy struct {
-	MaxChangedFiles *int     `json:"maxChangedFiles"`
-	MaxChangedLines *int     `json:"maxChangedLines"`
-	BlockedPaths    []string `json:"blockedPaths"`
+	// OptInLabel is the repo's opt-in label name (gar optInLabel). "" means
+	// the key is absent; the label gate then falls back to the fixed
+	// boardAutomergeLabel default (label-less policies have honored it since
+	// the verdict's introduction; issue #967).
+	OptInLabel string `json:"optInLabel,omitempty"`
+	// AllowedBranchPrefixes mirrors gar allowedBranchPrefixes: a PR whose
+	// head branch matches none of the prefixes is not automergeable. Nil =
+	// the key is absent → no branch gate. The board badge does not evaluate
+	// this key, so the hub verdict reports it alongside the label as a
+	// policy-track reason rather than flipping the badge-visible outcome on
+	// its own (issue #967).
+	AllowedBranchPrefixes []string `json:"allowedBranchPrefixes,omitempty"`
+	MaxChangedFiles       *int     `json:"maxChangedFiles"`
+	MaxChangedLines       *int     `json:"maxChangedLines"`
+	BlockedPaths          []string `json:"blockedPaths"`
 	// ExcludeTestsInChangedLines mirrors gar v0.15.0: when true, test files
 	// are excluded from the maxChangedLines sum only — they still count
 	// toward maxChangedFiles and remain subject to blockedPaths.

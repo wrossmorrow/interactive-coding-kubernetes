@@ -561,6 +561,11 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		// in a raw policy-shaped body.
 		BlockLabels                   []string `json:"blockLabels"`
 		AutomergeOnMaintainerApproval *bool    `json:"automergeOnMaintainerApproval"`
+		// gar optInLabel + allowedBranchPrefixes, tolerated in a raw
+		// policy-shaped body (issue #967: the label gate follows the repo
+		// policy instead of the fixed default).
+		OptInLabel            string   `json:"optInLabel"`
+		AllowedBranchPrefixes []string `json:"allowedBranchPrefixes"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -598,11 +603,14 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 			IgnoreCommentsInChangedLines:  raw.IgnoreCommentsInChangedLines,
 			BlockLabels:                   raw.BlockLabels,
 			AutomergeOnMaintainerApproval: raw.AutomergeOnMaintainerApproval,
+			OptInLabel:                    raw.OptInLabel,
+			AllowedBranchPrefixes:         raw.AllowedBranchPrefixes,
 		}
 	}
 	if policy.MaxChangedFiles == nil && policy.MaxChangedLines == nil && len(policy.BlockedPaths) == 0 &&
 		policy.ExcludeTestsInChangedLines == nil && policy.TestPathPatterns == nil && policy.IgnoreCommentsInChangedLines == nil &&
-		len(policy.BlockLabels) == 0 && policy.AutomergeOnMaintainerApproval == nil {
+		len(policy.BlockLabels) == 0 && policy.AutomergeOnMaintainerApproval == nil &&
+		strings.TrimSpace(policy.OptInLabel) == "" && policy.AllowedBranchPrefixes == nil {
 		return nil, etag, false, nil // present but empty -> treated as absent
 	}
 	return policy, newETag, false, nil

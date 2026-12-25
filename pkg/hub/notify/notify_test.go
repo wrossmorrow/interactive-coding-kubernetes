@@ -1930,28 +1930,65 @@ func TestPRCompactLinesAutomergeChip(t *testing.T) {
 // TestPRAutomergeChip pins the chip renderer directly: the blocked reason
 // is escaped and capped like the other dynamic segments, an empty reason
 // degrades to the bare "no automerge" chip, and any non-eligible/blocked
-// value ("unknown", empty) renders nothing.
+// value ("unknown", empty) renders nothing. Issue #967 adds the fast-path
+// pass reason and the merged-event outcome rendering.
 func TestPRAutomergeChip(t *testing.T) {
 	t.Parallel()
-	if got, want := prAutomergeChip(fields{automerge: "eligible"}), "\u2014 automerge"; got != want {
+	if got, want := prAutomergeChip(fields{automerge: "eligible"}, "pr_opened"), "\u2014 automerge"; got != want {
 		t.Errorf("eligible chip = %q, want %q", got, want)
 	}
-	blocked := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: .github/**"})
+	blocked := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: .github/**"}, "pr_review")
 	if want := "\u2014 no automerge (blocked path: .github/**)"; blocked != want {
 		t.Errorf("blocked chip = %q, want %q", blocked, want)
 	}
-	if got, want := prAutomergeChip(fields{automerge: "blocked"}), "\u2014 no automerge"; got != want {
+	if got, want := prAutomergeChip(fields{automerge: "blocked"}, "pr_review"), "\u2014 no automerge"; got != want {
 		t.Errorf("blocked-no-reason chip = %q, want %q", got, want)
 	}
-	escaped := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: <b>a&b>"})
+	escaped := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: <b>a&b>"}, "pr_review")
 	if want := "\u2014 no automerge (blocked path: &lt;b&gt;a&amp;b&gt;)"; escaped != want {
 		t.Errorf("escaped blocked chip = %q, want %q", escaped, want)
 	}
-	if got := prAutomergeChip(fields{automerge: "unknown", automergeReason: "blocked path: .github/**"}); got != "" {
+	if got := prAutomergeChip(fields{automerge: "unknown", automergeReason: "blocked path: .github/**"}, "pr_opened"); got != "" {
 		t.Errorf("unknown chip = %q, want empty", got)
 	}
-	if got := prAutomergeChip(fields{}); got != "" {
+	if got := prAutomergeChip(fields{}, "pr_opened"); got != "" {
 		t.Errorf("absent-verdict chip = %q, want empty", got)
+	}
+
+	// Issue #967 detail parity: the maintainer-approval fast-path pass
+	// renders its pass reason instead of the bare pass chip.
+	if got, want := prAutomergeChip(fields{automerge: "eligible", automergeFastPath: "maintainer-approval"}, "pr_opened"),
+		"\u2014 automerge (maintainer approved)"; got != want {
+		t.Errorf("fast-path chip = %q, want %q", got, want)
+	}
+	// A policy-track pass keeps the bare chip (the default shape).
+	if got, want := prAutomergeChip(fields{automerge: "eligible", automergeFastPath: "policy"}, "pr_opened"),
+		"\u2014 automerge"; got != want {
+		t.Errorf("policy-track chip = %q, want %q", got, want)
+	}
+
+	// Issue #967 merged events: the outcome renders ("automerge (policy)"
+	// / "automerge (maintainer approved)"), and no stamped outcome renders
+	// no chip — never "no automerge" on a merged PR.
+	if got, want := prAutomergeChip(fields{automerge: "eligible", automergeFastPath: "policy"}, "pr_merged"),
+		"\u2014 automerge (policy)"; got != want {
+		t.Errorf("merged policy chip = %q, want %q", got, want)
+	}
+	if got, want := prAutomergeChip(fields{automerge: "eligible", automergeFastPath: "maintainer-approval"}, "pr_merged"),
+		"\u2014 automerge (maintainer approved)"; got != want {
+		t.Errorf("merged fast-path chip = %q, want %q", got, want)
+	}
+	if got := prAutomergeChip(fields{automerge: "eligible"}, "pr_merged"); got != "\u2014 automerge" {
+		t.Errorf("legacy merged chip = %q, want the bare pass chip", got)
+	}
+	// Detail-class reasons (cap over with actuals vs. limits) render as-is.
+	caps := prAutomergeChip(fields{automerge: "blocked", automergeReason: "over maxChangedFiles (23 > 10)"}, "pr_opened")
+	if want := "\u2014 no automerge (over maxChangedFiles (23 &gt; 10))"; caps != want {
+		t.Errorf("caps chip = %q, want %q", caps, want)
+	}
+	blockLabel := prAutomergeChip(fields{automerge: "blocked", automergeReason: "block label: needs-human"}, "pr_review")
+	if want := "\u2014 no automerge (block label: needs-human)"; blockLabel != want {
+		t.Errorf("block-label chip = %q, want %q", blockLabel, want)
 	}
 }
 
@@ -4682,6 +4719,10 @@ func TestSlackUserIDPatternAndMentionTriggered(t *testing.T) {
 		{"session_updated", fields{status: "active"}, false},
 		{"pr_review", fields{status: "approved", automerge: "blocked"}, true},
 		{"pr_review", fields{status: "approved", automerge: "eligible"}, false},
+		// Issue #967: a fast-path-eligible approval carries the corrected
+		// verdict, so the human-loop trigger never fires for it.
+		{"pr_review", fields{status: "approved", automerge: "eligible", automergeFastPath: "maintainer-approval"}, false},
+		{"pr_review", fields{status: "approved", automerge: "unknown"}, false},
 		{"pr_review", fields{status: "changes_requested", automerge: "blocked"}, false},
 		{"pr_opened", fields{status: "approved", automerge: "blocked"}, false},
 	} {

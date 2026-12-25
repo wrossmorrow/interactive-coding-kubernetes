@@ -20,6 +20,12 @@ func verdictPolicy(t *testing.T, maxFiles, maxLines int, blocked []string) *Auto
 	return p
 }
 
+// withBlockLabels sets the policy's block labels (verdict-table convenience).
+func (p *AutomergePolicy) withBlockLabels(labels ...string) *AutomergePolicy {
+	p.BlockLabels = labels
+	return p
+}
+
 // seedVerdictCache populates the watcher's cached state for o/r#52 the way
 // a poll sweep would (policy, PR record with the given labels, file list).
 func seedVerdictCache(w *TaskWatcher, policy *AutomergePolicy, files []PullFileDetail, pr *PullInfo) {
@@ -80,6 +86,17 @@ func TestAutomergeVerdict(t *testing.T) {
 			wantReason:  "block label: skip-automerge",
 		},
 		{
+			// The policy names needs-human (blockLabels), which the PR
+			// carries instead of the opt-in label: the ordered trail leads
+			// with the block label.
+			name:        "blocked: block label reported for a block-labeled PR",
+			policy:      verdictPolicy(t, 10, 5000, []string{".github/**"}).withBlockLabels("needs-human"),
+			pr:          func() *PullInfo { p := basePR(); p.Labels = []string{"needs-human"}; return p }(),
+			files:       []PullFileDetail{{Filename: "pkg/hub/board_webhooks.go", Additions: 9, Deletions: 1}},
+			wantVerdict: "blocked",
+			wantReason:  "block label: needs-human",
+		},
+		{
 			name: "blocked: block label alone blocks without the opt-in label",
 			policy: func() *AutomergePolicy {
 				p := verdictPolicy(t, 10, 5000, []string{".github/**"})
@@ -108,20 +125,22 @@ func TestAutomergeVerdict(t *testing.T) {
 			wantReason:  "blocked path: .github/**",
 		},
 		{
-			name:        "blocked: over max_changed_files",
-			policy:      policy,
-			pr:          func() *PullInfo { p := basePR(); p.ChangedFiles = 12; return p }(),
-			files:       []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
+			name:   "blocked: over maxChangedFiles",
+			policy: policy,
+			pr:     func() *PullInfo { p := basePR(); p.ChangedFiles = 12; return p }(),
+			files:  []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
+			// The reason carries the detail class of the board policy modal
+			// (actuals vs. limits), issue #967.
 			wantVerdict: "blocked",
-			wantReason:  "over max_changed_files (12 > 10)",
+			wantReason:  "over maxChangedFiles (12 > 10)",
 		},
 		{
-			name:        "blocked: over max_changed_lines",
+			name:        "blocked: over maxChangedLines",
 			policy:      policy,
 			pr:          func() *PullInfo { p := basePR(); p.Additions = 6000; return p }(),
 			files:       []PullFileDetail{{Filename: "a.go", NoCounts: true}},
 			wantVerdict: "blocked",
-			wantReason:  "over max_changed_lines (6001 > 5000)",
+			wantReason:  "over maxChangedLines (6001 > 5000)",
 		},
 		{
 			name:        "unknown: no policy cached",
@@ -131,11 +150,15 @@ func TestAutomergeVerdict(t *testing.T) {
 			wantVerdict: "unknown",
 		},
 		{
-			name:        "unknown: no file list cached",
-			policy:      policy,
-			pr:          basePR(),
+			// Issue #967: the file list is a verdict INPUT only when a
+			// blocked-path check can run; a label-less policy has none, so a
+			// missing file cache never blocks the verdict (the board card
+			// stamps a policy comparison in the same shape).
+			name:        "label gates carry without a file cache under a label-less policy",
+			policy:      &AutomergePolicy{},
+			pr:          func() *PullInfo { p := basePR(); p.Labels = []string{boardAutomergeLabel}; return p }(),
 			files:       nil,
-			wantVerdict: "unknown",
+			wantVerdict: "eligible",
 		},
 		{
 			name:        "unknown: no PR record cached",
@@ -214,8 +237,8 @@ func TestPublishPREventStampsAutomergeVerdict(t *testing.T) {
 		srv, w, _ := newLifecycleEnv(t)
 		// A pr_opened straight off a webhook: the PR record is cached (with
 		// the opt-in label), but the policy/file caches are not populated
-		// yet — the verdict must fail open to unknown, not claim "blocked"
-		// from missing data.
+		// yet — the verdict must fail open to no chip, not claim "blocked"
+		// from missing data (issue #967: the payload leaves Automerge empty).
 		w.mu.Lock()
 		w.prData["o/r#52"] = &PullInfo{Number: 52, Title: "Fresh PR", State: "open",
 			HTMLURL: "https://github.com/o/r/pull/52", Labels: []string{boardAutomergeLabel}}
@@ -227,8 +250,8 @@ func TestPublishPREventStampsAutomergeVerdict(t *testing.T) {
 			t.Fatalf("pr_opened events = %d, want 1", len(evs))
 		}
 		p := decodeLifecycleEvent(t, evs[0])
-		if p.Automerge != "unknown" || p.AutomergeReason != "" {
-			t.Fatalf("stamped verdict = (%q, %q), want (unknown, \"\")", p.Automerge, p.AutomergeReason)
+		if p.Automerge != "" || p.AutomergeReason != "" {
+			t.Fatalf("stamped verdict = (%q, %q), want (\"\", \"\") (no chip on unknown)", p.Automerge, p.AutomergeReason)
 		}
 	})
 }

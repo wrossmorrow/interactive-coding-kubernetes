@@ -442,7 +442,7 @@ func TestAutomergeVerdictCountsExcludedLines(t *testing.T) {
 
 	// Same inputs, tighter cap: the reason must report the COUNTED lines.
 	seedVerdictCache(w, excludeBoth(50), countedFiles, countedPR())
-	if v, reason := w.automergeVerdict("o/r", 52); v != "blocked" || reason != "over max_changed_lines (70 > 50)" {
+	if v, reason := w.automergeVerdict("o/r", 52); v != "blocked" || reason != "over maxChangedLines (70 > 50)" {
 		t.Fatalf("verdict = (%q, %q), want blocked with counted-line reason", v, reason)
 	}
 }

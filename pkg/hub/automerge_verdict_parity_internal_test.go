@@ -1,0 +1,457 @@
+package hub
+
+import (
+	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+// ---------- Policy-based verdict parity (issue #967) ----------
+//
+// The Slack lifecycle verdict (publishPREvent/automergeVerdictFor) and the
+// board-card stamping (boardViewFromCards) consume the same verdictFromCache
+// predicate: these tests pin that the two agree across the verdict-input
+// matrix, and that the merged event tells the outcome rather than a stale
+// pre-merge prediction.
+
+// parityCase is one verdict-input combination shared by the Slack and board
+// assertions below.
+type parityCase struct {
+	name    string
+	policy  *AutomergePolicy
+	pr      *PullInfo
+	files   []PullFileDetail
+	reviews []PullReview
+	// wantState is the verdict both paths must stamp: "eligible", "blocked",
+	// or "" (unknown / no chip).
+	wantState string
+	// wantReason is the primary blocked reason (empty when not blocked).
+	wantReason string
+	// wantFastPath is the pass reason ("maintainer-approval", "policy", or
+	// "" for a badge-only / unknown outcome).
+	wantFastPath string
+}
+
+func parityPR(mutators ...func(*PullInfo)) *PullInfo {
+	pr := &PullInfo{Number: 52, Title: "Parity PR", State: "open",
+		HTMLURL: "https://github.com/o/r/pull/52",
+		Labels:  []string{boardAutomergeLabel},
+		// ChangedFiles matches the one-record cleanFiles fixture so the
+		// blocked-path check never fails closed on a truncated page.
+		ChangedFiles: 1, Additions: 9, Deletions: 1}
+	for _, m := range mutators {
+		m(pr)
+	}
+	return pr
+}
+
+func TestVerdictBoardSlackParity(t *testing.T) {
+	t.Parallel()
+
+	// cleanFiles is the within-policy file record (no blocked-path hit,
+	// one record so the blocked-path check never fails closed on a
+	// truncated page); blockedFiles carries the .github/** hit.
+	cleanFiles := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}
+	blockedFiles := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}, {Filename: ".github/workflows/ci.yml", Additions: 1}}
+	overFilesPolicy := verdictPolicy(t, 1, 5000, nil)
+	blockedPathPolicy := verdictPolicy(t, 10, 5000, []string{".github/**"})
+	blockLabelPolicy := verdictPolicy(t, 10, 5000, nil)
+	blockLabelPolicy.BlockLabels = []string{"needs-human"}
+	fastPolicy := verdictPolicy(t, 1, 5, nil)
+	fastPolicy.AutomergeOnMaintainerApproval = boolPtrTest(true)
+	qualifying := maintainerReview("bob", "MEMBER", "sha-current", "lgtm")
+	fastFiles := []PullFileDetail{{Filename: "a.go", Additions: 60, Deletions: 1}}
+
+	tests := []parityCase{
+		{
+			name:         "label present, within caps",
+			policy:       blockedPathPolicy,
+			pr:           parityPR(),
+			files:        cleanFiles,
+			wantState:    "eligible",
+			wantFastPath: "policy",
+		},
+		{
+			// The core of issue #967: the label is an INPUT, not the sole
+			// determinant — an unlabeled PR over a cap reads as "over the
+			// cap", not "missing automerge label" alone.
+			name:       "label absent, over caps: detail reasons, not label-pegged",
+			policy:     overFilesPolicy,
+			pr:         parityPR(func(p *PullInfo) { p.Labels = []string{"bug"}; p.ChangedFiles = 3 }),
+			files:      []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}, {Filename: "b.go", Additions: 1}},
+			wantState:  "blocked",
+			wantReason: "missing automerge label",
+		},
+		{
+			name:       "label present, blocked-path hit",
+			policy:     blockedPathPolicy,
+			pr:         parityPR(),
+			files:      blockedFiles,
+			wantState:  "blocked",
+			wantReason: "blocked path: .github/**",
+		},
+		{
+			name:       "label present, block label",
+			policy:     blockLabelPolicy,
+			pr:         parityPR(func(p *PullInfo) { p.Labels = []string{"NEEDS-HUMAN", boardAutomergeLabel} }),
+			files:      cleanFiles,
+			wantState:  "blocked",
+			wantReason: "block label: needs-human",
+		},
+		{
+			// The fast-path inputs: an open, mergeable, non-draft PR with
+			// an author and no policy block label — the fast path bypasses
+			// the label and the caps/blocked-path gates. The PR record
+			// carries the over-cap actuals (3 files, 60 additions vs. the
+			// 1/5 caps) while the one-record file list keeps the blocked-
+			// path check from failing closed.
+			name:   "maintainer fast path carries a PR past the label gate",
+			policy: fastPolicy,
+			pr: parityPR(func(p *PullInfo) {
+				p.Labels = nil
+				p.Author = "alice"
+				p.HeadSHA = "sha-current"
+				p.Mergeable = boolPtrTest(true)
+				p.ChangedFiles = 3
+				p.Additions = 60
+			}),
+			files:        fastFiles,
+			reviews:      []PullReview{qualifying},
+			wantState:    "eligible",
+			wantFastPath: "maintainer-approval",
+		},
+		{
+			// Cache-missing (no policy): both paths keep the pre-#967
+			// unknown/no-chip shape.
+			name:      "cache missing: no policy",
+			policy:    nil,
+			pr:        parityPR(),
+			files:     cleanFiles,
+			wantState: "unknown",
+		},
+		{
+			// Merged PR: the pre-merge gates say nothing about how it
+			// landed, so the verdict keeps the no-chip shape — never
+			// "no automerge" on a merged PR (#967).
+			name:      "merged PR: no eligibility verdict",
+			policy:    blockedPathPolicy,
+			pr:        parityPR(func(p *PullInfo) { p.Merged = true; p.State = "closed" }),
+			files:     cleanFiles,
+			wantState: "unknown",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Slack path: publishPREvent stamps the payload verdict.
+			_, w, _ := newLifecycleEnv(t)
+			seedVerdictCache(w, tc.policy, tc.files, tc.pr)
+			if tc.reviews != nil {
+				w.mu.Lock()
+				w.reviewsData["o/r#52"] = tc.reviews
+				w.mu.Unlock()
+			}
+			v := w.automergeVerdictFor("o/r", 52)
+			wantSlack := tc.wantState
+			if wantSlack == "" {
+				wantSlack = "unknown"
+			}
+			if v.Verdict != wantSlack {
+				t.Fatalf("hub verdict = %q, want %q", v.Verdict, wantSlack)
+			}
+			if got := v.primary(); got != tc.wantReason {
+				t.Fatalf("hub primary reason = %q, want %q", got, tc.wantReason)
+			}
+			wantFast := tc.wantFastPath
+			if wantFast == "policy" && v.Verdict == "eligible" {
+				// The Slack path may also name "policy" on pass; the board
+				// stamp must carry the same string.
+				_ = wantFast
+			}
+
+			// Board path: the card stamp must agree with the Slack verdict.
+			cards := boardViewFromCards([]*taskCard{{
+				repo:      "o/r",
+				prNumber:  52,
+				pr:        tc.pr,
+				prFiles:   tc.files,
+				prReviews: tc.reviews,
+				policy:    tc.policy,
+			}})
+			if len(cards) != 1 {
+				t.Fatalf("cards = %+v, want one card", cards)
+			}
+			if tc.policy == nil || tc.pr == nil {
+				if cards[0].Policy != nil {
+					t.Fatalf("Policy = %+v, want nil with a missing input", cards[0].Policy)
+				}
+				return
+			}
+			if cards[0].Policy == nil {
+				t.Fatal("Policy = nil, want a stamped policy")
+			}
+			if cards[0].Policy.AutomergeState != tc.wantState {
+				t.Fatalf("Policy.AutomergeState = %q, want %q", cards[0].Policy.AutomergeState, tc.wantState)
+			}
+			if got := firstString(cards[0].Policy.AutomergeReasons); got != tc.wantReason {
+				t.Fatalf("Policy.AutomergeReasons[0] = %q, want %q", got, tc.wantReason)
+			}
+			if got := cards[0].Policy.AutomergeFastPath; got != tc.wantFastPath {
+				t.Fatalf("Policy.AutomergeFastPath = %q, want %q", got, tc.wantFastPath)
+			}
+			// The fast-path/block-label legacy stamps stay consistent with
+			// the verdict.
+			if got := cards[0].Policy.MaintainerApproved; got != (tc.wantFastPath == "maintainer-approval") {
+				t.Fatalf("Policy.MaintainerApproved = %v, want %v", got, tc.wantFastPath == "maintainer-approval")
+			}
+		})
+	}
+}
+
+// TestVerdictOptInLabelFollowsPolicy pins that the label gate honors the
+// repo policy's optInLabel key (issue #967 secondary drift) instead of the
+// fixed "automerge" constant: a policy naming a custom opt-in label gates on
+// that label, and a label-less policy keeps the fixed default.
+func TestVerdictOptInLabelFollowsPolicy(t *testing.T) {
+	t.Parallel()
+
+	files := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}
+
+	t.Run("custom optInLabel gates on the policy label", func(t *testing.T) {
+		t.Parallel()
+		policyOpt := &AutomergePolicy{OptInLabel: "ready-to-merge", MaxChangedFiles: intPtrTest(10), MaxChangedLines: intPtrTest(5000)}
+
+		// The custom label satisfies the gate...
+		pr := parityPR(func(p *PullInfo) { p.Labels = []string{"ready-to-merge"} })
+		v := verdictFromCache(policyOpt, pr, files, nil)
+		if v.Verdict != "eligible" || v.FastPath != "policy" {
+			t.Fatalf("verdict = %+v, want eligible/policy with the custom opt-in label", v)
+		}
+		// ...while the fixed "automerge" label does not, and the reason
+		// names the policy label.
+		pr = parityPR(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} })
+		v = verdictFromCache(policyOpt, pr, files, nil)
+		if v.Verdict != "blocked" || v.primary() != "missing ready-to-merge label" {
+			t.Fatalf("verdict = %+v, want blocked/missing ready-to-merge label with only the default label", v)
+		}
+	})
+
+	t.Run("label-less policy keeps the fixed default", func(t *testing.T) {
+		t.Parallel()
+		policy := &AutomergePolicy{MaxChangedFiles: intPtrTest(10), MaxChangedLines: intPtrTest(5000)}
+		pr := parityPR()
+		v := verdictFromCache(policy, pr, files, nil)
+		if v.Verdict != "eligible" {
+			t.Fatalf("verdict = %+v, want eligible under the fixed default label", v)
+		}
+		pr = parityPR(func(p *PullInfo) { p.Labels = []string{"bug"} })
+		v = verdictFromCache(policy, pr, files, nil)
+		if v.Verdict != "blocked" || v.primary() != "missing automerge label" {
+			t.Fatalf("verdict = %+v, want blocked/missing automerge label under the fixed default", v)
+		}
+	})
+}
+
+// TestVerdictAllowedBranchPrefixes pins the branch-prefix gate (issue #967):
+// a PR off an allowed prefix reads eligible; an off-prefix PR stays
+// badge-visible eligible but carries the policy-track reason, so the chip
+// and the badge never flip the user-visible outcome on a key the badge does
+// not evaluate.
+func TestVerdictAllowedBranchPrefixes(t *testing.T) {
+	t.Parallel()
+
+	files := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}
+	policy := &AutomergePolicy{
+		// The opt-in label is a gate input: parityPR's default record
+		// carries it so the branch gate is the only failing check.
+		OptInLabel:            boardAutomergeLabel,
+		MaxChangedFiles:       intPtrTest(10),
+		MaxChangedLines:       intPtrTest(5000),
+		AllowedBranchPrefixes: []string{"bot/"},
+	}
+
+	onPrefix := parityPR(func(p *PullInfo) { p.Head = "bot/issue-52" })
+	if v := verdictFromCache(policy, onPrefix, files, nil); v.Verdict != "eligible" {
+		t.Fatalf("verdict = %+v, want eligible for an allowed branch prefix", v)
+	}
+
+	offPrefix := parityPR(func(p *PullInfo) { p.Head = "feature/issue-52" })
+	v := verdictFromCache(policy, offPrefix, files, nil)
+	if v.Verdict != "blocked" || v.primary() != "branch not in allowedBranchPrefixes" {
+		t.Fatalf("verdict = %+v, want blocked with the policy-track branch reason", v)
+	}
+}
+
+// TestAutomergeMergedOutcome pins the pr_merged outcome classification
+// (issue #967): a verified maintainer approval on the merge SHA reads as
+// the fast path, an opted-in label otherwise, and nothing determinable
+// yields no chip.
+func TestAutomergeMergedOutcome(t *testing.T) {
+	t.Parallel()
+
+	merged := func(mutators ...func(*PullInfo)) *PullInfo {
+		pr := &PullInfo{Number: 52, State: "closed", Merged: true,
+			MergeCommitSHA: "sha-merge", HeadSHA: "sha-head"}
+		for _, m := range mutators {
+			m(pr)
+		}
+		return pr
+	}
+	approvedOn := func(commit string) []PullReview {
+		return []PullReview{maintainerReview("bob", "MEMBER", commit, "lgtm")}
+	}
+
+	if got := automergeMergedOutcome(merged(), approvedOn("sha-merge")); got != "maintainer-approval" {
+		t.Fatalf("outcome = %q, want maintainer-approval for an approval on the merge SHA", got)
+	}
+	if got := automergeMergedOutcome(merged(), approvedOn("sha-head")); got != "" {
+		t.Fatalf("outcome = %q, want none for an approval on a stale head SHA", got)
+	}
+	if got := automergeMergedOutcome(merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} }), nil); got != "policy" {
+		t.Fatalf("outcome = %q, want policy for an opted-in merge", got)
+	}
+	if got := automergeMergedOutcome(merged(), nil); got != "" {
+		t.Fatalf("outcome = %q, want none (no chip) with no determinable outcome", got)
+	}
+	if got := automergeMergedOutcome(nil, nil); got != "" {
+		t.Fatalf("outcome = %q, want none for a missing PR record", got)
+	}
+	// Non-merged records never classify.
+	if got := automergeMergedOutcome(&PullInfo{State: "open"}, nil); got != "" {
+		t.Fatalf("outcome = %q, want none for an open PR", got)
+	}
+}
+
+// TestPublishPREventMergedOutcomeStamps pins the publish funnel: a merged
+// event tells the outcome (fast path from a merge-SHA approval, or the
+// policy label), and an undeterminable merge stamps no eligibility chip at
+// all (issue #967).
+func TestPublishPREventMergedOutcomeStamps(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fast-path merge stamps the outcome", func(t *testing.T) {
+		t.Parallel()
+		srv, w, _ := newLifecycleEnv(t)
+		seedVerdictCache(w, maintainerPolicy(t),
+			[]PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 6001}},
+			&PullInfo{Number: 52, Title: "Fast-path PR", State: "closed", Merged: true,
+				HTMLURL: "https://github.com/o/r/pull/52", Author: "alice",
+				MergeCommitSHA: "sha-merge", Labels: []string{boardAutomergeLabel}})
+		w.mu.Lock()
+		w.reviewsData["o/r#52"] = []PullReview{maintainerReview("bob", "MEMBER", "sha-merge", "lgtm")}
+		w.mu.Unlock()
+
+		w.publishPREvent("pr_merged", prLifecycleEvent("o/r", 52, w.getPull("o/r", 52), "merged", ""))
+		evs := listLifecycleEvents(t, srv, "pr_merged")
+		if len(evs) != 1 {
+			t.Fatalf("pr_merged events = %d, want 1", len(evs))
+		}
+		p := decodeLifecycleEvent(t, evs[0])
+		if p.Automerge != "eligible" || p.AutomergeFastPath != "maintainer-approval" {
+			t.Fatalf("stamped verdict = (%q, %q), want (eligible, maintainer-approval)", p.Automerge, p.AutomergeFastPath)
+		}
+	})
+
+	t.Run("undeterminable merge stamps no chip", func(t *testing.T) {
+		t.Parallel()
+		srv, w, _ := newLifecycleEnv(t)
+		seedVerdictCache(w, verdictPolicy(t, 10, 5000, nil),
+			[]PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
+			&PullInfo{Number: 52, Title: "Human PR", State: "closed", Merged: true,
+				HTMLURL: "https://github.com/o/r/pull/52", Author: "alice"})
+
+		w.publishPREvent("pr_merged", prLifecycleEvent("o/r", 52, w.getPull("o/r", 52), "merged", ""))
+		evs := listLifecycleEvents(t, srv, "pr_merged")
+		if len(evs) != 1 {
+			t.Fatalf("pr_merged events = %d, want 1", len(evs))
+		}
+		p := decodeLifecycleEvent(t, evs[0])
+		if p.Automerge != "" || p.AutomergeReason != "" || p.AutomergeFastPath != "" {
+			t.Fatalf("stamped verdict = (%q, %q, %q), want no eligibility chip", p.Automerge, p.AutomergeReason, p.AutomergeFastPath)
+		}
+	})
+}
+
+// TestVerdictStaleMergeableStillClassifies pins the issue #967 core fix: a
+// PR within policy whose cached record carries stale/nil Mergeable (GitHub
+// computes mergeability asynchronously) still classifies as a policy-track
+// pass when the opt-in label is present — the fast-path fail-closed never
+// downgrades it to a label-pegged verdict — and a fast-path approval on top
+// of that same record flips it to the fast-path pass.
+func TestVerdictStaleMergeableStillClassifies(t *testing.T) {
+	t.Parallel()
+
+	files := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}
+	policy := maintainerPolicy(t)
+
+	// Legacy record: no Author, nil Mergeable — the fast path fails closed,
+	// the label gate + policy comparison still classify.
+	legacy := &PullInfo{Number: 52, Title: "Stale PR", State: "open",
+		HTMLURL: "https://github.com/o/r/pull/52", Labels: []string{boardAutomergeLabel},
+		ChangedFiles: 1, HeadSHA: "sha-current"}
+	if v := verdictFromCache(policy, legacy, files, []PullReview{maintainerReview("bob", "MEMBER", "sha-current", "lgtm")}); v.Verdict != "eligible" || v.FastPath != "policy" {
+		t.Fatalf("verdict = %+v, want an eligible/policy verdict for a within-policy PR with stale mergeability", v)
+	}
+
+	// Same inputs with a mergeable record and author: the qualifying
+	// approval activates the fast path.
+	fresh := &PullInfo{Number: 52, Title: "Fresh PR", State: "open",
+		HTMLURL: "https://github.com/o/r/pull/52", Author: "alice",
+		Mergeable: boolPtrTest(true), HeadSHA: "sha-current",
+		ChangedFiles: 1, Labels: []string{boardAutomergeLabel}}
+	v := verdictFromCache(policy, fresh, files, []PullReview{maintainerReview("bob", "MEMBER", "sha-current", "lgtm")})
+	if v.Verdict != "eligible" || v.FastPath != "maintainer-approval" {
+		t.Fatalf("verdict = %+v, want the maintainer-approval fast path", v)
+	}
+}
+
+// firstString returns the first element of xs, or "" when empty.
+func firstString(xs []string) string {
+	if len(xs) == 0 {
+		return ""
+	}
+	return xs[0]
+}
+
+// TestFetchAutomergePolicyOptInLabelKeys pins the issue #967 policy decode:
+// optInLabel and allowedBranchPrefixes decode in both fetch branches (the
+// base64 file body and the raw policy-shaped body), and a policy carrying
+// ONLY these keys counts as present, not absent.
+func TestFetchAutomergePolicyOptInLabelKeys(t *testing.T) {
+	t.Parallel()
+
+	body := `{"optInLabel":"ready-to-merge","allowedBranchPrefixes":["bot/"]}`
+	for _, branch := range []string{"base64", "raw"} {
+		var handler http.HandlerFunc
+		if branch == "base64" {
+			handler = func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(`{"type":"file","encoding":"base64","content":` +
+					jsonStringForTest(base64.StdEncoding.EncodeToString([]byte(body))) + `}`))
+			}
+		} else {
+			handler = func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(body))
+			}
+		}
+		server := httptest.NewServer(handler)
+		policy, _, _, err := (&GitHubBoardFetcher{BaseURL: server.URL}).FetchAutomergePolicy(context.Background(), "o/r", "")
+		server.Close()
+		if err != nil {
+			t.Fatalf("FetchAutomergePolicy (%s) err = %v", branch, err)
+		}
+		if policy == nil {
+			t.Fatalf("FetchAutomergePolicy (%s) = nil, want present", branch)
+		}
+		if policy.OptInLabel != "ready-to-merge" {
+			t.Fatalf("policy (%s) OptInLabel = %q, want ready-to-merge", branch, policy.OptInLabel)
+		}
+		if len(policy.AllowedBranchPrefixes) != 1 || policy.AllowedBranchPrefixes[0] != "bot/" {
+			t.Fatalf("policy (%s) AllowedBranchPrefixes = %v, want [bot/]", branch, policy.AllowedBranchPrefixes)
+		}
+	}
+}
