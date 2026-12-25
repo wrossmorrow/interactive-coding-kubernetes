@@ -13724,6 +13724,23 @@ test("buildCardFlowDAG: pre-JobStore fallback — sessions-only cards stay order
   for (const n of dag.nodes) assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y));
 });
 
+test("buildCardFlowDAG: falsy repo never joins an empty-string-keyed deployments entry (issue #958)", async () => {
+  const env = await flowModelEnv();
+  // The exit-lane deploy lookup must use ONE repo key for both the guard and
+  // the read (the old code guarded with "" but re-read String(card.repo),
+  // i.e. "undefined"/"null"), and a falsy repo must skip the deploy lane
+  // entirely so an ""-keyed deployments map can never leak deploy nodes.
+  const card = cfCard({ repo: "", sessions: [] });
+  const dag = cfDag(env, card, [], { deployments: { "": [{ tag: "v9.9.9", environment: "prod", health: "healthy" }] } });
+  assert.equal(cfNodesOf(dag, "deploy").length, 0, "falsy repo renders no deploy nodes even with an empty-string-keyed deployments map");
+  assert.ok(dag.edges.every((e) => !String(e.to).startsWith("deploy:")), "no edges into a deploy node");
+  // The release node still renders (it links to the card's repo), and a
+  // real repo still matches its deployments under the same single key.
+  assert.equal(cfNodesOf(dag, "release").length, 1, "release node unaffected");
+  const real = cfDag(env, cfCard({ sessions: [] }), [], { deployments: { "alpha/repo": [{ tag: "v9.9.9", environment: "prod", health: "healthy" }] } });
+  assert.equal(cfNodesOf(real, "deploy").length, 1, "real repo still matches boardData.deployments[repo]");
+});
+
 test("cardFlowDotClass: main-build verdict vocabulary maps onto dot tones, never dim (issue #956 review)", async () => {
   const env = await flowModelEnv();
   const dot = (s) => env.context.cardFlowDotClass({ status: s });
