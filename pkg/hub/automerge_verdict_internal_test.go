@@ -255,3 +255,74 @@ func TestPublishPREventStampsAutomergeVerdict(t *testing.T) {
 		}
 	})
 }
+
+// TestVerdictExplicitZeroCaps pins the reason gates against an explicit
+// zero-valued cap (issue #967 review): "maxChangedFiles": 0 /
+// "maxChangedLines": 0 are real caps that any change violates — the gates
+// read the Within* predicate (which withinPolicy keeps true only when the
+// key is absent), never the decoded cap value, so an explicit 0 can never
+// fail open to "eligible" on both the badge and the chip.
+func TestVerdictExplicitZeroCaps(t *testing.T) {
+	t.Parallel()
+
+	files := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}
+
+	// Zero file cap + a PR with changes: blocked with the actuals-vs-limits
+	// reason, not a silent pass.
+	policy := &AutomergePolicy{MaxChangedFiles: intPtrTest(0), MaxChangedLines: intPtrTest(5000)}
+	v := verdictFromCache(policy, parityPR(), files, nil)
+	if v.Verdict != "blocked" || v.primary() != "over maxChangedFiles (1 > 0)" {
+		t.Fatalf("verdict = %+v, want blocked/over maxChangedFiles (1 > 0) with a zero file cap", v)
+	}
+	// Zero line cap + a PR with changes: blocked with the counted-lines
+	// reason (10 counted vs. the 0 cap).
+	policy = &AutomergePolicy{MaxChangedFiles: intPtrTest(10), MaxChangedLines: intPtrTest(0)}
+	v = verdictFromCache(policy, parityPR(), files, nil)
+	if v.Verdict != "blocked" || v.primary() != "over maxChangedLines (10 > 0)" {
+		t.Fatalf("verdict = %+v, want blocked/over maxChangedLines (10 > 0) with a zero line cap", v)
+	}
+	// The same zero caps pass a truly unchanged PR: the bare predicate is
+	// about the actuals, not the cap being "set".
+	empty := parityPR(func(p *PullInfo) { p.ChangedFiles = 0; p.Additions = 0; p.Deletions = 0 })
+	v = verdictFromCache(&AutomergePolicy{MaxChangedFiles: intPtrTest(0), MaxChangedLines: intPtrTest(0)}, empty, nil, nil)
+	if v.Verdict != "eligible" {
+		t.Fatalf("verdict = %+v, want eligible for an unchanged PR under zero caps", v)
+	}
+}
+
+// TestVerdictUncachedFileListNotTruncated pins the missing-file-cache
+// distinction (issue #967 review): a never-cached file list (nil — e.g. a
+// pr_opened straight off a webhook before the first poll sweep) is a
+// missing verdict input and keeps the "unknown"/no-chip shape instead of
+// citing the /files 100-record page cap for data that was never fetched,
+// while a list that WAS fetched but came back short stays blocked on the
+// truncation tripwire. A policy without blockedPaths never fails closed on
+// a nil list at all.
+func TestVerdictUncachedFileListNotTruncated(t *testing.T) {
+	t.Parallel()
+
+	blockedPolicy := &AutomergePolicy{
+		MaxChangedFiles: intPtrTest(10), MaxChangedLines: intPtrTest(5000),
+		BlockedPaths: []string{".github/**"},
+	}
+
+	// Never cached: unknown, no truncated-page reason.
+	v := verdictFromCache(blockedPolicy, parityPR(), nil, nil)
+	if v.Verdict != "unknown" || v.primary() != "" {
+		t.Fatalf("verdict = %+v, want unknown with no reason for a never-cached file list", v)
+	}
+
+	// Fetched but short of ChangedFiles: still blocked on the tripwire.
+	short := parityPR(func(p *PullInfo) { p.ChangedFiles = 2 })
+	v = verdictFromCache(blockedPolicy, short, []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}, nil)
+	if v.Verdict != "blocked" || v.primary() != "blocked-path check incomplete: file list truncated by the /files 100-record cap" {
+		t.Fatalf("verdict = %+v, want blocked with the truncation reason for a short fetched list", v)
+	}
+
+	// No blockedPaths declared: a nil list never trips the check.
+	noBlocked := &AutomergePolicy{MaxChangedFiles: intPtrTest(10), MaxChangedLines: intPtrTest(5000)}
+	v = verdictFromCache(noBlocked, parityPR(), nil, nil)
+	if v.Verdict != "eligible" {
+		t.Fatalf("verdict = %+v, want eligible for a nil file list under a blockedPaths-less policy", v)
+	}
+}

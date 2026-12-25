@@ -251,9 +251,10 @@ type PRLifecycleEvent struct {
 	Additions    int    `json:"additions,omitempty"`
 	Deletions    int    `json:"deletions,omitempty"`
 	// Automerge is the merge-gate verdict for this PR at publish time
-	// (issue #785): "eligible", "blocked", or "unknown" (the verdict
-	// inputs — policy, file list, PR record — are not cached yet; the
-	// notifier renders no chip for unknown). See automergeVerdict.
+	// (issue #785, policy-based since #967): "eligible" or "blocked". Empty
+	// when the verdict inputs (policy, file list, PR record) are not cached
+	// yet or a merged PR has no determinable outcome — the notifier renders
+	// no chip for either. See automergeVerdict.
 	Automerge string `json:"automerge,omitempty"`
 	// AutomergeFastPath names the passing gate behind an "eligible" verdict:
 	// "maintainer-approval" (gar v0.15.0 automergeOnMaintainerApproval fast
@@ -333,10 +334,10 @@ type AutomergePolicy struct {
 	OptInLabel string `json:"optInLabel,omitempty"`
 	// AllowedBranchPrefixes mirrors gar allowedBranchPrefixes: a PR whose
 	// head branch matches none of the prefixes is not automergeable. Nil =
-	// the key is absent → no branch gate. The board badge does not evaluate
-	// this key, so the hub verdict reports it alongside the label as a
-	// policy-track reason rather than flipping the badge-visible outcome on
-	// its own (issue #967).
+	// the key is absent → no branch gate. The shared verdict predicate
+	// (verdictFromCache) evaluates this key on every path, so a prefix miss
+	// flips both the board badge and the Slack chip to "blocked" with an
+	// explicit policy-track reason (issue #967).
 	AllowedBranchPrefixes []string `json:"allowedBranchPrefixes,omitempty"`
 	MaxChangedFiles       *int     `json:"maxChangedFiles"`
 	MaxChangedLines       *int     `json:"maxChangedLines"`
