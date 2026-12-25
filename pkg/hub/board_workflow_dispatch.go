@@ -178,9 +178,10 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	// empty version refuses the cut instead of cutting a whitespace tag),
 	// and a padded " true" dry_run dispatches as "true" so a string-
 	// comparing workflow and the hub agree it is a dry run. This write-back
-	// is a deliberate normalization of these two known keys only — no other
-	// inputs are touched, and dispatches without a version input keep the
-	// caller's payload verbatim. (The write-back was first attempted in PR
+	// is a deliberate normalization of these two known keys only, trimmed on
+	// every dispatch whenever present — version input or not: a version-less
+	// dispatch still dispatches a trimmed dry_run, and every other input key
+	// is never touched. (The write-back was first attempted in PR
 	// #971 but reverted for scope reasons, not correctness.)
 	if _, ok := req.Inputs["version"]; ok {
 		req.Inputs["version"] = strings.TrimSpace(req.Inputs["version"])

@@ -334,7 +334,8 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 // version dispatches as the trimmed tag (ledger stamp and watch follow the
 // trimmed value), and a padded " true" dry_run dispatches as "true" so a
 // string-comparing workflow and the hub agree it is a dry run — nothing
-// arms. A dispatch without a version input keeps its payload verbatim.
+// arms. Both keys are trimmed on every dispatch whenever present, so a
+// dispatch without a version input keeps everything except dry_run verbatim.
 func TestReleaseWatchBoardWorkflowDispatchNormalizesPayload(t *testing.T) {
 	t.Parallel()
 
@@ -426,8 +427,9 @@ func TestReleaseWatchBoardWorkflowDispatchNormalizesPayload(t *testing.T) {
 		t.Fatalf("whitespace-version armed watches = %d, want 0", n)
 	}
 
-	// Non-release dispatch (no version input): payload stays verbatim — the
-	// normalization touches only the two known release-cut keys.
+	// Non-release dispatch (no version input): everything except dry_run
+	// stays verbatim — dry_run is still trimmed (normalization touches only
+	// the two known release-cut keys, on every dispatch).
 	gh4 := &cutWatchGH{}
 	srv4 := newCutWatchServer(t, gh4)
 	rec = postBoardCutJSON(t, srv4, "/api/board/workflow-dispatches", map[string]any{
