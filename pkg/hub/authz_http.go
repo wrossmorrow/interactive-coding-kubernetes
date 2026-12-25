@@ -177,6 +177,33 @@ func (s *Server) requireSessionWrite(w http.ResponseWriter, r *http.Request, met
 	return false
 }
 
+// requireSessionWriteForID is the shared session-write gate for the
+// client-supplied session_id on board-action payloads (issue #691,
+// generalized by issue #960): under enforcement a KNOWN session must permit
+// the caller's write (requireSessionWrite); an unknown session id fails open
+// (matching handleBoardCreateIssue's fail-open metadata stitching) and a
+// store error answers 503. Shared by handleBoardCreateIssue,
+// handleBoardCreateRelease, handleBoardCreateTag, and
+// handleBoardWorkflowDispatch — identical behavior at every site. With no
+// enforcement or an empty session id it is a no-op and returns true.
+func (s *Server) requireSessionWriteForID(w http.ResponseWriter, r *http.Request, sessionID string) bool {
+	if !s.enforceAuthz || sessionID == "" {
+		return true
+	}
+	meta, err := s.state.Get(r.Context(), sessionID)
+	if err != nil {
+		if !errors.Is(err, sessions.ErrNotFound) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
+			return false
+		}
+		return true // unknown session: fail open
+	}
+	if meta == nil {
+		return true
+	}
+	return s.requireSessionWrite(w, r, meta)
+}
+
 // guardSessionWrite wraps a session action handler with the write gate:
 // the target session's repo (resolved from its metadata) must permit
 // PermWrite+. An unknown session id falls through to the wrapped handler's

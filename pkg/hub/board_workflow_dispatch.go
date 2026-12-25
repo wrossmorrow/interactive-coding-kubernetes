@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/wrossmorrow/k8s-agents/pkg/hub/state"
 )
@@ -103,12 +104,16 @@ func (s *Server) findReleaseWorkflow(ctx context.Context, token, repo string) (p
 // dispatch-aware cut core). Since issue #797 (JobRunner Phase 3.1) it is a
 // thin shim over the provider-agnostic JobRunner seam: the runner performs
 // the identical API call and best-effort persists the queued ledger row.
-func (s *Server) dispatchReleaseWorkflow(ctx context.Context, token, repo, workflow, ref string, inputs map[string]string) (*state.Job, error) {
+// kind/tag stamp the ledger row (issue #933 parity, issue #960): a release
+// cut records Kind=release with the cut tag on ExternalRef.Tag; every other
+// dispatch keeps Kind=other and no tag.
+func (s *Server) dispatchReleaseWorkflow(ctx context.Context, token, repo, workflow, ref string, kind state.JobKind, tag string, inputs map[string]string) (*state.Job, error) {
 	return s.githubJobRunner(token).Dispatch(ctx, JobSpec{
-		Kind:     state.JobKindOther,
+		Kind:     kind,
 		Repo:     repo,
 		Workflow: workflow,
 		Ref:      ref,
+		Tag:      tag,
 		Inputs:   inputs,
 	})
 }
@@ -124,10 +129,11 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req struct {
-		Repo     string            `json:"repo"`
-		Workflow string            `json:"workflow"`
-		Ref      string            `json:"ref"`
-		Inputs   map[string]string `json:"inputs"`
+		Repo      string            `json:"repo"`
+		Workflow  string            `json:"workflow"`
+		Ref       string            `json:"ref"`
+		Inputs    map[string]string `json:"inputs"`
+		SessionID string            `json:"session_id"`
 	}
 	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
 		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
@@ -136,6 +142,7 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.Workflow = strings.TrimSpace(req.Workflow)
 	req.Ref = strings.TrimSpace(req.Ref)
+	req.SessionID = strings.TrimSpace(req.SessionID)
 	if !validBoardRepo(req.Repo) {
 		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
 		return
@@ -155,10 +162,38 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 		// Repo-scope write gate (issue #583).
 		return
 	}
+	// Session-write gate on the client-supplied session_id (#691, shared
+	// helper issue #960): same behavior as the sibling release/issue/tag
+	// handlers — unknown session fails open.
+	if !s.requireSessionWriteForID(w, r, req.SessionID) {
+		return
+	}
 
-	if _, err := s.dispatchReleaseWorkflow(r.Context(), id.AccessToken, req.Repo, req.Workflow, req.Ref, req.Inputs); err != nil {
+	// Release-cut parity (issues #933/#960): the release.yml dispatch contract
+	// the cut-release modal enforces carries the cut tag as the "version"
+	// input. Mirroring Server.CutRelease's dispatch path, a dispatch carrying
+	// a version input records the ledger row as Kind=release with the tag on
+	// ExternalRef.Tag, so the placeholder row and the webhook deliveries
+	// adopted onto it are tag-attributable and visible to the release watch's
+	// release/deploy-kind scan. Every other dispatch keeps Kind=other and no
+	// tag (this is the version-input heuristic — the input value IS the cut
+	// tag by the release.yml contract).
+	kind := state.JobKindOther
+	var tag string
+	if v := req.Inputs["version"]; v != "" {
+		kind = state.JobKindRelease
+		tag = v
+	}
+
+	if _, err := s.dispatchReleaseWorkflow(r.Context(), id.AccessToken, req.Repo, req.Workflow, req.Ref, kind, tag, req.Inputs); err != nil {
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
+	}
+	// Release watch (issue #960): a non-dry-run release cut made from an
+	// audit session arms the post-cut verifier with the cut tag. A dry-run
+	// cut produces no artifacts, so it never arms.
+	if tag != "" && req.SessionID != "" && req.Inputs["dry_run"] != "true" {
+		s.armReleaseWatch(req.Repo, tag, req.SessionID, time.Now().UTC())
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"success":  true,

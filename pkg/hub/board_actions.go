@@ -191,18 +191,11 @@ func (s *Server) handleBoardCreateIssue(w http.ResponseWriter, r *http.Request) 
 		// Repo-scope write gate (issue #583).
 		return
 	}
-	if s.enforceAuthz && req.SessionID != "" {
-		meta, err := s.state.Get(r.Context(), req.SessionID)
-		if err != nil {
-			if !errors.Is(err, sessions.ErrNotFound) {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "session store unavailable"})
-				return
-			}
-		} else if meta != nil {
-			if !s.requireSessionWrite(w, r, meta) {
-				return
-			}
-		}
+	// Session-write gate on the client-supplied session_id (#691 review,
+	// shared helper issue #960): unknown session fails open, matching the
+	// fail-open metadata stitching below.
+	if !s.requireSessionWriteForID(w, r, req.SessionID) {
+		return
 	}
 	// solve and queue_solve are mutually exclusive (the UI enforces this via
 	// change listeners on the two checkboxes). Accepting both would double-

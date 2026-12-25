@@ -7009,10 +7009,25 @@ test("Cut release modal prefills the next patch tag and POSTs /api/board/tags by
   env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/tags"), { what: "tags POST" });
   const call = env.boardActionCalls().find((c) => c.url === "/api/board/tags");
-  assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234" });
+  assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234", session_id: "sess_1" });
   assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/releases"), "no releases POST by default (tag-only)");
   await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
   assert.equal(env.element("#modal-backdrop").hidden, true, "backdrop closed after success");
+});
+
+// Issue #960: a modal NOT opened from a session (no session id) keeps the
+// tag POST body free of session_id — the field rides only on session-originated
+// cuts, exactly like the releases POST (issue #685).
+test("Cut release tag POST omits session_id when the modal was not opened from a session", async () => {
+  const env = await bootAuditSession();
+  await vm.runInContext("openCutReleaseModal('', 'owner/repo')", env.context);
+  await waitFor(() => env.element("#cut-release-modal").hidden === false, { what: "cut-release modal open" });
+  env.element("#cr-tag").value = "v1.2.4";
+  env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
+  await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/tags"), { what: "tags POST" });
+  const call = env.boardActionCalls().find((c) => c.url === "/api/board/tags");
+  assert.ok(!("session_id" in call.body), "no session_id key when the modal was not opened from a session");
+  assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "" });
 });
 
 // Regression (issue #487): the cut-release repo resolution and the next-patch
@@ -7058,7 +7073,7 @@ test("Cut release tag mode also POSTs /api/board/releases when the Advanced togg
   const calls = env.boardActionCalls().filter((c) => c.url === "/api/board/tags" || c.url === "/api/board/releases");
   assert.equal(calls[0].url, "/api/board/tags", "tag created first");
   assert.equal(calls[1].url, "/api/board/releases", "release created second");
-  assert.deepEqual(calls[0].body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "" });
+  assert.deepEqual(calls[0].body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "", session_id: "sess_1" }, "tag POST carries the audit session id (issue #960)");
   assert.deepEqual(calls[1].body, { repo: "owner/repo", tag_name: "v1.2.4", session_id: "sess_1" }, "release attaches to the existing tag (no target_commitish) and carries the audit session id (issue #685)");
   await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
 });
@@ -7122,7 +7137,7 @@ test("Cut release modal defaults to dispatch mode when the repo has a release wo
   env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/workflow-dispatches"), { what: "dispatch POST" });
   const call = env.boardActionCalls().find((c) => c.url === "/api/board/workflow-dispatches");
-  assert.deepEqual(call.body, { repo: "owner/repo", workflow: "release.yml", ref: "main", inputs: { version: "v1.2.4", dry_run: "false" } });
+  assert.deepEqual(call.body, { repo: "owner/repo", workflow: "release.yml", ref: "main", inputs: { version: "v1.2.4", dry_run: "false" }, session_id: "sess_1" }, "dispatch POST carries the audit session id (issue #960)");
   assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/releases"), "no tag release POST in dispatch mode");
   await waitFor(() => env.element("#cut-release-modal").hidden === true, { what: "modal closed after success" });
 });
@@ -7158,7 +7173,7 @@ test("Cut release escape hatch forces the tag path in a repo with a release work
   env.element("#cut-release-modal")._fire("submit", { preventDefault() {} });
   await waitFor(() => env.boardActionCalls().some((c) => c.url === "/api/board/tags"), { what: "tags POST" });
   const call = env.boardActionCalls().find((c) => c.url === "/api/board/tags");
-  assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234" });
+  assert.deepEqual(call.body, { repo: "owner/repo", tag_name: "v1.2.4", target_commitish: "abc1234", session_id: "sess_1" });
   assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/releases"), "no releases POST by default (tag-only)");
   assert.ok(!env.boardActionCalls().some((c) => c.url === "/api/board/workflow-dispatches"), "no dispatch POST after forcing tag mode");
 });

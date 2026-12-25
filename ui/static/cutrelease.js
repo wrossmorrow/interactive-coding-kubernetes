@@ -168,12 +168,17 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
       const ref = ($("#cr-ref").value || "").trim() || "main";
       const dryRun = !!($("#cr-dry-run") && $("#cr-dry-run").checked);
       // dry_run is the string "true"/"false" per the GitHub dispatch contract.
-      await postBoardAction("/api/board/workflow-dispatches", {
+      // Thread the audit session id onto the dispatch POST (issue #960, as
+      // the releases POST already does, issue #685) so a session-originated
+      // release cut arms the hub's release watch with the cut tag.
+      const dispatchBody = {
         repo,
         workflow: cutReleaseWorkflow.workflow,
         ref,
         inputs: { version: tagName, dry_run: dryRun ? "true" : "false" },
-      });
+      };
+      if (cutReleaseSessionId) dispatchBody.session_id = cutReleaseSessionId;
+      await postBoardAction("/api/board/workflow-dispatches", dispatchBody);
       $("#cut-release-modal").hidden = true;
       $("#modal-backdrop").hidden = true;
       notice("info", `release workflow dispatched for ${repo} (${tagName})`);
@@ -189,7 +194,12 @@ $("#cut-release-modal").addEventListener("submit", async (e) => {
     // so the release is re-attempted instead of hitting 422 "Reference
     // already exists" on the tag.
     if (!cutReleaseTagCreated) {
-      await postBoardAction("/api/board/tags", { repo, tag_name: tagName, target_commitish: commitish });
+      // Thread the audit session id onto the tag POST (issue #960, as the
+      // releases POST already does, issue #685) so a session-originated
+      // tag-only cut arms the hub's release watch with the new tag.
+      const tagBody = { repo, tag_name: tagName, target_commitish: commitish };
+      if (cutReleaseSessionId) tagBody.session_id = cutReleaseSessionId;
+      await postBoardAction("/api/board/tags", tagBody);
       cutReleaseTagCreated = true;
     }
     const also = $("#cr-also-release");

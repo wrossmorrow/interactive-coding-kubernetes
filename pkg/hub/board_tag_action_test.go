@@ -451,3 +451,42 @@ func TestTagExists(t *testing.T) {
 		t.Fatalf("existence check auth = %q, want the caller-supplied token", reqs[0].Auth)
 	}
 }
+
+// TestHandleBoardCreateTagSessionID: the optional session_id (issue #960,
+// threaded from the cut-release modal like the releases POST, issue #685) is
+// accepted and trimmed like the sibling fields, and never rides upstream —
+// the tag POST stays the same three-call user-token flow. The release-watch
+// arming it drives is asserted in TestReleaseWatchArmedByBoardTagAction and
+// the session-write gate in
+// TestRepoScopeBoardCreateTagAndDispatchGuardsTargetSession.
+func TestHandleBoardCreateTagSessionID(t *testing.T) {
+	t.Parallel()
+	gh := tagFakeGitHub()
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+	h := srv.Routes()
+
+	rec := boardPost(t, h, "/api/board/tags", map[string]any{
+		"repo": "o/r", "tag_name": "v1.2.3", "session_id": "  s-audit  ",
+	}, boardTagHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// Same upstream shape as the no-session flow: repo, commit, ref — with
+	// session_id nowhere on the wire.
+	reqs := gh.recorded()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 upstream requests (repo, commit, ref), got %d: %+v", len(reqs), reqs)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[2].Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ref"] != "refs/tags/v1.2.3" {
+		t.Fatalf("ref = %v, want exactly refs/tags/v1.2.3", body["ref"])
+	}
+	if _, ok := body["session_id"]; ok {
+		t.Fatalf("session_id leaked upstream: %s", reqs[2].Body)
+	}
+}
