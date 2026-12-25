@@ -1610,3 +1610,502 @@ function openDeployModal(d) {
 
 const flowDeployCloseBtn = $("#deploy-modal-close");
 if (flowDeployCloseBtn) flowDeployCloseBtn.onclick = () => dismissModal();
+
+// ──────────────────────────────────────────────── Card Detail: Flow tab (issue #956)
+
+// buildCardFlowDAG(card, jobs, boardData) — pure, DOM-free stacked-rounds
+// execution DAG for ONE card: the Plan → Issue → Solve → CI/Review rounds →
+// Merge → Release journey with the review ↔ fix iteration loop and
+// escalation signals made visible (the card-level sibling of buildFlowDAG's
+// repo-wide layered DAG). Jobs are JobStore ledger rows (GET
+// /api/tasks/{id}/jobs, cached in jobsByTask); rounds group ci/review/fix
+// rows and review/suggest sessions by external_ref.head_sha, falling back
+// cleanly to card.sessions (started_at ordering) for pre-JobStore cards —
+// an empty/absent jobs list must never crash the builder. Nodes:
+// blocked_by / planner / issue / solve / ci / review / fix / pr /
+// main_build / release / deploy; edge kinds: depends_on, fork_lineage,
+// planner_to_issue, solve_dispatch, round_fanout, review_to_fix, ci_to_fix,
+// loop_back (the stepped wrap from a round's Fix into the next round's
+// CI + Review row), exit. Returns { nodes, edges, rounds, width, height }
+// with finite, non-overlapping coordinates (the renderer draws one SVG
+// connector per edge via flowEdgesSvg and positions node cards at x/y).
+const CF_NODE_W = 180;
+const CF_NODE_H = 40;
+const CF_GAP_X = 56;
+const CF_GAP_Y = 42;
+const CF_PAD = 10;
+
+const cfModelOf = (s) => {
+  const mc = s && typeof s.model_config === "object" && s.model_config ? s.model_config : null;
+  return mc ? String(mc.modelId || "").trim() : "";
+};
+
+const cfSessionDuration = (s) => {
+  const a = Date.parse(String((s && s.started_at) || ""));
+  const b = Date.parse(String((s && s.ended_at) || ""));
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return "";
+  const secs = Math.round((b - a) / 1000);
+  const m = Math.floor(secs / 60);
+  return m > 0 ? `${m}m ${secs % 60}s` : `${secs}s`;
+};
+
+// Escalation annotations from a session's hub metadata (needs-attention,
+// egress denial / escalation grant refs) — appended to the node's callouts.
+function cfSessionEscalations(s) {
+  const out = [];
+  if (!s) return out;
+  if (String(s.status || "") === "needs-attention") out.push("needs-attention");
+  const ref = String(s.last_egress_escalation_ref || "").trim();
+  if (ref) out.push(`egress escalation: ${ref}`);
+  else if (s.egress_denied) out.push(`egress denied: ${String(s.egress_denied_host || "").trim() || "host"}`);
+  return out;
+}
+
+function buildCardFlowDAG(card, jobs, boardData) {
+  const sessions = (card && Array.isArray(card.sessions) ? card.sessions : []).filter((s) => s && !s.archived);
+  const jobRows = (Array.isArray(jobs) ? jobs : []).filter((j) => j && typeof j === "object");
+  const nodes = [];
+  const nodeById = new Map();
+  const placed = []; // { node, col, row } — coordinates assigned at the end
+  const addNode = (n) => {
+    if (!n || nodeById.has(n.id)) return null;
+    n.w = CF_NODE_W;
+    n.h = CF_NODE_H;
+    n.escalations = Array.isArray(n.escalations) ? n.escalations : [];
+    nodes.push(n);
+    nodeById.set(n.id, n);
+    return n;
+  };
+  const put = (node, col, row) => {
+    if (node) placed.push({ node, col, row });
+    return node;
+  };
+  const edges = [];
+  const edgeSeen = new Set();
+  const addEdge = (from, to, kind) => {
+    if (!from || !to || !nodeById.has(from) || !nodeById.has(to) || from === to) return;
+    const id = `${kind}:${from}->${to}`;
+    if (edgeSeen.has(id)) return;
+    edgeSeen.add(id);
+    edges.push({ id, from, to, kind });
+  };
+
+  // ── origin lane: upstream blocked_by deps + planner sessions (forked_from
+  // lineage preserved) → Issue #N → Solve (write-branch session / solve job). ──
+  const blocked = (typeof boardBlockedByNumbers === "function" ? boardBlockedByNumbers(card) : []) || [];
+  const planners = (typeof plannerSessionsOfCard === "function" ? plannerSessionsOfCard(card) : [])
+    .slice()
+    .sort((a, b) => String(a.started_at || "").localeCompare(String(b.started_at || "")));
+  const issueN = (typeof boardIssueNumber === "function" ? boardIssueNumber(card) : 0) || 0;
+  const issueId = issueN > 0 ? `issue:${issueN}` : "";
+  const originRows = Math.max(blocked.length, planners.length, 1);
+  const originRow = originRows - 1;
+  blocked.forEach((n, i) => {
+    put(addNode({
+      id: `blocked:${n}`, kind: "blocked_by", label: `Issue #${n}`,
+      title: `Upstream dependency #${n}`, status: "open", timestamp: "", sessionId: null,
+      url: `https://github.com/${String((card && card.repo) || "")}/issues/${n}`,
+    }), 0, i);
+  });
+  planners.forEach((s, i) => {
+    const sid = String(s.session_id || "").trim();
+    if (!sid) return;
+    put(addNode({
+      id: `planner:${sid}`, kind: "planner", label: "planner",
+      title: String(s.session_name || "").trim() || "Planner session",
+      status: String(s.status || ""), timestamp: String(s.started_at || "").trim(),
+      sessionId: sid, url: "", escalations: cfSessionEscalations(s),
+    }), 1, originRows - planners.length + i);
+  });
+  for (const s of planners) {
+    const sid = String(s.session_id || "").trim();
+    const ff = String(s.forked_from || "").trim();
+    if (sid && ff && ff !== sid) addEdge(`planner:${ff}`, `planner:${sid}`, "fork_lineage");
+  }
+  if (issueId) {
+    const issue = (card.issue && Number(card.issue.number) > 0) ? card.issue : { number: issueN, title: "" };
+    put(addNode({
+      id: issueId, kind: "issue", label: `Issue #${issueN}`,
+      title: String(issue.title || "").trim() || `Issue #${issueN}`,
+      status: String(issue.state || "open"), timestamp: String(issue.updated_at || issue.closed_at || "").trim(),
+      sessionId: null, url: String(issue.html_url || "").trim(),
+    }), 2, originRow);
+    for (const b of blocked) addEdge(`blocked:${b}`, issueId, "depends_on");
+    for (const s of planners) {
+      const sid = String(s.session_id || "").trim();
+      if (sid) addEdge(`planner:${sid}`, issueId, "planner_to_issue");
+    }
+  }
+  // The Solve node targets the LATEST write-branch session + solve job, but
+  // neither input is reliably ascending: the hub sorts card.sessions by
+  // updated_at DESC (board_cards.go, like handleListSessions) and the
+  // repo-window jobs fill is newest-first while the exact per-task read is
+  // created_at ASC. Sort both ascending before the [length - 1] pick so a
+  // re-solved card never renders its oldest round (review finding).
+  const solveSessions = sessions.filter((s) => String(s.session_kind || "") === "write-branch")
+    .sort((a, b) => String((a && a.started_at) || "").localeCompare(String((b && b.started_at) || "")));
+  const solveJobs = jobRows.filter((j) => String(j.kind || "") === "solve")
+    .sort((a, b) => String((a && a.created_at) || "").localeCompare(String((b && b.created_at) || "")));
+  let solveNode = null;
+  if (solveSessions.length || solveJobs.length) {
+    const s = solveSessions[solveSessions.length - 1];
+    const j = solveJobs[solveJobs.length - 1];
+    const ref = (j && j.external_ref) || {};
+    solveNode = addNode({
+      id: "solve", kind: "solve", label: "Solve",
+      title: String((s && s.session_name) || "").trim() || "Solve run",
+      status: String((j && j.status) || (s && s.status) || ""),
+      timestamp: String((j && j.created_at) || (s && s.started_at) || ""),
+      sessionId: String((s && s.session_id) || (j && j.session_id) || "") || null,
+      url: String(ref.url || "").trim(),
+      escalations: cfSessionEscalations(s),
+    });
+    put(solveNode, 3, originRow);
+  }
+  const originEntry = solveNode ? solveNode.id : (issueId || (planners.length ? `planner:${planners[planners.length - 1].session_id}` : ""));
+  if (solveNode && !issueId) for (const s of planners) addEdge(`planner:${String(s.session_id || "").trim()}`, "solve", "solve_dispatch");
+  if (solveNode && issueId) addEdge(issueId, "solve", "solve_dispatch");
+
+  // ── iteration rounds: ci/review/fix jobs + review/suggest sessions grouped
+  // by head_sha (missing sha: each item its own round), ordered by first
+  // timestamp. Within a round, CI + Review fan out in parallel from the
+  // round's commit; Fix follows a non-approving review or failed CI; between
+  // rounds a loop-back edge wraps from the round's tail into the next
+  // round's CI + Review row. ──
+  const roundItems = [];
+  for (const j of jobRows) {
+    const k = String(j.kind || "");
+    if (k !== "ci" && k !== "review" && k !== "fix") continue;
+    const ref = j.external_ref || {};
+    roundItems.push({
+      src: "job", kind: k, ts: String(j.created_at || j.updated_at || ""),
+      sha: String(ref.head_sha || "").trim(), job: j,
+    });
+  }
+  for (const s of sessions) {
+    const k = String(s.session_kind || "");
+    if (k !== "review" && k !== "suggest") continue;
+    roundItems.push({
+      src: "session", kind: k === "suggest" ? "fix" : "review",
+      ts: String(s.started_at || s.updated_at || ""),
+      sha: String(s.head_sha || "").trim(), session: s,
+    });
+  }
+  roundItems.sort((a, b) => (a.ts === b.ts ? 0 : (a.ts < b.ts ? -1 : 1)));
+  const groups = [];
+  const groupByKey = new Map();
+  for (const it of roundItems) {
+    const key = it.sha || `nosha:${it.src}:${it.src === "job" ? String(it.job.id || "") : String(it.session.session_id || "")}`;
+    if (!groupByKey.has(key)) {
+      groupByKey.set(key, { items: [], sha: it.sha, ts: it.ts });
+      groups.push(groupByKey.get(key));
+    }
+    groupByKey.get(key).items.push(it);
+  }
+  // Fix-job run ids first: a review session sharing one is fix-triggered.
+  const fixRunIds = new Set();
+  for (const it of roundItems) {
+    if (it.kind === "fix" && it.src === "job") {
+      const rid = String(((it.job || {}).external_ref || {}).run_id || "").trim();
+      if (rid) fixRunIds.add(rid);
+    }
+  }
+  let firstReviewModel = ""; // the baseline review model across rounds
+  const rounds = [];
+  const roundTails = []; // last node of each round — feeds loop-back/exit edges
+  groups.forEach((g, gi) => {
+    const label = `R${gi + 1}`;
+    const row = originRow + 1 + gi;
+    const byKind = { ci: [], review: [], fix: [] };
+    for (const it of g.items) byKind[it.kind].push(it);
+    const rn = { ci: null, review: null, fix: null };
+    if (byKind.ci.length) {
+      const latest = byKind.ci[byKind.ci.length - 1];
+      const ref = (latest.job && latest.job.external_ref) || {};
+      let attempt = 0;
+      for (const it of byKind.ci) attempt = Math.max(attempt, Number(((it.job || {}).external_ref || {}).attempt) || 1);
+      rn.ci = addNode({
+        id: `ci:${label}`, kind: "ci", round: label, label: "CI",
+        title: String(latest.job.conclusion || latest.job.status || "run"),
+        status: String(latest.job.status || ""), conclusion: String(latest.job.conclusion || ""),
+        timestamp: String(latest.job.created_at || ""),
+        sessionId: String(latest.job.session_id || "") || null,
+        url: String(ref.url || "").trim(),
+        badge: attempt > 1 ? `attempt ${attempt}` : (byKind.ci.length > 1 ? `×${byKind.ci.length}` : ""),
+      });
+      put(rn.ci, 4, row);
+    }
+    const revSessions = byKind.review.filter((it) => it.src === "session").map((it) => it.session);
+    const revJobs = byKind.review.filter((it) => it.src === "job").map((it) => it.job);
+    const revJob = revJobs.length ? revJobs[revJobs.length - 1] : null;
+    if (revSessions.length || revJob) {
+      const s = revSessions[revSessions.length - 1] || null;
+      const verdict = String((s && s.verdict) || "").trim();
+      const model = cfModelOf(s);
+      const dur = cfSessionDuration(s);
+      const bits = [];
+      if (model) bits.push(model);
+      if (dur) bits.push(dur);
+      if (revJob && revJob.conclusion) bits.push(String(revJob.conclusion));
+      const escalations = cfSessionEscalations(s);
+      let escalated = false;
+      if (model) {
+        if (!firstReviewModel) firstReviewModel = model;
+        else if (model !== firstReviewModel) { escalated = true; escalations.push(`escalated → ${model}`); }
+      }
+      if (s && fixRunIds.has(String(s.run_id || "").trim())) escalations.push("fix-triggered review");
+      rn.review = addNode({
+        id: `review:${label}`, kind: "review", round: label, label: "Review",
+        title: `${verdict || "reviewed"}${bits.length ? " · " + bits.join(" · ") : ""}`,
+        status: verdict || String((s && s.status) || (revJob && revJob.status) || ""),
+        timestamp: String((s && s.started_at) || (revJob && revJob.created_at) || ""),
+        sessionId: String((s && s.session_id) || "") || null,
+        url: String(((revJob && revJob.external_ref) || {}).url || "").trim(),
+        verdict, model, escalated, escalations,
+      });
+      put(rn.review, 5, row);
+    }
+    const fixJobs = byKind.fix.filter((it) => it.src === "job").map((it) => it.job);
+    const fixSessions = byKind.fix.filter((it) => it.src === "session").map((it) => it.session);
+    if (fixJobs.length || fixSessions.length) {
+      const s = fixSessions[fixSessions.length - 1] || null;
+      const j = fixJobs[fixJobs.length - 1] || null;
+      const model = cfModelOf(s);
+      const escalations = cfSessionEscalations(s);
+      let escalated = false;
+      if (model && firstReviewModel && model !== firstReviewModel) { escalated = true; escalations.push(`escalated → ${model}`); }
+      rn.fix = addNode({
+        id: `fix:${label}`, kind: "fix", round: label, label: "Fix",
+        title: String((s && s.session_name) || "").trim() || String((j && j.summary) || "fix run"),
+        status: String((s && s.status) || (j && j.status) || ""),
+        conclusion: String((j && j.conclusion) || ""),
+        timestamp: String((j && j.created_at) || (s && s.started_at) || ""),
+        sessionId: String((s && s.session_id) || (j && j.session_id) || "") || null,
+        url: String(((j && j.external_ref) || {}).url || "").trim(),
+        model, escalated, escalations,
+      });
+      put(rn.fix, 6, row);
+    }
+    // Round edges: fan out from Solve (round 1) or loop back from the
+    // previous round's tail; a non-approving review or failed CI pulls in
+    // the round's Fix.
+    const roundSrc = gi === 0 ? originEntry : roundTails[gi - 1];
+    const kind = gi === 0 ? "round_fanout" : "loop_back";
+    if (roundSrc) {
+      if (rn.ci) addEdge(roundSrc, rn.ci.id, kind);
+      if (rn.review) addEdge(roundSrc, rn.review.id, kind);
+    }
+    if (rn.review && rn.fix && rn.review.verdict && rn.review.verdict !== "APPROVE") {
+      addEdge(rn.review.id, rn.fix.id, "review_to_fix");
+    }
+    if (rn.ci && rn.fix) {
+      const concl = String(rn.ci.conclusion || "");
+      if (rn.ci.status === "failed" || FAILING_CHECK_CONCLUSIONS.has(concl)) addEdge(rn.ci.id, rn.fix.id, "ci_to_fix");
+    }
+    const tail = rn.fix || rn.review || rn.ci;
+    if (tail) roundTails.push(tail.id);
+    rounds.push({ label, row, y: 0, h: CF_NODE_H });
+  });
+
+  // ── exit lane: PR Merged (or the current open/policy state) → Main Build
+  // → Release → Deploy (matched from boardData.deployments[repo]). ──
+  const exitRow = originRow + 1 + rounds.length;
+  let exitPrev = roundTails.length ? roundTails[roundTails.length - 1] : originEntry;
+  const prN = (typeof boardPRNumber === "function" ? boardPRNumber(card) : 0) || 0;
+  if (prN > 0) {
+    const pr = (card.pr && Number(card.pr.number) > 0) ? card.pr : { number: prN, merged: false, state: "open" };
+    const merged = !!pr.merged;
+    const needsHuman = (typeof cardLabels === "function" ? cardLabels(card) : []).some((l) => String(l).toLowerCase() === "needs-human");
+    const prNode = addNode({
+      id: "pr", kind: "pr", label: merged ? "PR Merged" : (String(pr.state || "open") === "closed" ? "PR Closed" : "PR Open"),
+      title: String(pr.title || "").trim() || `Pull request #${prN}`,
+      status: merged ? "merged" : String(pr.state || "open"),
+      timestamp: String(pr.merged_at || ""),
+      sessionId: null, url: String(pr.html_url || "").trim(),
+      escalations: needsHuman ? ["needs-human"] : [],
+    });
+    put(prNode, 4, exitRow);
+    addEdge(exitPrev, "pr", "exit");
+    exitPrev = "pr";
+  }
+  const mb = card && card.main_build;
+  if (mb && typeof classifyMainBuildConclusion === "function") {
+    const verdict = classifyMainBuildConclusion(String(mb.status || ""), String(mb.conclusion || ""));
+    const node = addNode({
+      id: "main_build", kind: "main_build", label: "Main Build",
+      title: `Main build ${verdict === "pass" ? "✓" : verdict === "fail" ? "✗" : "…"}`,
+      status: verdict, timestamp: "", sessionId: null,
+      url: String(mb.html_url || mb.url || "").trim(),
+    });
+    put(node, 5, exitRow);
+    addEdge(exitPrev, node.id, "exit");
+    exitPrev = node.id;
+  }
+  const rel = card && card.release && String(card.release.tag || "").trim();
+  if (rel) {
+    const node = addNode({
+      id: "release", kind: "release", label: rel, title: `Release ${rel}`,
+      status: "released", timestamp: String(card.release.published_at || ""), sessionId: null,
+      url: String(card.release.html_url || "").trim() || `https://github.com/${String((card && card.repo) || "")}/releases/tag/${encodeURIComponent(rel)}`,
+    });
+    put(node, 6, exitRow);
+    addEdge(exitPrev, node.id, "exit");
+    exitPrev = node.id;
+    const deploys = boardData && boardData.deployments && Array.isArray(boardData.deployments[String((card && card.repo) || "")])
+      ? boardData.deployments[String(card.repo)] : [];
+    const tagIndex = new Set([rel]);
+    let col = 7;
+    for (const d of deploys) {
+      if (!d || typeof d !== "object") continue;
+      const tag = flowResolveTag([d.tag, d.version, d.image_tag], tagIndex);
+      if (!tag) continue; // only deploys of this card's release join its exit lane
+      const env = String(d.environment || "").trim() || "deploy";
+      if (nodeById.has(`deploy:${env}`)) continue;
+      const node = addNode({
+        id: `deploy:${env}`, kind: "deploy", label: env,
+        title: `Deployed ${String(d.version || d.image_tag || tag).trim()}`,
+        status: String(d.health || d.status || ""), timestamp: String(d.updated_at || d.observed_at || ""),
+        sessionId: null, url: String(d.run_url || "").trim(),
+      });
+      put(node, col++, exitRow);
+      addEdge(exitPrev, node.id, "exit");
+    }
+  }
+
+  // ── placement: row/col grid → finite coordinates; edges get their
+  // endpoints (downward edges run bottom-center → top-center, else
+  // right-center → left-center — flowEdgePathD mirrors this). ──
+  for (const p of placed) {
+    p.node.x = CF_PAD + p.col * (CF_NODE_W + CF_GAP_X);
+    p.node.y = CF_PAD + p.row * (CF_NODE_H + CF_GAP_Y);
+  }
+  for (const r of rounds) r.y = CF_PAD + r.row * (CF_NODE_H + CF_GAP_Y);
+  for (const e of edges) {
+    const a = nodeById.get(e.from);
+    const b = nodeById.get(e.to);
+    e.vertical = b.y > a.y;
+    if (e.vertical) {
+      e.x1 = a.x + a.w / 2; e.y1 = a.y + a.h;
+      e.x2 = b.x + b.w / 2; e.y2 = b.y;
+    } else {
+      e.x1 = a.x + a.w; e.y1 = a.y + a.h / 2;
+      e.x2 = b.x; e.y2 = b.y + b.h / 2;
+    }
+  }
+  let width = 0, height = 0;
+  for (const n of nodes) {
+    if (n.x + n.w > width) width = n.x + n.w;
+    if (n.y + n.h > height) height = n.y + n.h;
+  }
+  if (nodes.length) { width += CF_PAD; height += CF_PAD; }
+  return { nodes, edges, rounds, width, height };
+}
+
+// ── Card Flow render side (inside Card Detail's Flow tab) ──
+
+// cardFlowDotClass: status dot for card-flow nodes — the JobStore lifecycle,
+// review-verdict, and main-build (classifyMainBuildConclusion: pass/fail/
+// pending/cancelled) vocabulary on top of the pipeline view's map.
+function cardFlowDotClass(n) {
+  const s = String((n && n.status) || "");
+  if (s === "succeeded" || s === "success" || s === "APPROVE" || s === "pass") return "pass";
+  if (s === "failed" || s === "REQUEST_CHANGES" || s === "fail") return "fail";
+  if (s === "COMMENT" || s === "pending" || s === "cancelled") return "warn";
+  if (s === "running" || s === "queued" || s === "in_progress") return "active";
+  return flowDotClass(n);
+}
+
+// cardFlowNodeEl: one absolutely positioned node card, styled with the
+// flow.js conventions (flow-node family + flow-dot status) plus the
+// escalation callout chips. Clicks: url (CI/job/issue/PR/release/deploy) →
+// GitHub, restricted to http(s) so a CI-supplied string (e.g. the deploy
+// record's run_url, validated only for presence — same gate as
+// renderDeployModal) can never become a script-execution link; otherwise a
+// session node navigates to its #s/<id> transcript.
+function cardFlowNodeEl(n) {
+  const node = el("div", `flow-node card-flow-node card-flow-node-${n.kind}`);
+  node.style.left = `${n.x}px`;
+  node.style.top = `${n.y}px`;
+  node.style.width = `${n.w}px`;
+  node.setAttribute("data-node-id", n.id);
+  node.setAttribute("data-node-kind", n.kind);
+  if (n.round) node.setAttribute("data-round", n.round);
+  if (n.escalated) node.setAttribute("data-escalated", "1");
+  const top = el("div", "flow-node-top");
+  top.append(el("span", "flow-node-label", n.label), el("span", "flow-dot " + cardFlowDotClass(n), ""));
+  if (n.badge) top.append(el("span", "flow-node-badge", n.badge));
+  for (const esc of n.escalations || []) top.append(el("span", "bchip warn card-flow-esc", esc));
+  node.append(top, el("div", "flow-node-title", n.title || ""));
+  node.title = `${n.title || n.label}${n.timestamp ? " · " + n.timestamp : ""}`;
+  node.onclick = () => {
+    if (n.url && /^https?:\/\//i.test(n.url) && typeof window !== "undefined" && typeof window.open === "function") window.open(n.url, "_blank", "noopener");
+    else if (n.sessionId) {
+      setView(VIEWS.SESSIONS);
+      selectSession(n.sessionId, true);
+    }
+  };
+  return node;
+}
+
+// renderCardFlowTab: the Card Detail Flow pane (issue #956). Job rows come
+// from the jobsByTask cache (same source as renderCardJobs); an uncached
+// task fires the exact per-task read and repaints the detail once it
+// settles. Renders even before JobStore rows land — the builder falls back
+// to session timestamps.
+function renderCardFlowTab(card) {
+  const wrap = el("div", "card-flow-tab");
+  const jobs = [];
+  const seenJob = new Set();
+  for (const tid of cardTaskIds(card)) {
+    const rows = jobsByTask.get(tid);
+    if (Array.isArray(rows)) {
+      for (const j of rows) {
+        const jid = String((j && j.id) || "") || JSON.stringify(j);
+        if (j && !seenJob.has(jid)) { seenJob.add(jid); jobs.push(j); }
+      }
+      // The cache may hold only the capped repo-window subset (newest-first)
+      // without an exact per-task read: fire the exact read and repaint so a
+      // partial window never masquerades as the complete history — the same
+      // hardening renderCardJobs carries for issue #804.
+      if (jobsNeedsFetch(tid)) {
+        fetchJobsForTask(tid).then(() => {
+          // Repaint only while this card's Flow tab is still the open pane.
+          if (boardDetailCard === card && cardDetailTab === "flow") renderCardDetail(card);
+        });
+      }
+    } else if (jobsNeedsFetch(tid)) {
+      fetchJobsForTask(tid).then(() => {
+        // Repaint only while this card's Flow tab is the one open.
+        if (boardDetailCard === card && cardDetailTab === "flow") renderCardDetail(card);
+      });
+    }
+  }
+  const dag = buildCardFlowDAG(card, jobs, lastBoardData);
+  if (!dag.nodes.length) {
+    wrap.append(el("div", "board-empty", "No flow data for this card yet."));
+    return wrap;
+  }
+  const stage = el("div", "flow-stage card-flow-stage");
+  stage.style.width = `${dag.width}px`;
+  stage.style.height = `${dag.height}px`;
+  const { svg: edgeSvg, paths: edgePaths } = flowEdgesSvg(dag);
+  stage.append(edgeSvg);
+  for (const r of dag.rounds) {
+    const s = el("span", "card-flow-round", r.label);
+    s.style.top = `${r.y}px`;
+    s.style.height = `${r.h}px`;
+    stage.append(s);
+  }
+  const nodeEls = new Map();
+  for (const n of dag.nodes) {
+    const nodeEl = cardFlowNodeEl(n);
+    nodeEls.set(n.id, nodeEl);
+    // Lineage hover (issue #330 conventions): light the node's full upstream
+    // + downstream closure, dim the rest.
+    nodeEl.addEventListener("mouseenter", () => flowSetHoverClasses(nodeEls, edgePaths, computeLineage(dag.nodes, dag.edges, n.id)));
+    nodeEl.addEventListener("mouseleave", () => flowClearHoverClasses(nodeEls, edgePaths));
+    stage.append(nodeEl);
+  }
+  wrap.append(stage);
+  return wrap;
+}
