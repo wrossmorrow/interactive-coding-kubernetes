@@ -588,6 +588,102 @@ func firstString(xs []string) string {
 	return xs[0]
 }
 
+// TestVerdictRequireAgentAuditAdvisory pins the issue #976 determination:
+// requireAgentAudit is advisory-only for the hub verdict. gar's merge gate
+// routes eligible PRs through a runtime pre-merge agent-audit job (and the
+// maintainer fast path bypasses it), but no open PR fails gar's eligibility
+// for a missing audit review — so the shared verdict predicate and the
+// merged-outcome classifier must classify identically with the key on or
+// off (the ignore is intentional, pinned here against accidental
+// re-introduction as a gate).
+func TestVerdictRequireAgentAuditAdvisory(t *testing.T) {
+	t.Parallel()
+
+	files := []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}}
+	pr := parityPR()
+
+	advisory := verdictPolicy(t, 10, 5000, nil)
+	advisory.RequireAgentAudit = boolPtrTest(true)
+	none := verdictPolicy(t, 10, 5000, nil)
+	none.RequireAgentAudit = boolPtrTest(false)
+
+	// Pre-merge: the key never blocks or alters an eligible/open PR's
+	// verdict on either setting.
+	for name, policy := range map[string]*AutomergePolicy{"required": advisory, "disabled": none} {
+		v := verdictFromCache(policy, pr, files, nil)
+		if v.Verdict != "eligible" || v.FastPath != "policy" {
+			t.Fatalf("verdict (%s) = %+v, want eligible/policy regardless of requireAgentAudit", name, v)
+		}
+	}
+
+	// Merged outcome: an opted-in policy-track merge keeps the "policy"
+	// classification with the key on or off — gar credits the merge to the
+	// policy track once the audit ran, and the audit's verdict is a run-time
+	// artifact the hub cannot (and need not) reconstruct from cached reviews.
+	mergedPR := &PullInfo{Number: 52, State: "closed", Merged: true,
+		HTMLURL: "https://github.com/o/r/pull/52", Author: "alice",
+		HeadSHA: "sha-head", Labels: []string{boardAutomergeLabel}}
+	for name, policy := range map[string]*AutomergePolicy{"required": advisory, "disabled": none} {
+		if got := automergeMergedOutcome(policy, mergedPR, files, nil); got != "policy" {
+			t.Fatalf("outcome (%s) = %q, want policy regardless of requireAgentAudit", name, got)
+		}
+	}
+}
+
+// TestFetchAutomergePolicyRequireAgentAuditKey pins the issue #976 decode:
+// requireAgentAudit decodes in both fetch branches (the base64 file body and
+// the raw policy-shaped body), absent decodes to nil (gar's built-in default
+// is true), and a policy carrying ONLY the key counts as present, not absent.
+func TestFetchAutomergePolicyRequireAgentAuditKey(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		body string
+		want *bool
+	}{
+		{name: "true", body: `{"requireAgentAudit":true}`, want: boolPtrTest(true)},
+		{name: "false", body: `{"requireAgentAudit":false}`, want: boolPtrTest(false)},
+		{name: "absent", body: `{"optInLabel":"automerge"}`, want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, branch := range []string{"base64", "raw"} {
+				var handler http.HandlerFunc
+				if branch == "base64" {
+					handler = func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(`{"type":"file","encoding":"base64","content":` +
+							jsonStringForTest(base64.StdEncoding.EncodeToString([]byte(tc.body))) + `}`))
+					}
+				} else {
+					handler = func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(tc.body))
+					}
+				}
+				server := httptest.NewServer(handler)
+				policy, _, _, err := (&GitHubBoardFetcher{BaseURL: server.URL}).FetchAutomergePolicy(context.Background(), "o/r", "")
+				server.Close()
+				if err != nil {
+					t.Fatalf("FetchAutomergePolicy (%s) err = %v", branch, err)
+				}
+				if policy == nil {
+					t.Fatalf("FetchAutomergePolicy (%s) = nil, want present", branch)
+				}
+				switch {
+				case tc.want == nil && policy.RequireAgentAudit != nil:
+					t.Fatalf("policy (%s) RequireAgentAudit = %v, want nil", branch, *policy.RequireAgentAudit)
+				case tc.want != nil && policy.RequireAgentAudit == nil:
+					t.Fatalf("policy (%s) RequireAgentAudit = nil, want %v", branch, *tc.want)
+				case tc.want != nil && *policy.RequireAgentAudit != *tc.want:
+					t.Fatalf("policy (%s) RequireAgentAudit = %v, want %v", branch, *policy.RequireAgentAudit, *tc.want)
+				}
+			}
+		})
+	}
+}
+
 // TestFetchAutomergePolicyOptInLabelKeys pins the issue #967 policy decode:
 // optInLabel and allowedBranchPrefixes decode in both fetch branches (the
 // base64 file body and the raw policy-shaped body), and a policy carrying

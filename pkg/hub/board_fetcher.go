@@ -566,6 +566,10 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 		// policy instead of the fixed default).
 		OptInLabel            string   `json:"optInLabel"`
 		AllowedBranchPrefixes []string `json:"allowedBranchPrefixes"`
+		// gar requireAgentAudit (issue #976: advisory-only for the hub
+		// verdict, decoded so the ignore is intentional), tolerated in a raw
+		// policy-shaped body.
+		RequireAgentAudit *bool `json:"requireAgentAudit"`
 	}
 	fetched, newETag, err := g.boardGet(ctx, u, etag, &raw)
 	if err != nil {
@@ -605,12 +609,14 @@ func (g *GitHubBoardFetcher) FetchAutomergePolicy(ctx context.Context, repo stri
 			AutomergeOnMaintainerApproval: raw.AutomergeOnMaintainerApproval,
 			OptInLabel:                    raw.OptInLabel,
 			AllowedBranchPrefixes:         raw.AllowedBranchPrefixes,
+			RequireAgentAudit:             raw.RequireAgentAudit,
 		}
 	}
 	if policy.MaxChangedFiles == nil && policy.MaxChangedLines == nil && len(policy.BlockedPaths) == 0 &&
 		policy.ExcludeTestsInChangedLines == nil && policy.TestPathPatterns == nil && policy.IgnoreCommentsInChangedLines == nil &&
 		len(policy.BlockLabels) == 0 && policy.AutomergeOnMaintainerApproval == nil &&
-		strings.TrimSpace(policy.OptInLabel) == "" && policy.AllowedBranchPrefixes == nil {
+		strings.TrimSpace(policy.OptInLabel) == "" && policy.AllowedBranchPrefixes == nil &&
+		policy.RequireAgentAudit == nil {
 		return nil, etag, false, nil // present but empty -> treated as absent
 	}
 	return policy, newETag, false, nil
