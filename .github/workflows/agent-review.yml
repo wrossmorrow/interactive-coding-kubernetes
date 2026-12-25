@@ -18,15 +18,9 @@ concurrency:
 
 jobs:
   review:
-    if: >-
-      ${{
-        !github.event.pull_request.draft &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.actor != 'dependabot[bot]' &&
-        github.actor != 'renovate[bot]' &&
-        !contains(github.event.pull_request.labels.*.name, 'skip-agent-review') &&
-        !contains(github.event.pull_request.title, '[skip review]')
-      }}
+    # Cheap pre-filter so draft and fork PRs never boot a runner;
+    # full actor/label/title eligibility is enforced by evaluation-gate.
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
     permissions:
       contents: read
       pull-requests: write
@@ -77,6 +71,7 @@ jobs:
         workflow wiring on a plumbing PR should use `info` severity (or be omitted), not `warning` or `error`.
       fail-on: error
       output: suggest
+      evaluate-runnable: true
 
   resolve_threads:
     name: Resolve Addressed Review Threads

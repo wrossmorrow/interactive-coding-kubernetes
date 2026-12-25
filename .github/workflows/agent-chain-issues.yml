@@ -23,14 +23,13 @@ concurrency:
 
 jobs:
   chain:
-    if: >-
-      ${{
-        github.event_name == 'workflow_dispatch' ||
-        (!github.event.issue.pull_request && github.event.issue.state_reason == 'completed')
-      }}
+    # Cheap pre-filter so PR closes never boot a runner;
+    # state_reason == 'completed' eligibility is enforced by evaluation-gate.
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.issue.pull_request }}
     uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-chain-issues.yml@v0
     with:
       author-runner: interactive-coding-kubernetes-author
       trigger-issue: ${{ github.event.issue.number }}
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       verify-command: "just fmt-check && just vet"
+      evaluate-runnable: true
