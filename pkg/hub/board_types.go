@@ -382,7 +382,10 @@ type AutomergePolicy struct {
 	// during the automerge run itself, identically to any other CI check
 	// the verdict never evaluates). The maintainer-approval fast path
 	// bypasses the audit outright, so the key does not apply alongside
-	// both tracks either. verdictFromCache and automergeMergedOutcome
+	// both tracks either (verified against gar `v0` / `v0.17.0`, commit
+	// d7cd552: automerge_policy.py forces require_audit=False when the
+	// fast path applies, so the reusable workflow's audit job never runs
+	// and the merge does not wait on an audit APPROVE). verdictFromCache and automergeMergedOutcome
 	// therefore deliberately do not gate on it; nil = key absent (gar's
 	// built-in default is true).
 	RequireAgentAudit *bool `json:"requireAgentAudit,omitempty"`
