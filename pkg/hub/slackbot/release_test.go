@@ -250,6 +250,11 @@ func TestBangReleasePublishesReleaseCreated(t *testing.T) {
 		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
 		mu.Unlock()
 	}
+	// Wire the watch-armer seam BEFORE the cut (like TestBangReleaseDispatch
+	// Path): the explicit-release success path runs against a live seam, so
+	// the zero-call assertions below actually observe it (issue #961).
+	arm := &armerRecorder{}
+	h.l.releaseWatchArmer = arm.arm
 	h.message(t, "e-rel-pub", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Cut release v9.9.9")
 	waitFor(t, "release_created publish", func() bool {
@@ -265,11 +270,12 @@ func TestBangReleasePublishesReleaseCreated(t *testing.T) {
 		t.Fatalf("published %+v, want %+v", c, want)
 	}
 	// The explicit-release path arms only via the publisher (issue #961):
-	// the watch-armer seam must not fire a second call here.
-	arm := &armerRecorder{}
-	h.l.releaseWatchArmer = arm.arm
+	// the watch-armer seam must not fire a call on the success path either.
+	if got := arm.snapshot(); len(got) != 0 {
+		t.Fatalf("explicit-release path must arm only via the publisher, got %+v", got)
+	}
 	// Repeat within the ledger window: the idempotent reply lands, no
-	// second publish.
+	// second publish, and the seam still stays silent.
 	h.message(t, "e-rel-pub-2", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
 	mu.Lock()
