@@ -404,6 +404,17 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 			t.Fatalf("outcome = %q, want policy for an on-prefix merged PR", got)
 		}
 	})
+	t.Run("missing policy fails closed", func(t *testing.T) {
+		t.Parallel()
+		// withinPolicy returns nil exactly when the policy is absent; the
+		// classifier must not credit an opt-in-labeled merge as a "policy"
+		// outcome on zero policy data (fail-closed, matching the pre-merge
+		// verdict which reads a nil policy as unknown and stamps no chip).
+		pr := merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} })
+		if got := automergeMergedOutcome(nil, pr, nil, nil); got != "" {
+			t.Fatalf("outcome = %q, want none for an opt-in-labeled merge with no policy data", got)
+		}
+	})
 	t.Run("caps and blocked-path gates block the outcome", func(t *testing.T) {
 		t.Parallel()
 		labelled := merged(func(p *PullInfo) {

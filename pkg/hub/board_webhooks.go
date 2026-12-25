@@ -785,9 +785,12 @@ func automergeMergedOutcome(policy *AutomergePolicy, pr *PullInfo, files []PullF
 		// caps/blocked-path comparison (withinPolicy, including its
 		// fail-closed truncation marker). Any failing gate means the merge
 		// was a human override, so stamp no chip instead of crediting
-		// automerge for a PR gar would have rejected.
+		// automerge for a PR gar would have rejected. A nil comparison
+		// result (withinPolicy returns nil only for an absent policy) also
+		// fails closed — mirroring the pre-merge verdict, which reads a nil
+		// policy as unknown and mints no chip.
 		if branchAllowed(policy, pr) {
-			if bp := withinPolicy(policy, pr, files); bp == nil || (bp.WithinFiles && bp.WithinLines && len(bp.BlockedPathHits) == 0 && !bp.BlockedPathsTruncated) {
+			if bp := withinPolicy(policy, pr, files); bp != nil && bp.WithinFiles && bp.WithinLines && len(bp.BlockedPathHits) == 0 && !bp.BlockedPathsTruncated {
 				return "policy"
 			}
 		}
