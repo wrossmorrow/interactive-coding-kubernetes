@@ -141,12 +141,62 @@ function policyProblems(p) {
   // chip agrees with the lifecycle verdict's "block label: <name>" reason.
   const blockLabels = p && Array.isArray(p.blocked_labels) ? p.blocked_labels : [];
   if (blockLabels.length) problems.push(`block label: ${blockLabels.join(", ")}`);
-  if (p && p.max_changed_files && !p.within_files) problems.push(`exceeds maxChangedFiles (${p.max_changed_files})`);
-  if (p && p.max_changed_lines && !p.within_lines) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
+  // An explicit zero cap ("max_changed_files": 0) is a real cap any change
+  // violates: gate on the hub-computed within_* flags (which already apply
+  // the zero-cap comparison) rather than a truthy cap value (issue #967).
+  if (p && p.within_files === false) problems.push(`exceeds maxChangedFiles (${p.max_changed_files})`);
+  if (p && p.within_lines === false) problems.push(`exceeds maxChangedLines (${p.max_changed_lines})`);
   const hits = p && Array.isArray(p.blocked_path_hits) ? p.blocked_path_hits : [];
   if (hits.length) problems.push(`blockedPaths: ${hits.join(", ")}`);
   if (p && p.blocked_paths_truncated) problems.push("blockedPaths check incomplete (file list truncated)");
   return problems;
+}
+
+// policyOptInLabelReason matches the verdict's opt-in-label reason ("missing
+// <label> label", any policy optInLabel): it is an opt-in INPUT state, not a
+// policy-compliance violation, so the badge does not treat it as one.
+const POLICY_OPT_IN_LABEL_REASON = /^missing .+ label$/;
+
+// policyChipModel resolves the card's automerge badge from its stamped
+// verdict (issue #967): the hub stamps policy.automerge_state ("eligible" /
+// "blocked", empty on unknown) plus policy.automerge_reasons on every
+// classified card, and the badge consumes them so it can never disagree with
+// the Slack chip. Returns:
+//   - null when no chip should render: a merged/closed PR (or any unknown
+//     verdict) never earns "auto-merge ✓" or "⚠ no auto-merge" (#967), and
+//     so no policy at all renders nothing;
+//   - {kind: "warn", count, reasons} for policy-compliance violations;
+//   - {kind: "approved"} for the maintainer-approval fast path;
+//   - {kind: "pass"} otherwise (within policy, including a blocked verdict
+//     whose only reason is the missing opt-in label — the board badge has
+//     never blocked on the opt-in label, so consuming automerge_reasons
+//     verbatim would flip every unlabeled within-policy PR from
+//     "auto-merge ✓" to "⚠ no auto-merge" #967 review).
+// Cards without a stamped verdict (legacy payloads) keep the
+// policyProblems() derivation.
+function policyChipModel(card) {
+  const p = card && card.policy;
+  if (!p) return null;
+  if (p.automerge_state === "blocked") {
+    const reasons = Array.isArray(p.automerge_reasons) && p.automerge_reasons.length
+      ? p.automerge_reasons
+      : policyProblems(p);
+    const violations = reasons.filter((r) => !POLICY_OPT_IN_LABEL_REASON.test(r));
+    if (violations.length) return { kind: "warn", count: violations.length, reasons };
+    return { kind: "pass" };
+  }
+  if (p.automerge_state === "eligible") {
+    return p.maintainer_approved ? { kind: "approved" } : { kind: "pass" };
+  }
+  // Legacy / unknown: no stamped verdict. A merged or closed PR keeps the
+  // no-chip shape — the pre-merge gates say nothing about how a PR landed
+  // (#967) — rather than a stale "auto-merge ✓".
+  const pr = card.pr || {};
+  if (pr.merged || pr.state === "closed") return null;
+  const problems = policyProblems(p);
+  if (problems.length) return { kind: "warn", count: problems.length };
+  if (p.maintainer_approved) return { kind: "approved" };
+  return { kind: "pass" };
 }
 
 // How many closed sessions a card shows by default. All non-closed sessions
@@ -1894,14 +1944,18 @@ function renderBoardCard(card) {
     diff.append(el("span", "", `${files} file${files === 1 ? "" : "s"}, +${fmtNum(pr.additions || 0)} −${fmtNum(pr.deletions || 0)}`));
     const policy = card.policy;
     if (policy) {
-      const problems = policyProblems(policy);
-      if (problems.length) {
-        const chip = el("button", "bchip warn policy-chip", `⚠ no auto-merge${problems.length > 1 ? ` ·${problems.length}` : ""}`);
+      // Issue #967: the badge consumes the hub's stamped verdict so it
+      // agrees with the Slack chip on automerge_state / automerge_reasons,
+      // allowedBranchPrefixes, and explicit zero caps; a null model is a
+      // merged/closed (unknown-verdict) or policy-less card — no chip.
+      const model = policyChipModel(card);
+      if (model && model.kind === "warn") {
+        const chip = el("button", "bchip warn policy-chip", `⚠ no auto-merge${model.count > 1 ? ` ·${model.count}` : ""}`);
         chip.type = "button";
         chip.title = "Why is this PR blocked from auto-merge? Click to see details";
         chip.onclick = () => openPolicyModal(card);
         diff.append(chip);
-      } else if (policy.maintainer_approved) {
+      } else if (model && model.kind === "approved") {
         // Issue #899: distinguish the gar automergeOnMaintainerApproval fast
         // path from a within-caps pass, both on the chip label and tooltip.
         // The chip is clickable (issue #902 review) so the modal's fast-path
@@ -1912,7 +1966,7 @@ function renderBoardCard(card) {
         approved.title = "Maintainer approval on the current head — fast path: bypasses diff caps and blockedPaths. Click to see details";
         approved.onclick = () => openPolicyModal(card);
         diff.append(approved);
-      } else {
+      } else if (model && model.kind === "pass") {
         diff.append(el("span", "bchip pass", "auto-merge ✓"));
       }
     }
@@ -2954,12 +3008,14 @@ function renderCardDetail(card) {
 
   // Policy problems render inline (display-only chip; no modal click needed).
   // The maintainer-approved fast path (issue #899) renders here too, so the
-  // pass row stays reachable: policyProblems() is [] for approved cards.
-  const detailPolicyProblems = card.policy ? policyProblems(card.policy) : [];
-  if (card.policy && (detailPolicyProblems.length || card.policy.maintainer_approved)) {
+  // pass row stays reachable; the badge reads the same stamped verdict as
+  // the card chip (issue #967), so a merged/closed (unknown-verdict) card
+  // renders no policy block at all.
+  const detailPolicyModel = card.policy ? policyChipModel(card) : null;
+  if (detailPolicyModel && (detailPolicyModel.kind === "warn" || detailPolicyModel.kind === "approved")) {
     const pol = el("div", "card-detail-policy");
     pol.append(
-      detailPolicyProblems.length
+      detailPolicyModel.kind === "warn"
         ? el("div", "bchip warn", "⚠ no auto-merge")
         : el("div", "bchip pass", "auto-merge ✓ (maintainer approved)"),
     );
@@ -4607,6 +4663,16 @@ function policyModalRows(card) {
     rows.push({ kind: "pass", text: "Maintainer approval on current head — fast path (bypasses caps and blocked paths)" });
     return rows;
   }
+  // Issue #967: when the hub stamped a blocked verdict, the modal lists the
+  // verdict's full ordered gate trail (the same reasons the Slack chip
+  // renders — block label, opt-in label, branch prefixes, caps with actuals
+  // vs. limits, blocked paths), so the modal agrees with the badge.
+  if (policy.automerge_state === "blocked" && Array.isArray(policy.automerge_reasons) && policy.automerge_reasons.length) {
+    for (const reason of policy.automerge_reasons) {
+      rows.push({ kind: "text", text: reason });
+    }
+    return rows;
+  }
   // Issue #904: block-label hits mirror the Slack automergeVerdict's
   // "block label: <name>" reason (gar blockLabels block automerge
   // outright). Legacy policies without the key render unchanged.
@@ -4614,10 +4680,10 @@ function policyModalRows(card) {
   if (blockLabels.length) {
     rows.push({ kind: "list", text: "Block labels present (block automerge outright):", items: blockLabels });
   }
-  if (policy.max_changed_files && !policy.within_files) {
+  if (policy.within_files === false) {
     rows.push({ kind: "text", text: `Exceeds maxChangedFiles: ${pr.changed_files || 0} files > limit ${policy.max_changed_files}` });
   }
-  if (policy.max_changed_lines && !policy.within_lines) {
+  if (policy.within_lines === false) {
     // Issue #899: counted_lines is the effective line total after
     // test/comment exclusions (gar v0.15.0 policy keys). When present, show
     // counted vs. limit and keep the raw sum as secondary context only;
@@ -4645,9 +4711,14 @@ function openPolicyModal(card) {
   const titleEl = $("#policy-modal-title");
   if (titleEl) {
     // A maintainer-approved card reaches the modal through the fast-path
-    // pass chip (policyProblems() is empty), so the verdict must reflect
-    // that instead of the blocked default.
-    const verdict = policyProblems(card.policy).length ? "no auto-merge" : "auto-merge (maintainer approved)";
+    // pass chip (no warn chip), so the verdict must reflect that instead of
+    // the blocked default; a stamped verdict decides the title (issue #967).
+    const model = policyChipModel(card);
+    const verdict = model && model.kind === "warn"
+      ? "no auto-merge"
+      : card.policy.maintainer_approved
+        ? "auto-merge (maintainer approved)"
+        : "auto-merge";
     titleEl.textContent = `PR ${num} — ${verdict} · ${card.repo || "(no repo)"}`;
   }
   const body = $("#policy-modal-body");

@@ -124,12 +124,12 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 		},
 		{
 			// Cache-missing (no policy): both paths keep the pre-#967
-			// unknown/no-chip shape.
+			// unknown/no-chip shape (the card stamps no state on unknown).
 			name:      "cache missing: no policy",
 			policy:    nil,
 			pr:        parityPR(),
 			files:     cleanFiles,
-			wantState: "unknown",
+			wantState: "",
 		},
 		{
 			// Merged PR: the pre-merge gates say nothing about how it
@@ -139,7 +139,7 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			policy:    blockedPathPolicy,
 			pr:        parityPR(func(p *PullInfo) { p.Merged = true; p.State = "closed" }),
 			files:     cleanFiles,
-			wantState: "unknown",
+			wantState: "",
 		},
 		{
 			// File list never cached (a pr_opened straight off a webhook
@@ -150,7 +150,7 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			policy:    blockedPathPolicy,
 			pr:        parityPR(),
 			files:     nil,
-			wantState: "unknown",
+			wantState: "",
 		},
 	}
 

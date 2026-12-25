@@ -82,10 +82,12 @@ type BoardPolicy struct {
 	// existing consumers and cached JSON see no change.
 	CountedLines int `json:"counted_lines,omitempty"`
 	// AutomergeState is the merged verdict (issue #967): "eligible", "blocked",
-	// or "", stamped on the card whenever a policy and PR record are cached.
-	// It mirrors the verdict the Slack lifecycle events carry, so the Factory
-	// badge and the Slack chip can never disagree; consumers that predate the
-	// field keep deriving it from the detailed stamps below.
+	// or "" — stamped only for a classified verdict; an "unknown" verdict
+	// (merged/closed PRs, uncached file lists) leaves it empty, mirroring
+	// publishPREvent, which omits the verdict on unknown. It mirrors the
+	// verdict the Slack lifecycle events carry, so the Factory badge and the
+	// Slack chip can never disagree; consumers that predate the field keep
+	// deriving it from the detailed stamps below.
 	AutomergeState string `json:"automerge_state,omitempty"`
 	// AutomergeFastPath is the single reason string behind an "eligible"
 	// verdict: "maintainer-approval" when the gar v0.15.0 fast path carries

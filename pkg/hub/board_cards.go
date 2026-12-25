@@ -757,7 +757,14 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 			v := verdictFromCache(c.policy, c.pr, c.prFiles, c.prReviews)
 			card.Policy = v.Detail
 			if card.Policy != nil {
-				card.Policy.AutomergeState = v.Verdict
+				// Only the classified verdicts are stamped: BoardPolicy.
+				// AutomergeState's documented enum is "eligible"/"blocked"/""
+				// (issue #967), matching publishPREvent, which omits the
+				// verdict for "unknown" (merged/closed PRs, uncached file
+				// lists) instead of emitting an "unknown" sentinel.
+				if v.Verdict == "eligible" || v.Verdict == "blocked" {
+					card.Policy.AutomergeState = v.Verdict
+				}
 				if v.Verdict == "eligible" {
 					card.Policy.AutomergeFastPath = v.FastPath
 				}
