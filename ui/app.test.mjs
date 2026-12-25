@@ -13816,6 +13816,21 @@ test("buildCardFlowDAG: multi-planner cards reserve one origin row per planner �
   assert.notEqual(plannerRows[0], plannerRows[1], "the two planners never stack in the same row");
   assert.equal(plannerRows[plannerRows.length - 1], dag.nodes.find((n) => n.id === "issue:42").y, "the newest planner shares the origin row with Issue/Solve");
   assert.ok(dag.edges.some((e) => e.from === "planner:s_plan1" && e.to === "planner:s_plan2" && e.kind === "fork_lineage"), "fork lineage edge between planners");
+  // Issue #966: with zero planner sessions the final blocked_by node shares
+  // the origin row with Issue/Solve (originRows = blocked.length, origin row
+  // is the last of those rows) — document the sharing, collision-free.
+  const noPlanners = cfDag(env, cfCard({ blocked_by: [9], sessions: [cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" })] }), [], {});
+  const blockedOnlyCells = new Set();
+  for (const n of noPlanners.nodes) {
+    const key = `${n.x}:${n.y}`;
+    assert.ok(!blockedOnlyCells.has(key), `no two nodes share a cell (zero-planner card): ${n.id}`);
+    blockedOnlyCells.add(key);
+  }
+  assert.equal(
+    noPlanners.nodes.find((n) => n.id === "blocked:9").y,
+    noPlanners.nodes.find((n) => n.id === "issue:42").y,
+    "with zero planners the last blocked_by shares the origin row with Issue/Solve",
+  );
 });
 
 test("buildCardFlowDAG: PR #957 regression — trailing produced-sha fix re-buckets onto its trigger round; the APPROVE round exits from Review, never a Fix (issue #962)", async () => {
