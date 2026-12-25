@@ -1757,10 +1757,11 @@ function buildCardFlowDAG(card, jobs, boardData) {
   const issueId = issueN > 0 ? `issue:${issueN}` : "";
   // One shared 3-column grid (issue #962): planner | Issue | Solve on the
   // origin row, cols 0–2 — the same columns every round (CI | Review | Fix)
-  // and the exit lane (PR | Main Build | Release) use. blocked_by nodes keep
-  // col 0 in rows of their own above the origin row (without widening it);
-  // the origin shifts down only when planners need rows of their own — one
-  // row per planner (re-planned cards carry several), one per blocked_by.
+  // and the exit lane (PR | Main Build | Release) use. One row per blocked_by
+  // and per planner (re-planned cards carry several), all in col 0 without
+  // widening the grid; the origin row is simply the last of those rows — so a
+  // card with zero planner sessions shares the origin row with its final
+  // blocked_by node instead of leaving it a row of its own.
   const originRows = Math.max(blocked.length + planners.length, 1);
   const originRow = originRows - 1;
   blocked.forEach((n, i) => {
