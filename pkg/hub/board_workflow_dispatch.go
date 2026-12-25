@@ -169,6 +169,26 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Release-cut input-contract normalization (issues #969/#972): trim the
+	// two release-cut input keys once here and write the trimmed values back
+	// into req.Inputs, so the dispatched payload carries exactly what the
+	// hub stamps and arms for: a padded version dispatches as the trimmed
+	// tag the ledger row records (ExternalRef.Tag) and the watch arms for,
+	// a whitespace-only version dispatches as "" (a release.yml guard on an
+	// empty version refuses the cut instead of cutting a whitespace tag),
+	// and a padded " true" dry_run dispatches as "true" so a string-
+	// comparing workflow and the hub agree it is a dry run. This write-back
+	// is a deliberate normalization of these two known keys only — no other
+	// inputs are touched, and dispatches without a version input keep the
+	// caller's payload verbatim. (The write-back was first attempted in PR
+	// #971 but reverted for scope reasons, not correctness.)
+	if _, ok := req.Inputs["version"]; ok {
+		req.Inputs["version"] = strings.TrimSpace(req.Inputs["version"])
+	}
+	if _, ok := req.Inputs["dry_run"]; ok {
+		req.Inputs["dry_run"] = strings.TrimSpace(req.Inputs["dry_run"])
+	}
+
 	// Release-cut parity (issues #933/#960): the release.yml dispatch contract
 	// the cut-release modal enforces carries the cut tag as the "version"
 	// input. Mirroring Server.CutRelease's dispatch path, a dispatch carrying
@@ -177,13 +197,13 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	// adopted onto it are tag-attributable and visible to the release watch's
 	// release/deploy-kind scan. Every other dispatch keeps Kind=other and no
 	// tag (this is the version-input heuristic — the input value IS the cut
-	// tag by the release.yml contract). The input is trimmed before the
-	// stamp decision (issue #969) so a whitespace-only version neither
-	// stamps Kind=release nor produces an empty-tag release row, matching
+	// tag by the release.yml contract). The trimmed version drives the stamp
+	// decision (issue #969) so a whitespace-only version neither stamps
+	// Kind=release nor produces an empty-tag release row, matching
 	// armReleaseWatch's own trimming.
 	kind := state.JobKindOther
 	var tag string
-	if v := strings.TrimSpace(req.Inputs["version"]); v != "" {
+	if v := req.Inputs["version"]; v != "" {
 		kind = state.JobKindRelease
 		tag = v
 	}
