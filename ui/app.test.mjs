@@ -13722,6 +13722,42 @@ test("buildCardFlowDAG: pre-JobStore fallback — sessions-only cards stay order
   for (const n of dag.nodes) assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y));
 });
 
+test("cardFlowDotClass: main-build verdict vocabulary maps onto dot tones, never dim (issue #956 review)", async () => {
+  const env = await flowModelEnv();
+  const dot = (s) => env.context.cardFlowDotClass({ status: s });
+  // classifyMainBuildConclusion returns pass/fail/pending/cancelled — each
+  // must reach a real tone so a passing and a failing Main Build are not
+  // both dim dots.
+  assert.equal(dot("pass"), "pass");
+  assert.equal(dot("fail"), "fail");
+  assert.equal(dot("pending"), "warn");
+  assert.equal(dot("cancelled"), "warn");
+  // Existing JobStore lifecycle / review-verdict branches are unchanged.
+  assert.equal(dot("succeeded"), "pass");
+  assert.equal(dot("failed"), "fail");
+  assert.equal(dot("APPROVE"), "pass");
+  assert.equal(dot("REQUEST_CHANGES"), "fail");
+  assert.equal(dot("COMMENT"), "warn");
+  assert.equal(dot("running"), "active");
+});
+
+test("cardFlowNodeEl: url clicks restricted to http(s) and opened with noopener (issue #956 review)", async () => {
+  const env = await flowModelEnv();
+  const opened = [];
+  env.context.window.open = (u, target, features) => { opened.push({ u, target, features }); return null; };
+  const click = (n) => env.context.cardFlowNodeEl(n).onclick();
+  // The deploy exit-lane node carries CI-supplied run_url verbatim; a
+  // javascript:/data: URL must never become a script-execution link
+  // (same gate renderDeployModal applies to the same field).
+  click({ id: "deploy:x", kind: "deploy", x: 0, y: 0, w: 100, h: 40, url: "javascript:alert(1)" });
+  click({ id: "deploy:y", kind: "deploy", x: 0, y: 0, w: 100, h: 40, url: "data:text/html,x" });
+  assert.equal(opened.length, 0, "non-http(s) CI-supplied url never opens");
+  click({ id: "deploy:z", kind: "deploy", x: 0, y: 0, w: 100, h: 40, url: "https://ci.example.com/runs/1" });
+  assert.equal(opened.length, 1, "http(s) url still opens");
+  assert.equal(opened[0].u, "https://ci.example.com/runs/1");
+  assert.equal(opened[0].features, "noopener", "window.open carries noopener");
+});
+
 test("Card Detail Flow tab: renders the card DAG, switches, and survives SSE re-renders (issue #956)", async () => {
   const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard() });
   await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });

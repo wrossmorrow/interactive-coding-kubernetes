@@ -2002,13 +2002,14 @@ function buildCardFlowDAG(card, jobs, boardData) {
 
 // ── Card Flow render side (inside Card Detail's Flow tab) ──
 
-// cardFlowDotClass: status dot for card-flow nodes — the JobStore lifecycle
-// and review-verdict vocabulary on top of the pipeline view's map.
+// cardFlowDotClass: status dot for card-flow nodes — the JobStore lifecycle,
+// review-verdict, and main-build (classifyMainBuildConclusion: pass/fail/
+// pending/cancelled) vocabulary on top of the pipeline view's map.
 function cardFlowDotClass(n) {
   const s = String((n && n.status) || "");
-  if (s === "succeeded" || s === "success" || s === "APPROVE") return "pass";
-  if (s === "failed" || s === "REQUEST_CHANGES") return "fail";
-  if (s === "COMMENT") return "warn";
+  if (s === "succeeded" || s === "success" || s === "APPROVE" || s === "pass") return "pass";
+  if (s === "failed" || s === "REQUEST_CHANGES" || s === "fail") return "fail";
+  if (s === "COMMENT" || s === "pending" || s === "cancelled") return "warn";
   if (s === "running" || s === "queued" || s === "in_progress") return "active";
   return flowDotClass(n);
 }
@@ -2016,7 +2017,10 @@ function cardFlowDotClass(n) {
 // cardFlowNodeEl: one absolutely positioned node card, styled with the
 // flow.js conventions (flow-node family + flow-dot status) plus the
 // escalation callout chips. Clicks: url (CI/job/issue/PR/release/deploy) →
-// GitHub; otherwise a session node navigates to its #s/<id> transcript.
+// GitHub, restricted to http(s) so a CI-supplied string (e.g. the deploy
+// record's run_url, validated only for presence — same gate as
+// renderDeployModal) can never become a script-execution link; otherwise a
+// session node navigates to its #s/<id> transcript.
 function cardFlowNodeEl(n) {
   const node = el("div", `flow-node card-flow-node card-flow-node-${n.kind}`);
   node.style.left = `${n.x}px`;
@@ -2033,7 +2037,7 @@ function cardFlowNodeEl(n) {
   node.append(top, el("div", "flow-node-title", n.title || ""));
   node.title = `${n.title || n.label}${n.timestamp ? " · " + n.timestamp : ""}`;
   node.onclick = () => {
-    if (n.url && typeof window !== "undefined" && typeof window.open === "function") window.open(n.url, "_blank");
+    if (n.url && /^https?:\/\//i.test(n.url) && typeof window !== "undefined" && typeof window.open === "function") window.open(n.url, "_blank", "noopener");
     else if (n.sessionId) {
       setView(VIEWS.SESSIONS);
       selectSession(n.sessionId, true);
