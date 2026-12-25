@@ -30,6 +30,10 @@ type cutWatchGH struct {
 	tagCalls      int
 	dispatchCalls int
 	releaseCalls  int
+	// dispatchInputs records the inputs object of every workflow dispatch
+	// POST body, so tests can assert the dispatched payload matches the
+	// hub's normalization decision (issue #972).
+	dispatchInputs []map[string]string
 }
 
 func (g *cutWatchGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +53,11 @@ func (g *cutWatchGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ref": body.Ref})
 	case "/repos/o/r/actions/workflows/release.yml/dispatches":
 		g.dispatchCalls++
+		var body struct {
+			Inputs map[string]string `json:"inputs"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		g.dispatchInputs = append(g.dispatchInputs, body.Inputs)
 		w.WriteHeader(http.StatusNoContent)
 	case "/repos/o/r/releases":
 		g.releaseCalls++
@@ -304,6 +313,138 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	}
 	if n := len(srvBlank.releaseWatches); n != 0 {
 		t.Fatalf("whitespace-version armed watches = %d, want 0", n)
+	}
+	// Dispatched payload normalization (issue #972): the whitespace-only
+	// version dispatches as "" — a release.yml guard on an empty version
+	// refuses the cut instead of cutting a whitespace tag.
+	if len(gh4.dispatchInputs) != 1 {
+		t.Fatalf("recorded dispatch payloads = %d, want 1", len(gh4.dispatchInputs))
+	}
+	if got := gh4.dispatchInputs[0]["version"]; got != "" {
+		t.Fatalf("dispatched version = %q, want empty string", got)
+	}
+	if got := gh4.dispatchInputs[0]["dry_run"]; got != "false" {
+		t.Fatalf("dispatched dry_run = %q, want false", got)
+	}
+}
+
+// TestReleaseWatchBoardWorkflowDispatchNormalizesPayload: the release-cut
+// inputs are trimmed once and written back before dispatch, so release.yml
+// receives exactly what the hub stamps and arms for (issue #972): a padded
+// version dispatches as the trimmed tag (ledger stamp and watch follow the
+// trimmed value), and a padded " true" dry_run dispatches as "true" so a
+// string-comparing workflow and the hub agree it is a dry run — nothing
+// arms. A dispatch without a version input keeps its payload verbatim.
+func TestReleaseWatchBoardWorkflowDispatchNormalizesPayload(t *testing.T) {
+	t.Parallel()
+
+	// Padded version + padded " true" dry_run: the payload carries the
+	// trimmed values, the row stamps Kind=release for the trimmed tag, and
+	// the padded dry run arms nothing (hub and workflow read the same gate).
+	gh := &cutWatchGH{}
+	srv := newCutWatchServer(t, gh)
+	rec := postBoardCutJSON(t, srv, "/api/board/workflow-dispatches", map[string]any{
+		"repo": "o/r", "workflow": "release.yml", "ref": "main",
+		"inputs":     map[string]string{"version": "  " + releaseWatchTag + "  ", "dry_run": " true "},
+		"session_id": releaseWatchSession,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if len(gh.dispatchInputs) != 1 {
+		t.Fatalf("recorded dispatch payloads = %d, want 1", len(gh.dispatchInputs))
+	}
+	if got := gh.dispatchInputs[0]["version"]; got != releaseWatchTag {
+		t.Fatalf("dispatched version = %q, want trimmed %q", got, releaseWatchTag)
+	}
+	if got := gh.dispatchInputs[0]["dry_run"]; got != "true" {
+		t.Fatalf("dispatched dry_run = %q, want trimmed %q", got, "true")
+	}
+	jobs, err := srv.jobs.ListJobsByRepoKinds(context.Background(), releaseWatchRepo, []state.JobKind{state.JobKindRelease}, time.Time{}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("release-kind rows = %d, want 1", len(jobs))
+	}
+	if got := jobs[0].ExternalRef; got == nil || got.Tag != releaseWatchTag {
+		t.Fatalf("ledger row ExternalRef = %+v, want Tag=%s", jobs[0].ExternalRef, releaseWatchTag)
+	}
+	if n := len(srv.releaseWatches); n != 0 {
+		t.Fatalf("padded dry-run armed watches = %d, want 0", n)
+	}
+
+	// Padded version with dry_run false: the payload and the armed watch
+	// both carry the trimmed tag (tag-scoped settle corroboration).
+	gh2 := &cutWatchGH{}
+	srv2 := newCutWatchServer(t, gh2)
+	rec = postBoardCutJSON(t, srv2, "/api/board/workflow-dispatches", map[string]any{
+		"repo": "o/r", "workflow": "release.yml", "ref": "main",
+		"inputs":     map[string]string{"version": " " + releaseWatchTag + " ", "dry_run": "false"},
+		"session_id": releaseWatchSession,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if len(gh2.dispatchInputs) != 1 || gh2.dispatchInputs[0]["version"] != releaseWatchTag {
+		t.Fatalf("dispatch payloads = %+v, want version=%q", gh2.dispatchInputs, releaseWatchTag)
+	}
+	srv2.releaseWatchMu.Lock()
+	w, ok := srv2.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	n := len(srv2.releaseWatches)
+	srv2.releaseWatchMu.Unlock()
+	if !ok || n != 1 {
+		t.Fatalf("armed watches = %d (found=%v), want exactly 1 for the trimmed-tag cut", n, ok)
+	}
+	if w.tag != releaseWatchTag {
+		t.Fatalf("watch tag = %q, want trimmed %q", w.tag, releaseWatchTag)
+	}
+	retireReleaseWatches(t, srv2)
+
+	// Whitespace-only version: dispatches as "" so a release.yml guard on an
+	// empty version refuses the cut; the row keeps Kind=other.
+	gh3 := &cutWatchGH{}
+	srv3 := newCutWatchServer(t, gh3)
+	rec = postBoardCutJSON(t, srv3, "/api/board/workflow-dispatches", map[string]any{
+		"repo": "o/r", "workflow": "release.yml", "ref": "main",
+		"inputs":     map[string]string{"version": "   ", "dry_run": " false "},
+		"session_id": releaseWatchSession,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if len(gh3.dispatchInputs) != 1 {
+		t.Fatalf("recorded dispatch payloads = %d, want 1", len(gh3.dispatchInputs))
+	}
+	if got := gh3.dispatchInputs[0]["version"]; got != "" {
+		t.Fatalf("dispatched version = %q, want empty string", got)
+	}
+	if got := gh3.dispatchInputs[0]["dry_run"]; got != "false" {
+		t.Fatalf("dispatched dry_run = %q, want trimmed %q", got, "false")
+	}
+	if n := len(srv3.releaseWatches); n != 0 {
+		t.Fatalf("whitespace-version armed watches = %d, want 0", n)
+	}
+
+	// Non-release dispatch (no version input): payload stays verbatim — the
+	// normalization touches only the two known release-cut keys.
+	gh4 := &cutWatchGH{}
+	srv4 := newCutWatchServer(t, gh4)
+	rec = postBoardCutJSON(t, srv4, "/api/board/workflow-dispatches", map[string]any{
+		"repo": "o/r", "workflow": "release.yml", "ref": "main",
+		"inputs": map[string]string{"note": "  keep me padded  ", "dry_run": " false "},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if len(gh4.dispatchInputs) != 1 {
+		t.Fatalf("recorded dispatch payloads = %d, want 1", len(gh4.dispatchInputs))
+	}
+	if got := gh4.dispatchInputs[0]["note"]; got != "  keep me padded  " {
+		t.Fatalf("dispatched note = %q, want the caller's verbatim value", got)
+	}
+	if got := gh4.dispatchInputs[0]["dry_run"]; got != "false" {
+		t.Fatalf("dispatched dry_run = %q, want trimmed %q", got, "false")
 	}
 }
 
