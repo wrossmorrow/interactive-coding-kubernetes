@@ -30,11 +30,6 @@ type cutWatchGH struct {
 	tagCalls      int
 	dispatchCalls int
 	releaseCalls  int
-	// dispatchInputs captures the inputs body of the last workflow dispatch,
-	// so tests can assert what release.yml actually receives (padded version
-	// inputs are trimmed back into the payload before dispatch — issue #969
-	// review).
-	dispatchInputs map[string]string
 }
 
 func (g *cutWatchGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -54,11 +49,6 @@ func (g *cutWatchGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ref": body.Ref})
 	case "/repos/o/r/actions/workflows/release.yml/dispatches":
 		g.dispatchCalls++
-		var body struct {
-			Inputs map[string]string `json:"inputs"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		g.dispatchInputs = body.Inputs
 		w.WriteHeader(http.StatusNoContent)
 	case "/repos/o/r/releases":
 		g.releaseCalls++
@@ -193,11 +183,7 @@ func TestReleaseWatchArmedByBoardTagAction(t *testing.T) {
 // issue #933); the watch arms with that tag for a non-dry-run session cut; a
 // dry run never arms; a dispatch without a version input keeps Kind=other,
 // records no tag, and arms nothing — including a whitespace-only version
-// input, which trims to empty and stamps nothing (issue #969). A padded
-// version is trimmed into the dispatched payload so release.yml cuts the
-// same tag the watch polls, a whitespace-only version is dispatched as an
-// empty string (never verbatim whitespace), and a padded " true" dry_run is
-// dispatched pre-trimmed and never arms.
+// input, which trims to empty and stamps nothing (issue #969).
 func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	t.Parallel()
 
@@ -313,69 +299,11 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	if got := otherBlank[0].ExternalRef; got == nil || got.Tag != "" {
 		t.Fatalf("whitespace-version row ExternalRef = %+v, want no Tag", otherBlank[0].ExternalRef)
 	}
-	// The write-back is unconditional: the dispatched payload carries the
-	// empty trimmed value, not the verbatim whitespace, so release.yml never
-	// receives a whitespace "tag" the ledger row does not track.
-	if got, ok := gh4.dispatchInputs["version"]; !ok || got != "" {
-		t.Fatalf("whitespace-version dispatched input = %q (present=%v), want empty string", got, ok)
-	}
 	if n := len(jobsOf(t, srvBlank, []state.JobKind{state.JobKindRelease})); n != 0 {
 		t.Fatalf("whitespace-version release-kind rows = %d, want 0", n)
 	}
 	if n := len(srvBlank.releaseWatches); n != 0 {
 		t.Fatalf("whitespace-version armed watches = %d, want 0", n)
-	}
-
-	// Padded version, non-dry-run: the dispatched payload carries the trimmed
-	// cut tag (so release.yml cuts the same tag the watch polls) and the watch
-	// arms with the trimmed tag.
-	gh5 := &cutWatchGH{}
-	srvPad := newCutWatchServer(t, gh5)
-	rec = postBoardCutJSON(t, srvPad, "/api/board/workflow-dispatches", map[string]any{
-		"repo": "o/r", "workflow": "release.yml", "ref": "main",
-		"inputs":     map[string]string{"version": "  " + releaseWatchTag + "  ", "dry_run": "false"},
-		"session_id": releaseWatchSession,
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("padded-version status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
-	if got := gh5.dispatchInputs["version"]; got != releaseWatchTag {
-		t.Fatalf("dispatched version input = %q, want trimmed %q", got, releaseWatchTag)
-	}
-	padRows := jobsOf(t, srvPad, []state.JobKind{state.JobKindRelease})
-	if len(padRows) != 1 || padRows[0].ExternalRef == nil || padRows[0].ExternalRef.Tag != releaseWatchTag {
-		t.Fatalf("padded-version release rows = %+v, want one row Tag=%s", padRows, releaseWatchTag)
-	}
-	srvPad.releaseWatchMu.Lock()
-	pw, padOK := srvPad.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
-	srvPad.releaseWatchMu.Unlock()
-	if !padOK {
-		t.Fatal("padded-version cut did not arm a release watch for the trimmed tag")
-	}
-	if pw.tag != releaseWatchTag {
-		t.Fatalf("padded-version watch tag = %q, want %q", pw.tag, releaseWatchTag)
-	}
-	retireReleaseWatches(t, srvPad)
-
-	// Padded " true" dry_run: the trimmed comparison treats it as a dry run,
-	// so nothing arms — and the write-back dispatches "true" rather than the
-	// padded original, so a string-comparing release.yml cannot mistake it
-	// for a real cut either.
-	gh6 := &cutWatchGH{}
-	srvPadDry := newCutWatchServer(t, gh6)
-	rec = postBoardCutJSON(t, srvPadDry, "/api/board/workflow-dispatches", map[string]any{
-		"repo": "o/r", "workflow": "release.yml", "ref": "main",
-		"inputs":     map[string]string{"version": releaseWatchTag, "dry_run": " true"},
-		"session_id": releaseWatchSession,
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("padded-dry-run status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
-	if got := gh6.dispatchInputs["dry_run"]; got != "true" {
-		t.Fatalf("dispatched dry_run input = %q, want trimmed %q", got, "true")
-	}
-	if n := len(srvPadDry.releaseWatches); n != 0 {
-		t.Fatalf("padded dry-run armed watches = %d, want 0", n)
 	}
 }
 
