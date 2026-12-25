@@ -83,10 +83,17 @@ behalf:
 - **Approve** (`POST /api/board/pr/review`) submits the PR's `APPROVE` event
   on your behalf.
 - **Automerge** (`POST /api/board/pr/automerge`) adds or removes the fixed
-  `automerge` opt-in label — a constant, never user input — and the repo's
-  `.github/automerge-policy.json` decides what the label may do (the
-  `blockedPaths` list keeps authz-sensitive files off the automerge track;
-  a PR touching them cannot automerge and needs a human).
+  `automerge` opt-in label — a constant, never user input. The label is
+  only one of the tracks the repo's `.github/automerge-policy.json`
+  recognizes: the hub's verdict (`pkg/hub/board_webhooks.go`) compares each
+  PR against the policy's allowed branch prefixes, file/line caps, and
+  `blockedPaths` list, and with `automergeOnMaintainerApproval` a verified
+  human maintainer approval on the head SHA fast-paths automerge without
+  the label at all. A policy's `requireAgentAudit` key stays advisory for
+  the badge — gar's runtime pre-merge audit runs at automerge time, so it
+  never changes the eligibility verdict. The `blockedPaths` list keeps
+  authz-sensitive files off the automerge track: a PR touching them cannot
+  automerge and needs a human.
 
 <img src="/images/sessions.png" alt="Live transcript streamed from an autonomous CI runner solve session" class="ick-frame" />
 

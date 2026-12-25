@@ -370,6 +370,22 @@ type AutomergePolicy struct {
 	// caps/blocked-path gates, keeping the core invariants (open, non-draft,
 	// no block label, mergeable). Nil defaults to false.
 	AutomergeOnMaintainerApproval *bool `json:"automergeOnMaintainerApproval,omitempty"`
+	// RequireAgentAudit mirrors gar's requireAgentAudit key (decoded per
+	// issue #976) and is ADVISORY-ONLY for the hub verdict — the ignore
+	// is intentional, not silent. Confirmed against the gar reusable
+	// automerge workflow: the key decides whether the merge run also
+	// executes a pre-merge agent-audit job (merge then requires the
+	// audit's APPROVE verdict), but that audit is a runtime workflow job,
+	// not a PR-state precondition — no open PR is ever refused by gar's
+	// policy gate for a missing agent-audit review (the audit runs
+	// precisely BECAUSE the PR is eligible, and its verdict is minted
+	// during the automerge run itself, identically to any other CI check
+	// the verdict never evaluates). The maintainer-approval fast path
+	// bypasses the audit outright, so the key does not apply alongside
+	// both tracks either. verdictFromCache and automergeMergedOutcome
+	// therefore deliberately do not gate on it; nil = key absent (gar's
+	// built-in default is true).
+	RequireAgentAudit *bool `json:"requireAgentAudit,omitempty"`
 }
 
 // PullFileDetail is the compact per-file record derived from GitHub's
