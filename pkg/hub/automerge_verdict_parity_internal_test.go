@@ -317,10 +317,10 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 		return []PullReview{maintainerReview("bob", "MEMBER", commit, "lgtm")}
 	}
 
-	if got := automergeMergedOutcome(fastPolicy, merged(), approvedOn("sha-merge")); got != "maintainer-approval" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-merge")); got != "maintainer-approval" {
 		t.Fatalf("outcome = %q, want maintainer-approval for a qualifying approval on the merge SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), approvedOn("sha-head")); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-head")); got != "" {
 		t.Fatalf("outcome = %q, want none for an approval on a stale head SHA", got)
 	}
 	// The identity gates apply post-merge exactly as pre-merge
@@ -329,45 +329,116 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 	// classify as maintainer-approval.
 	self := merged()
 	self.Author = "bob"
-	if got := automergeMergedOutcome(fastPolicy, self, approvedOn("sha-merge")); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, self, nil, approvedOn("sha-merge")); got != "" {
 		t.Fatalf("outcome = %q, want none for a self-approval on the merge SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), []PullReview{maintainerReview("renovate[bot]", "MEMBER", "sha-merge", "lgtm")}); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("renovate[bot]", "MEMBER", "sha-merge", "lgtm")}); got != "" {
 		t.Fatalf("outcome = %q, want none for a bot approval on the merge SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), []PullReview{maintainerReview("bob", "MEMBER", "sha-merge", "Approved by merge-bot: lgtm")}); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("bob", "MEMBER", "sha-merge", "Approved by merge-bot: lgtm")}); got != "" {
 		t.Fatalf("outcome = %q, want none for a merge-bot-relayed approval on the merge SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), []PullReview{maintainerReview("bob", "OUTSIDE_COLLABORATOR", "sha-merge", "lgtm")}); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("bob", "OUTSIDE_COLLABORATOR", "sha-merge", "lgtm")}); got != "" {
 		t.Fatalf("outcome = %q, want none for a non-maintainer association", got)
 	}
 	// The maintainer leg is policy-gated: with automergeOnMaintainerApproval
 	// absent, a merge-SHA approval never reads as the fast path.
-	if got := automergeMergedOutcome(&AutomergePolicy{}, merged(), approvedOn("sha-merge")); got != "" {
+	if got := automergeMergedOutcome(&AutomergePolicy{}, merged(), nil, approvedOn("sha-merge")); got != "" {
 		t.Fatalf("outcome = %q, want none with the fast-path key disabled", got)
 	}
 	// The label leg honors the repo policy's optInLabel (falling back to
 	// the fixed default) instead of the hardcoded constant.
-	if got := automergeMergedOutcome(&AutomergePolicy{}, merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} }), nil); got != "policy" {
+	if got := automergeMergedOutcome(&AutomergePolicy{}, merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} }), nil, nil); got != "policy" {
 		t.Fatalf("outcome = %q, want policy for the fixed default label under a label-less policy", got)
 	}
 	custom := &AutomergePolicy{OptInLabel: "ready-to-merge"}
-	if got := automergeMergedOutcome(custom, merged(func(p *PullInfo) { p.Labels = []string{"ready-to-merge"} }), nil); got != "policy" {
+	if got := automergeMergedOutcome(custom, merged(func(p *PullInfo) { p.Labels = []string{"ready-to-merge"} }), nil, nil); got != "policy" {
 		t.Fatalf("outcome = %q, want policy for a custom optInLabel hit", got)
 	}
-	if got := automergeMergedOutcome(custom, merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} }), nil); got != "" {
+	if got := automergeMergedOutcome(custom, merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel} }), nil, nil); got != "" {
 		t.Fatalf("outcome = %q, want none when only the default label is present under a custom optInLabel policy", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), nil); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, nil); got != "" {
 		t.Fatalf("outcome = %q, want none (no chip) with no determinable outcome", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, nil, nil); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, nil, nil, nil); got != "" {
 		t.Fatalf("outcome = %q, want none for a missing PR record", got)
 	}
 	// Non-merged records never classify.
-	if got := automergeMergedOutcome(fastPolicy, &PullInfo{State: "open"}, nil); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, &PullInfo{State: "open"}, nil, nil); got != "" {
 		t.Fatalf("outcome = %q, want none for an open PR", got)
 	}
+
+	// The policy leg applies the same determinative gates as the pre-merge
+	// verdict: a human merge of a PR gar would have refused stamps no chip.
+	t.Run("block label blocks the outcome", func(t *testing.T) {
+		t.Parallel()
+		blocked := &AutomergePolicy{BlockLabels: []string{"skip-automerge"}}
+		pr := merged(func(p *PullInfo) { p.Labels = []string{boardAutomergeLabel, "skip-automerge"} })
+		if got := automergeMergedOutcome(blocked, pr, nil, nil); got != "" {
+			t.Fatalf("outcome = %q, want none for a block-labeled merged PR despite the opt-in label", got)
+		}
+		// The block label closes the fast path pre-merge too (the pre-merge
+		// fast-path predicate fails closed on it), so the maintainer leg
+		// never credits a block-labeled merge either.
+		fast := &AutomergePolicy{AutomergeOnMaintainerApproval: boolPtrTest(true), BlockLabels: []string{"skip-automerge"}}
+		if got := automergeMergedOutcome(fast, pr, nil, approvedOn("sha-merge")); got != "" {
+			t.Fatalf("outcome = %q, want none for a block-labeled merged PR with a maintainer approval", got)
+		}
+	})
+	t.Run("branch prefix gate blocks the outcome", func(t *testing.T) {
+		t.Parallel()
+		policy := &AutomergePolicy{AllowedBranchPrefixes: []string{"bot/"}}
+		pr := merged(func(p *PullInfo) {
+			p.Labels = []string{boardAutomergeLabel}
+			p.Head = "feature/issue-52"
+		})
+		if got := automergeMergedOutcome(policy, pr, nil, nil); got != "" {
+			t.Fatalf("outcome = %q, want none for an off-prefix merged PR gar would have refused", got)
+		}
+		pr = merged(func(p *PullInfo) {
+			p.Labels = []string{boardAutomergeLabel}
+			p.Head = "bot/issue-52"
+		})
+		if got := automergeMergedOutcome(policy, pr, nil, nil); got != "policy" {
+			t.Fatalf("outcome = %q, want policy for an on-prefix merged PR", got)
+		}
+	})
+	t.Run("caps and blocked-path gates block the outcome", func(t *testing.T) {
+		t.Parallel()
+		labelled := merged(func(p *PullInfo) {
+			p.Labels = []string{boardAutomergeLabel}
+			p.ChangedFiles = 12
+			p.Additions = 600
+			p.Deletions = 1
+		})
+		overFiles := &AutomergePolicy{MaxChangedFiles: intPtrTest(10), MaxChangedLines: intPtrTest(5000)}
+		if got := automergeMergedOutcome(overFiles, labelled, nil, nil); got != "" {
+			t.Fatalf("outcome = %q, want none for a merged PR over maxChangedFiles", got)
+		}
+		overLines := &AutomergePolicy{MaxChangedFiles: intPtrTest(100), MaxChangedLines: intPtrTest(500)}
+		if got := automergeMergedOutcome(overLines, labelled, nil, nil); got != "" {
+			t.Fatalf("outcome = %q, want none for a merged PR over maxChangedLines", got)
+		}
+		// A cached file list hitting a blocked path fails closed even though
+		// the PR record alone looks within caps.
+		within := &AutomergePolicy{MaxChangedFiles: intPtrTest(100), MaxChangedLines: intPtrTest(5000), BlockedPaths: []string{".github/**"}}
+		files := []PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 5}}
+		ok := merged(func(p *PullInfo) {
+			p.Labels = []string{boardAutomergeLabel}
+			p.ChangedFiles = 1
+			p.Additions = 5
+			p.Deletions = 0
+		})
+		if got := automergeMergedOutcome(within, ok, files, nil); got != "" {
+			t.Fatalf("outcome = %q, want none for a merged PR touching a blocked path", got)
+		}
+		// A truncated /files list against a blockedPaths policy fails closed
+		// rather than crediting an unchecked merge with the chip.
+		if got := automergeMergedOutcome(within, labelled, files[:1], nil); got != "" {
+			t.Fatalf("outcome = %q, want none for a merged PR whose file list was truncated", got)
+		}
+	})
 }
 
 // TestPublishPREventMergedOutcomeStamps pins the publish funnel: a merged
@@ -416,6 +487,30 @@ func TestPublishPREventMergedOutcomeStamps(t *testing.T) {
 		p := decodeLifecycleEvent(t, evs[0])
 		if p.Automerge != "" || p.AutomergeReason != "" || p.AutomergeFastPath != "" {
 			t.Fatalf("stamped verdict = (%q, %q, %q), want no eligibility chip", p.Automerge, p.AutomergeReason, p.AutomergeFastPath)
+		}
+	})
+
+	t.Run("block-labeled merged merge stamps no chip", func(t *testing.T) {
+		t.Parallel()
+		srv, w, _ := newLifecycleEnv(t)
+		// The opt-in label is present, but the policy block label makes the
+		// pre-merge verdict blocked — a human merge of that PR is an
+		// override gar would have refused, so no eligibility chip.
+		policy := verdictPolicy(t, 10, 5000, nil).withBlockLabels("skip-automerge")
+		seedVerdictCache(w, policy,
+			[]PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}},
+			&PullInfo{Number: 52, Title: "Blocked PR", State: "closed", Merged: true,
+				HTMLURL: "https://github.com/o/r/pull/52", Author: "alice",
+				Labels: []string{boardAutomergeLabel, "skip-automerge"}})
+
+		w.publishPREvent("pr_merged", prLifecycleEvent("o/r", 52, w.getPull("o/r", 52), "merged", ""))
+		evs := listLifecycleEvents(t, srv, "pr_merged")
+		if len(evs) != 1 {
+			t.Fatalf("pr_merged events = %d, want 1", len(evs))
+		}
+		p := decodeLifecycleEvent(t, evs[0])
+		if p.Automerge != "" || p.AutomergeReason != "" || p.AutomergeFastPath != "" {
+			t.Fatalf("stamped verdict = (%q, %q, %q), want no eligibility chip for a block-labeled merge", p.Automerge, p.AutomergeReason, p.AutomergeFastPath)
 		}
 	})
 }

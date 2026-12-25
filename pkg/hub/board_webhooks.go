@@ -737,12 +737,24 @@ func verdictFromCache(policy *AutomergePolicy, pr *PullInfo, files []PullFileDet
 // identical human-maintainer identity gates the pre-merge fast path applies
 // (reviewAuthorQualifies — OWNER/MEMBER/COLLABORATOR, non-bot, not the PR
 // author); the repo policy's opt-in label (falling back to the fixed default)
-// otherwise reads as "policy". Unknown (empty) when nothing qualifies —
+// otherwise reads as "policy", but only when the policy-track gates the
+// pre-merge verdict treats as determinative also pass (no policy block label
+// — which closes the fast path pre-merge too — the allowedBranchPrefixes
+// gate, and the caps/blocked-path comparison via withinPolicy): a PR that
+// gar would have refused reads as a human override, not an automerge outcome,
+// so it stamps no chip. Unknown (empty) when nothing qualifies —
 // pr_merged then renders no eligibility chip rather than a stale pre-merge
 // prediction. Cached review states carry GitHub's canonical spellings
 // (APPROVED/APPROVALS...); the comparison is case-insensitive.
-func automergeMergedOutcome(policy *AutomergePolicy, pr *PullInfo, reviews []PullReview) string {
+func automergeMergedOutcome(policy *AutomergePolicy, pr *PullInfo, files []PullFileDetail, reviews []PullReview) string {
 	if pr == nil || !pr.Merged {
+		return ""
+	}
+	// A policy block label stops automerge outright pre-merge — the fast
+	// path fails closed on it (maintainerApprovalFastPathActive) — so a
+	// block-labeled PR never stamps an eligibility chip post-merge either:
+	// a human merge of such a PR was an override gar would have refused.
+	if policyBlockLabelHit(policy, pr.Labels) != "" {
 		return ""
 	}
 	if policy != nil && policy.AutomergeOnMaintainerApproval != nil && *policy.AutomergeOnMaintainerApproval {
@@ -767,7 +779,18 @@ func automergeMergedOutcome(policy *AutomergePolicy, pr *PullInfo, reviews []Pul
 		}
 	}
 	if hasPullLabel(pr.Labels, effectiveOptInLabel(policy)) {
-		return "policy"
+		// The "policy" outcome reads as "gar merged it on the policy
+		// track": apply the same determinative gates the pre-merge verdict
+		// stacks behind the opt-in label — the branch-prefix gate and the
+		// caps/blocked-path comparison (withinPolicy, including its
+		// fail-closed truncation marker). Any failing gate means the merge
+		// was a human override, so stamp no chip instead of crediting
+		// automerge for a PR gar would have rejected.
+		if branchAllowed(policy, pr) {
+			if bp := withinPolicy(policy, pr, files); bp == nil || (bp.WithinFiles && bp.WithinLines && len(bp.BlockedPathHits) == 0 && !bp.BlockedPathsTruncated) {
+				return "policy"
+			}
+		}
 	}
 	return ""
 }
@@ -803,9 +826,10 @@ func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 		} else if v.Merged {
 			// A merged PR tells the outcome, not a stale prediction (#967):
 			// verified maintainer approval on the merge SHA reads as the fast
-			// path, an opted-in label otherwise; nothing determinable renders
-			// no eligibility chip at all.
-			if out := automergeMergedOutcome(w.getPolicy(ev.Repo), w.getPull(ev.Repo, ev.PRNumber), w.getReviews(ev.Repo, ev.PRNumber)); out != "" {
+			// path, an opted-in label otherwise; nothing determinable (or
+			// anything gar would have refused) renders no eligibility chip
+			// at all.
+			if out := automergeMergedOutcome(w.getPolicy(ev.Repo), w.getPull(ev.Repo, ev.PRNumber), w.getFiles(ev.Repo, ev.PRNumber), w.getReviews(ev.Repo, ev.PRNumber)); out != "" {
 				ev.Automerge = "eligible"
 				ev.AutomergeFastPath = out
 			}
