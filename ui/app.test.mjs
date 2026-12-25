@@ -11061,7 +11061,7 @@ test("Review + Diff empty state without a PR links the issue; diff cache survive
   boardCardEls(noPr)[0].click();
   await waitFor(() => findChildrenByClass(noPr.element("#board"), "card-detail").length === 1, { what: "detail" });
   const noPrBoard = noPr.element("#board");
-  assert.equal(findChildrenByClass(noPrBoard, "card-detail-tab").length, 3, "tab bar has Overview/Review/Diff");
+  assert.equal(findChildrenByClass(noPrBoard, "card-detail-tab").length, 4, "tab bar has Overview/Review/Diff/Flow");
   findButtonByText(noPrBoard, "Review").click();
   await waitFor(() => findChildrenByClass(noPrBoard, "card-diff-tab").length === 1, { what: "review pane" });
   assert.ok(textTree(noPrBoard).includes("No PR on this card yet."), "Review empty state");
@@ -13525,6 +13525,212 @@ test("computeLineage is empty-safe for unknown ids and cycle-safe on blocked_by 
   const cyc = env.context.computeLineage([{ id: "a" }, { id: "b" }], [{ id: "e1", from: "a", to: "b" }, { id: "e2", from: "b", to: "a" }], "a");
   assert.deepEqual([...cyc.nodes].sort(), ["a", "b"], "cycle closure is finite");
   assert.deepEqual([...cyc.edges].sort(), ["e1", "e2"]);
+});
+
+// ───────────────────────────────────── Card Detail: Flow tab (issue #956)
+// buildCardFlowDAG is a pure function (no DOM): stacked-rounds execution
+// model for ONE card — origin lane (deps → planner → issue → solve),
+// ci/review/fix rounds grouped by head_sha with review ↔ fix loop-back
+// edges, escalation callouts, and the exit lane (PR → main build → release
+// → deploy). flowModelEnv already loads app.js + board.js + flow.js.
+
+const cfJob = ({ kind, status = "succeeded", conclusion = "success", sha = "", runId = "", attempt = 1, url = "", sessionId = "", taskId = "task_1", createdAt = "2025-01-05T00:00:00Z" }) => ({
+  id: `job_${kind}_${sha || "nosha"}_${runId || "norun"}_${attempt}`,
+  repo: "alpha/repo", task_id: taskId, session_id: sessionId, kind, status, conclusion,
+  external_ref: {
+    provider: "github_actions", run_id: String(runId || ""), attempt, head_sha: sha || "",
+    url: url || `https://github.com/alpha/repo/actions/runs/${runId || 0}`,
+  },
+  created_at: createdAt, updated_at: "2025-01-05T00:05:00Z",
+});
+
+const cfSession = ({ id, kind, verdict = "", modelId = "", sha = "", status = "closed", startedAt = "2025-01-05T00:00:00Z", endedAt = "", runId = "", extra = {} }) => ({
+  session_id: id, session_name: id, session_kind: kind, status, running: false,
+  started_at: startedAt, updated_at: endedAt || startedAt, ended_at: endedAt,
+  model_config: modelId ? { provider: "anthropic", modelId } : null,
+  head_sha: sha, run_id: runId, verdict, ...extra,
+});
+
+const cfCard = ({ sessions = [], ...rest } = {}) => ({
+  repo: "alpha/repo",
+  issue: { number: 42, title: "card flow task", state: "open", closed_at: "", updated_at: "2025-01-04T00:00:00Z", labels: [], html_url: "https://github.com/alpha/repo/issues/42" },
+  issue_number: 42,
+  pr: { number: 77, title: "card flow PR", state: "merged", merged: true, merged_at: "2025-01-05T04:00:00Z", labels: [], html_url: "https://github.com/alpha/repo/pull/77", review_state: "approved" },
+  pr_number: 77,
+  checks: [], main_build: { status: "completed", conclusion: "success" },
+  release: { tag: "v9.9.9", html_url: "https://github.com/alpha/repo/releases/tag/v9.9.9" },
+  blocked_by: [], sessions, stats: {}, ...rest,
+});
+
+const cfDag = (env, card, jobs, boardData) => env.context.buildCardFlowDAG(card, jobs, boardData);
+const cfNodesOf = (dag, kind) => dag.nodes.filter((n) => n.kind === kind);
+const cfEdgesOf = (dag, kind) => dag.edges.filter((e) => e.kind === kind);
+
+test("buildCardFlowDAG: one-shot clean PR — single round, no loop-back (issue #956)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    blocked_by: [9],
+    sessions: [
+      cfSession({ id: "s_plan", kind: "planner", startedAt: "2025-01-04T00:00:00Z" }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev", kind: "review", verdict: "APPROVE", modelId: "claude-r", startedAt: "2025-01-05T00:10:00Z", endedAt: "2025-01-05T00:11:30Z", sha: "aaa111" }),
+    ],
+  });
+  const jobs = [cfJob({ kind: "ci", sha: "aaa111", runId: 101 }), cfJob({ kind: "review", sha: "aaa111", runId: 102 })];
+  const dag = cfDag(env, card, jobs, { deployments: { "alpha/repo": [{ tag: "v9.9.9", environment: "prod", health: "healthy" }] } });
+  assert.deepEqual([...cfNodesOf(dag, "blocked_by")].map((n) => n.id), ["blocked:9"], "upstream blocked_by joins the origin lane");
+  assert.deepEqual([...cfNodesOf(dag, "planner")].map((n) => n.sessionId), ["s_plan"]);
+  assert.equal(cfNodesOf(dag, "issue").length, 1, "Issue #42 node");
+  assert.equal(cfNodesOf(dag, "solve").length, 1, "Solve node");
+  assert.equal(cfNodesOf(dag, "ci").length, 1);
+  assert.equal(cfNodesOf(dag, "review")[0].verdict, "APPROVE", "review verdict + model label from session metadata");
+  assert.ok(cfNodesOf(dag, "review")[0].title.includes("claude-r") && cfNodesOf(dag, "review")[0].title.includes("1m 30s"), "model + duration on the review title");
+  assert.equal(cfNodesOf(dag, "pr")[0].label, "PR Merged", "exit lane starts at the merge state");
+  assert.equal(cfNodesOf(dag, "main_build").length, 1, "main build node (classifyMainBuildConclusion)");
+  assert.equal(cfNodesOf(dag, "release")[0].label, "v9.9.9");
+  assert.equal(cfNodesOf(dag, "deploy").length, 1, "deploy matched from boardData.deployments[repo]");
+  assert.equal(dag.rounds.length, 1, "one head_sha round");
+  assert.equal(cfEdgesOf(dag, "loop_back").length, 0, "single round: no loop-back edges");
+  assert.equal(cfEdgesOf(dag, "round_fanout").length, 2, "solve fans out to CI + Review in parallel");
+  assert.equal(cfEdgesOf(dag, "review_to_fix").length, 0, "APPROVE needs no fix");
+  assert.ok(dag.edges.some((e) => e.from === "pr" && e.to === "main_build"), "exit lane chained PR → main build");
+  assert.ok(dag.edges.some((e) => e.from === "main_build" && e.to === "release") && dag.edges.some((e) => e.from === "release" && e.to === "deploy:prod"));
+  assert.ok(dag.edges.some((e) => e.from === "blocked:9" && e.kind === "depends_on"), "blocked_by dependency edge");
+  for (const n of dag.nodes) assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y), `finite coordinates for ${n.id}`);
+  assert.ok(dag.width > 0 && dag.height > 0, "canvas sized");
+});
+
+test("buildCardFlowDAG: multi-round review ↔ fix loop grouped by head_sha (issue #956)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    sessions: [
+      cfSession({ id: "s_plan", kind: "planner", startedAt: "2025-01-04T00:00:00Z" }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", modelId: "claude-r", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", modelId: "claude-r", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+    ],
+  });
+  const jobs = [
+    cfJob({ kind: "ci", sha: "aaa111", runId: 101, createdAt: "2025-01-05T00:00:00Z" }),
+    cfJob({ kind: "ci", sha: "aaa111", runId: 101, attempt: 2, createdAt: "2025-01-05T00:05:00Z" }),
+    cfJob({ kind: "fix", sha: "aaa111", runId: 103, createdAt: "2025-01-05T00:20:00Z" }),
+    cfJob({ kind: "ci", sha: "bbb222", runId: 104, createdAt: "2025-01-05T01:00:00Z" }),
+  ];
+  const dag = cfDag(env, card, jobs, {});
+  assert.deepEqual([...dag.rounds].map((r) => r.label), ["R1", "R2"], "two head_sha rounds, timestamp-ordered");
+  const r1ci = cfNodesOf(dag, "ci").find((n) => n.round === "R1");
+  const r1rev = cfNodesOf(dag, "review").find((n) => n.round === "R1");
+  const r1fix = cfNodesOf(dag, "fix").find((n) => n.round === "R1");
+  const r2ci = cfNodesOf(dag, "ci").find((n) => n.round === "R2");
+  const r2rev = cfNodesOf(dag, "review").find((n) => n.round === "R2");
+  assert.ok(r1ci && r1rev && r1fix && r2ci && r2rev, "R1 CI/Review/Fix + R2 CI/Review round rows");
+  assert.equal(r1ci.badge, "attempt 2", "CI re-run surfaces as an attempt badge");
+  assert.equal(r1rev.verdict, "REQUEST_CHANGES");
+  assert.equal(r2rev.verdict, "APPROVE");
+  assert.equal(cfEdgesOf(dag, "review_to_fix").length, 1, "only R1's REQUEST_CHANGES pulls a fix");
+  assert.equal(cfEdgesOf(dag, "review_to_fix")[0].from, r1rev.id);
+  assert.equal(cfEdgesOf(dag, "review_to_fix")[0].to, r1fix.id);
+  const loops = cfEdgesOf(dag, "loop_back");
+  assert.equal(loops.length, 2, "loop-back wraps R1's fix into R2's CI + Review row");
+  assert.ok(loops.every((e) => e.from === r1fix.id), "loop-back originates at the round's fix");
+  assert.deepEqual(new Set(loops.map((e) => e.to)), new Set([r2ci.id, r2rev.id]), "wraps into both R2 nodes");
+  assert.equal(cfEdgesOf(dag, "round_fanout").length, 2, "only R1 fans out from solve");
+  assert.ok(loops.every((e) => e.vertical), "loop-back edges are the stepped vertical wrap");
+});
+
+test("buildCardFlowDAG: escalation callouts — model switch, fix-triggered review, needs-human, egress (issue #956)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    sessions: [
+      cfSession({ id: "s_plan", kind: "planner", startedAt: "2025-01-04T00:00:00Z" }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", modelId: "claude-small", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:20:00Z", sha: "bbb222", extra: { last_egress_escalation_ref: "default/grant-1" } }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", modelId: "claude-big", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222", runId: "77" }),
+    ],
+    pr: { number: 77, title: "card flow PR", state: "open", merged: false, merged_at: "", labels: ["needs-human"], html_url: "https://github.com/alpha/repo/pull/77", review_state: "commented" },
+  });
+  const jobs = [cfJob({ kind: "fix", sha: "bbb222", runId: 77, createdAt: "2025-01-05T00:25:00Z" })];
+  const dag = cfDag(env, card, jobs, {});
+  const r1rev = cfNodesOf(dag, "review").find((n) => n.round === "R1");
+  const r2rev = cfNodesOf(dag, "review").find((n) => n.round === "R2");
+  assert.equal(r1rev.escalated, false, "the first review model is the baseline, never escalated");
+  assert.equal(r2rev.escalated, true, "model switch across rounds escalates R2's review");
+  assert.ok(r2rev.escalations.some((t) => t.includes("claude-big")), "escalation names the new model");
+  assert.ok(r2rev.escalations.includes("fix-triggered review"), "review sharing the fix job's run_id is fix-triggered");
+  const r2fix = cfNodesOf(dag, "fix").find((n) => n.round === "R2");
+  assert.ok(r2fix.escalations.some((t) => t.includes("grant-1")), "egress escalation ref rides the fix session node");
+  const pr = cfNodesOf(dag, "pr")[0];
+  assert.ok(pr.escalations.includes("needs-human"), "needs-human label callout on the PR node");
+  assert.equal(cfNodesOf(dag, "review").find((n) => n.round === "R1").escalations.length, 0, "no phantom callouts on clean rounds");
+});
+
+test("buildCardFlowDAG: pre-JobStore fallback — sessions-only cards stay ordered, no crash (issue #956)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    pr: null, pr_number: 0, main_build: null, release: null,
+    sessions: [
+      cfSession({ id: "s_plan", kind: "planner", startedAt: "2025-01-04T00:00:00Z" }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+    ],
+  });
+  const dag = cfDag(env, card, undefined, {}); // jobs list absent entirely
+  assert.equal(dag.rounds.length, 2, "rounds still group by session head_sha");
+  assert.deepEqual([...cfNodesOf(dag, "review")].map((n) => n.round), ["R1", "R2"], "session-timestamp round order");
+  assert.equal(cfNodesOf(dag, "ci").length, 0, "no CI jobs pre-JobStore — rounds render without them");
+  const loops = cfEdgesOf(dag, "loop_back");
+  assert.equal(loops.length, 1, "loop-back from R1's review (no fix node) into R2");
+  assert.equal(loops[0].from, cfNodesOf(dag, "review")[0].id);
+  assert.equal(loops[0].to, cfNodesOf(dag, "review")[1].id);
+  assert.equal(cfNodesOf(dag, "pr").length, 0, "no exit-lane nodes without a PR/release");
+  // An empty jobs list on a full card is equally safe.
+  const full = cfDag(env, cfCard({ sessions: [] }), [], null);
+  assert.ok(full.nodes.length >= 3 && full.edges.length >= 1, "empty jobs never crash the builder");
+  for (const n of dag.nodes) assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y));
+});
+
+test("Card Detail Flow tab: renders the card DAG, switches, and survives SSE re-renders (issue #956)", async () => {
+  const env = await bootApp({ storedView: "factory", boardResponse: cardDetailBoard() });
+  await waitFor(() => boardCardEls(env).length === 1, { what: "board card to render" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(env.element("#board"), "card-detail").length === 1, { what: "detail" });
+  const board = env.element("#board");
+  const tabs = findChildrenByClass(board, "card-detail-tab");
+  assert.equal(tabs.length, 4, "Overview/Review/Diff/Flow");
+  const flowTab = tabs.find((t) => t.getAttribute("data-cd-focus") === "tab:flow");
+  assert.ok(flowTab, "Flow tab carries the stable focus identity (issue #357)");
+  flowTab.click();
+  await waitFor(() => findChildrenByClass(board, "card-flow-stage").length === 1, { what: "flow stage" });
+  const activeTab = findChildrenByClass(board, "card-detail-tab").find((t) => t.classList.contains("active"));
+  assert.equal(activeTab && activeTab.getAttribute("data-cd-focus"), "tab:flow", "Flow tab marked active (re-queried: the click rebuilt the tab bar)");
+  const kinds = findChildrenByClass(board, "card-flow-node").map((n) => n.getAttribute("data-node-kind"));
+  assert.ok(kinds.includes("issue") && kinds.includes("solve") && kinds.includes("review") && kinds.includes("pr") && kinds.includes("release") && kinds.includes("blocked_by"),
+    `origin + exit nodes painted (got: ${kinds.join(",")})`);
+  // The solve node wraps the card's write-branch session: its click target
+  // is the session transcript (#s/<id>), the review node the verdict title.
+  const solve = findChildrenByClass(board, "card-flow-node").find((n) => n.getAttribute("data-node-kind") === "solve");
+  assert.ok(solve, "solve node present");
+  // Selection survives an SSE-driven renderBoard → renderCardDetail re-render
+  // (the module-level cardDetailTab pattern from issues #286/#357).
+  const calls = env.boardCalls();
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-05T03:00:01Z" });
+  await waitFor(() => env.boardCalls() > calls, { what: "board refetch" });
+  await new Promise((r) => setTimeout(r, 30)); // let the in-place repaint land
+  const flowTab2 = findChildrenByClass(board, "card-detail-tab").find((t) => t.getAttribute("data-cd-focus") === "tab:flow");
+  assert.ok(flowTab2 && flowTab2 !== flowTab, "tab bar rebuilt in place");
+  assert.ok(flowTab2.classList.contains("active"), "Flow tab survives the SSE-driven re-render");
+  assert.equal(findChildrenByClass(board, "card-flow-stage").length, 1, "flow stage re-rendered in place");
+  // A fresh open resets to Overview (issue #286 semantics keep holding).
+  env.location.hash = "";
+  env.fireHashChange();
+  await waitFor(() => findChildrenByClass(board, "card-detail").length === 0, { what: "detail closed" });
+  boardCardEls(env)[0].click();
+  await waitFor(() => findChildrenByClass(board, "card-detail").length === 1, { what: "detail reopened" });
+  assert.equal(findChildrenByClass(board, "card-detail-tab").find((t) => t.classList.contains("active")).textContent, "Overview", "fresh open resets to Overview");
 });
 
 test("flowScrollBoxToLatest pins the outer flow view (the real vertical scroller) to the newest end of the stack (clamped at zero)", async () => {

@@ -2372,7 +2372,7 @@ function renderCardTelemetry(card) {
 // Module-level tab/view state for the Card Detail sub-view: it survives the
 // SSE-driven in-place re-render (renderBoard → renderCardDetail) and resets
 // to "overview" whenever a card is (re)opened (applyBoardTaskHash).
-let cardDetailTab = "overview"; // "overview" | "review" | "diff"
+let cardDetailTab = "overview"; // "overview" | "review" | "diff" | "flow"
 let cardDiffView = "unified";   // "unified" | "split"
 
 // Which diff file rows are expanded (diffFileKey per row). Module-level like
@@ -2982,9 +2982,10 @@ function renderCardDetail(card) {
   head.append(actions);
   detail.append(head);
 
-  // Tab bar (issues #286/#419): Overview keeps the two-column layout; Review
-  // and Diff each own one pane. Tab switches re-render the detail in place;
-  // the module-level cardDetailTab survives SSE-driven re-renders.
+  // Tab bar (issues #286/#419/#956): Overview keeps the two-column layout;
+  // Review, Diff, and Flow each own one pane. Tab switches re-render the
+  // detail in place; the module-level cardDetailTab survives SSE-driven
+  // re-renders.
   const tabbar = el("div", "card-detail-tabs");
   const mkTab = (id, label) => {
     const t = el("button", "card-detail-tab" + (cardDetailTab === id ? " active" : ""), label);
@@ -2997,12 +2998,16 @@ function renderCardDetail(card) {
     };
     return t;
   };
-  tabbar.append(mkTab("overview", "Overview"), mkTab("review", "Review"), mkTab("diff", "Diff"));
+  tabbar.append(mkTab("overview", "Overview"), mkTab("review", "Review"), mkTab("diff", "Diff"), mkTab("flow", "Flow"));
   detail.append(tabbar);
 
   if (cardDetailTab === "diff") {
     const pane = el("div", "card-detail-diff");
     pane.append(renderDiffTab(card));
+    detail.append(pane);
+  } else if (cardDetailTab === "flow") {
+    const pane = el("div", "card-detail-flow");
+    pane.append(renderCardFlowTab(card));
     detail.append(pane);
   } else if (cardDetailTab === "review") {
     const pane = el("div", "card-detail-review");
