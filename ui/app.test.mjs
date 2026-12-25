@@ -13585,6 +13585,8 @@ test("buildCardFlowDAG: one-shot clean PR — single round, no loop-back (issue 
   assert.equal(cfNodesOf(dag, "ci").length, 1);
   assert.equal(cfNodesOf(dag, "review")[0].verdict, "APPROVE", "review verdict + model label from session metadata");
   assert.ok(cfNodesOf(dag, "review")[0].title.includes("claude-r") && cfNodesOf(dag, "review")[0].title.includes("1m 30s"), "model + duration on the review title");
+  assert.equal(cfNodesOf(dag, "review")[0].url, "https://github.com/alpha/repo/actions/runs/102", "review node keeps the job run link even when the review session is newer than the job row");
+  assert.ok(cfNodesOf(dag, "review")[0].title.includes("success"), "review job conclusion chip survives a newer review session (issue #957 review)");
   assert.equal(cfNodesOf(dag, "pr")[0].label, "PR Merged", "exit lane starts at the merge state");
   assert.equal(cfNodesOf(dag, "main_build").length, 1, "main build node (classifyMainBuildConclusion)");
   assert.equal(cfNodesOf(dag, "release")[0].label, "v9.9.9");

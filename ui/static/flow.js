@@ -1836,7 +1836,8 @@ function buildCardFlowDAG(card, jobs, boardData) {
       put(rn.ci, 4, row);
     }
     const revSessions = byKind.review.filter((it) => it.src === "session").map((it) => it.session);
-    const revJob = byKind.review.length ? byKind.review[byKind.review.length - 1].job : null;
+    const revJobs = byKind.review.filter((it) => it.src === "job").map((it) => it.job);
+    const revJob = revJobs.length ? revJobs[revJobs.length - 1] : null;
     if (revSessions.length || revJob) {
       const s = revSessions[revSessions.length - 1] || null;
       const verdict = String((s && s.verdict) || "").trim();
