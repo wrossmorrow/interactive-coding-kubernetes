@@ -177,10 +177,13 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	// adopted onto it are tag-attributable and visible to the release watch's
 	// release/deploy-kind scan. Every other dispatch keeps Kind=other and no
 	// tag (this is the version-input heuristic — the input value IS the cut
-	// tag by the release.yml contract).
+	// tag by the release.yml contract). The input is trimmed before the
+	// stamp decision (issue #969) so a whitespace-only version neither
+	// stamps Kind=release nor produces an empty-tag release row, matching
+	// armReleaseWatch's own trimming.
 	kind := state.JobKindOther
 	var tag string
-	if v := req.Inputs["version"]; v != "" {
+	if v := strings.TrimSpace(req.Inputs["version"]); v != "" {
 		kind = state.JobKindRelease
 		tag = v
 	}

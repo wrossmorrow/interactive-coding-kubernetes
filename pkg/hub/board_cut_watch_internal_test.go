@@ -182,7 +182,8 @@ func TestReleaseWatchArmedByBoardTagAction(t *testing.T) {
 // Kind=release and the tag on ExternalRef.Tag (CutRelease dispatch parity,
 // issue #933); the watch arms with that tag for a non-dry-run session cut; a
 // dry run never arms; a dispatch without a version input keeps Kind=other,
-// records no tag, and arms nothing.
+// records no tag, and arms nothing — including a whitespace-only version
+// input, which trims to empty and stamps nothing (issue #969).
 func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	t.Parallel()
 
@@ -277,6 +278,32 @@ func TestReleaseWatchBoardWorkflowDispatchStampsAndArms(t *testing.T) {
 	}
 	if n := len(srvPlain.releaseWatches); n != 0 {
 		t.Fatalf("non-version armed watches = %d, want 0", n)
+	}
+
+	// Whitespace-only version input: trims to empty, so the row keeps
+	// Kind=other with no tag and nothing arms (issue #969 tidy).
+	gh4 := &cutWatchGH{}
+	srvBlank := newCutWatchServer(t, gh4)
+	rec = postBoardCutJSON(t, srvBlank, "/api/board/workflow-dispatches", map[string]any{
+		"repo": "o/r", "workflow": "release.yml", "ref": "main",
+		"inputs":     map[string]string{"version": "   ", "dry_run": "false"},
+		"session_id": releaseWatchSession,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("whitespace-version status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	otherBlank := jobsOf(t, srvBlank, []state.JobKind{state.JobKindOther})
+	if len(otherBlank) != 1 {
+		t.Fatalf("whitespace-version other-kind rows = %d, want 1", len(otherBlank))
+	}
+	if got := otherBlank[0].ExternalRef; got == nil || got.Tag != "" {
+		t.Fatalf("whitespace-version row ExternalRef = %+v, want no Tag", otherBlank[0].ExternalRef)
+	}
+	if n := len(jobsOf(t, srvBlank, []state.JobKind{state.JobKindRelease})); n != 0 {
+		t.Fatalf("whitespace-version release-kind rows = %d, want 0", n)
+	}
+	if n := len(srvBlank.releaseWatches); n != 0 {
+		t.Fatalf("whitespace-version armed watches = %d, want 0", n)
 	}
 }
 
