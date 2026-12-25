@@ -1951,8 +1951,13 @@ function buildCardFlowDAG(card, jobs, boardData) {
     put(node, 6, exitRow);
     addEdge(exitPrev, node.id, "exit");
     exitPrev = node.id;
-    const deploys = boardData && boardData.deployments && Array.isArray(boardData.deployments[String((card && card.repo) || "")])
-      ? boardData.deployments[String(card.repo)] : [];
+    // Deployment lookup mirrors buildFlowDAG's repoName key: compute the
+    // repo key ONCE and use it for both the guard and the read, and skip
+    // the deploy lane entirely for a falsy repo (a card-less repo can't
+    // match a deployment record — issue #958).
+    const deployKey = String((card && card.repo) || "").trim();
+    const deploys = deployKey && boardData && boardData.deployments && Array.isArray(boardData.deployments[deployKey])
+      ? boardData.deployments[deployKey] : [];
     const tagIndex = new Set([rel]);
     let col = 7;
     for (const d of deploys) {
