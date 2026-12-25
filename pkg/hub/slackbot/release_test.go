@@ -250,6 +250,11 @@ func TestBangReleasePublishesReleaseCreated(t *testing.T) {
 		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
 		mu.Unlock()
 	}
+	// Wire the watch-armer seam BEFORE the cut (like TestBangReleaseDispatch
+	// Path): the explicit-release success path runs against a live seam, so
+	// the zero-call assertions below actually observe it (issue #961).
+	arm := &armerRecorder{}
+	h.l.releaseWatchArmer = arm.arm
 	h.message(t, "e-rel-pub", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Cut release v9.9.9")
 	waitFor(t, "release_created publish", func() bool {
@@ -264,14 +269,22 @@ func TestBangReleasePublishesReleaseCreated(t *testing.T) {
 	if c != want {
 		t.Fatalf("published %+v, want %+v", c, want)
 	}
+	// The explicit-release path arms only via the publisher (issue #961):
+	// the watch-armer seam must not fire a call on the success path either.
+	if got := arm.snapshot(); len(got) != 0 {
+		t.Fatalf("explicit-release path must arm only via the publisher, got %+v", got)
+	}
 	// Repeat within the ledger window: the idempotent reply lands, no
-	// second publish.
+	// second publish, and the seam still stays silent.
 	h.message(t, "e-rel-pub-2", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
 	mu.Lock()
 	defer mu.Unlock()
 	if len(calls) != 1 {
 		t.Fatalf("repeat !release published %d release_created events, want 1", len(calls))
+	}
+	if got := arm.snapshot(); len(got) != 0 {
+		t.Fatalf("explicit-release path must arm only via the publisher, got %+v", got)
 	}
 }
 
@@ -657,6 +670,8 @@ func TestBangReleaseDispatchPath(t *testing.T) {
 		calls = append(calls, pubCall{repo, tag, htmlURL, sessionID, origin})
 		mu.Unlock()
 	}
+	arm := &armerRecorder{}
+	h.l.releaseWatchArmer = arm.arm
 	h.message(t, "e-rel-dispatch-1", "U1", "444.555", "!release v9.9.9")
 	waitFor(t, "dispatch cut", func() bool { return len(disp.snapshot()) == 1 })
 	call := disp.snapshot()[0]
@@ -683,6 +698,11 @@ func TestBangReleaseDispatchPath(t *testing.T) {
 	mu.Unlock()
 	if want := (pubCall{"o/r", "v9.9.9", "", "sess-audit", "slack"}); c != want {
 		t.Fatalf("published %+v, want %+v", c, want)
+	}
+	// Issue #961: the dispatch path arms only via releasePublisher →
+	// publishReleaseCreated; the direct arming seam must not fire here.
+	if got := arm.snapshot(); len(got) != 0 {
+		t.Fatalf("dispatch path must arm only via the publisher, got %+v", got)
 	}
 	// Repeat within the ledger window: suppressed from the ledger (done with
 	// an empty URL — no second dispatch, no URL in the reply).
@@ -792,17 +812,40 @@ func (p *publishRecorder) snapshot() []struct{ repo, tag, url, session, origin s
 	return append([]struct{ repo, tag, url, session, origin string }(nil), p.calls...)
 }
 
+// armerRecorder is a test ReleaseWatchArmer stub (issue #961) counting the
+// tag-first-cut watch arming calls.
+type armerRecorder struct {
+	mu    sync.Mutex
+	calls []struct{ repo, tag, session string }
+}
+
+func (a *armerRecorder) arm(repo, tag, sessionID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, struct{ repo, tag, session string }{repo, tag, sessionID})
+}
+
+func (a *armerRecorder) snapshot() []struct{ repo, tag, session string } {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]struct{ repo, tag, session string }(nil), a.calls...)
+}
+
 // TestBangReleaseTaggedDefaultReply: with the dispatch-aware seam wired and
 // no workflow (the CutRelease core reports Tagged), the default cut is
 // tag-only: the reply names the tag path with no GitHub-Release URL and no
 // release_created event publishes (no Release object was created), and a
-// repeat within the ledger window is suppressed.
+// repeat within the ledger window is suppressed. The cut arms the release
+// watch directly through the ReleaseWatchArmer seam (issue #961), since
+// there is no release_created publication to arm through.
 func TestBangReleaseTaggedDefaultReply(t *testing.T) {
 	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
 	disp := &dispatcherRecorder{res: hub.ReleaseCutResult{Tagged: true, Tag: "v9.9.9", SHA: "0123456789abcdef0123456789abcdef01234567"}}
 	h.l.releaseDispatcher = disp.cut
 	pub := &publishRecorder{}
 	h.l.releasePublisher = pub.publish
+	arm := &armerRecorder{}
+	h.l.releaseWatchArmer = arm.arm
 	h.message(t, "e-rel-tagged-1", "U1", "444.555", "!release v9.9.9")
 	waitFor(t, "tag cut", func() bool { return len(disp.snapshot()) == 1 })
 	call := disp.snapshot()[0]
@@ -821,11 +864,34 @@ func TestBangReleaseTaggedDefaultReply(t *testing.T) {
 	if pub.snapshot() != nil {
 		t.Fatalf("tag-only cut must not publish release_created: %+v", pub.snapshot())
 	}
-	// Repeat within the ledger window: suppressed from the ledger.
+	// Issue #961: the tag-first cut arms the release watch directly with
+	// the resolved audit session key and the cut tag.
+	if got := arm.snapshot(); len(got) != 1 || got[0] != (struct{ repo, tag, session string }{"o/r", "v9.9.9", "sess-audit"}) {
+		t.Fatalf("watch arming calls = %+v, want one o/r v9.9.9 from sess-audit", got)
+	}
+	// Repeat within the ledger window: suppressed from the ledger (and no
+	// second arming — the ledger reply path never calls the seam).
 	h.message(t, "e-rel-tagged-2", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
 	if got := disp.snapshot(); len(got) != 1 {
 		t.Fatalf("repeat !release cut %d times, want 1", len(got))
+	}
+	if got := arm.snapshot(); len(got) != 1 {
+		t.Fatalf("repeat !release armed the watch %d times, want 1", len(got))
+	}
+}
+
+// TestBangReleaseTaggedNilWatchArmerNoOp: a tag-only cut with no
+// ReleaseWatchArmer seam configured (nil = disabled) still records the cut
+// and replies as today (unchanged behavior for existing callers).
+func TestBangReleaseTaggedNilWatchArmerNoOp(t *testing.T) {
+	h := newReleaseHarness(t, "", nil, &fakeTokens{token: "ghs_test"}, nil, nil)
+	disp := &dispatcherRecorder{res: hub.ReleaseCutResult{Tagged: true, Tag: "v9.9.9"}}
+	h.l.releaseDispatcher = disp.cut
+	h.message(t, "e-rel-tagged-nil-1", "U1", "444.555", "!release v9.9.9")
+	h.awaitPost(t, "444.555", "Tagged o/r v9.9.9")
+	if h.l.releaseWatchArmer != nil {
+		t.Fatal("releaseWatchArmer must be nil when the seam is unconfigured")
 	}
 }
 
@@ -878,6 +944,8 @@ func TestBangReleaseTagLostResponseRecovery(t *testing.T) {
 	}
 	pub := &publishRecorder{}
 	h.l.releasePublisher = pub.publish
+	arm := &armerRecorder{}
+	h.l.releaseWatchArmer = arm.arm
 	h.message(t, "e-rel-taglost-1", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Tagged o/r v9.9.9")
 	if len(tagChecked) != 1 || tagChecked[0] != "o/r|v9.9.9" {
@@ -889,11 +957,19 @@ func TestBangReleaseTagLostResponseRecovery(t *testing.T) {
 	if pub.snapshot() != nil {
 		t.Fatalf("tag-path recovery must not publish release_created: %+v", pub.snapshot())
 	}
+	// Issue #961: the recovered tag cut landed upstream, so it arms the
+	// release watch directly with the audit session key.
+	if got := arm.snapshot(); len(got) != 1 || got[0] != (struct{ repo, tag, session string }{"o/r", "v9.9.9", "sess-audit"}) {
+		t.Fatalf("watch arming calls = %+v, want one o/r v9.9.9 from sess-audit", got)
+	}
 	// The ledger knows the cut: a repeat is suppressed without a second cut.
 	h.message(t, "e-rel-taglost-2", "U1", "444.555", "!release v9.9.9")
 	h.awaitPost(t, "444.555", "Already cut release v9.9.9")
 	if got := disp.snapshot(); len(got) != 1 {
 		t.Fatalf("cut calls = %d, want 1: %+v", len(got), got)
+	}
+	if got := arm.snapshot(); len(got) != 1 {
+		t.Fatalf("repeat !release armed the watch %d times, want 1", len(got))
 	}
 }
 

@@ -387,6 +387,19 @@ func releaseWatchForkPromptSuffix(sourceID string) string {
 	return fmt.Sprintf("\n\nNote: this session is a fork of the closed audit session %s, which is where the release was cut from; call `get_release_status` with the repo and tag above and report against %q.", sourceID, sourceID)
 }
 
+// ArmReleaseWatchForCut arms a release watch for a cut that produced a tag
+// without a release_created event (issue #961): the Slack !release tag-first
+// cut (cut.Tagged and the tag-recovery branch in
+// slackbot.Listener.runRelease) publishes nothing through
+// PublishReleaseCreated, so it cannot arm the watch from there. This thin
+// exported wrapper delegates to armReleaseWatch, which stays the single
+// arbiter: flag-gated on cfg.ReleaseWatch, no-op on empty repo/tag/session,
+// and deduped against an arming of the same (repo, tag) while a watch is
+// still running.
+func (s *Server) ArmReleaseWatchForCut(repo, tag, sessionID string) {
+	s.armReleaseWatch(repo, tag, sessionID, time.Now().UTC())
+}
+
 // armReleaseWatch arms a release watch for (repo, tag) on the audit session
 // the cut came from (issue #850). Called from publishReleaseCreated after the
 // release_created event publishes, so it covers both origin paths (the Slack

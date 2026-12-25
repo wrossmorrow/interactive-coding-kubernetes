@@ -147,7 +147,12 @@ func validReleaseTag(tag string) bool {
 // TagExists for tag-path errors (hub.ErrTagCutFailure), ReleaseExists for
 // release-path errors — and recorded as an idempotent cut instead of failing
 // retries; dispatch-path failures (hub.ErrDispatchCutFailure) skip recovery
-// entirely and always surface the error (issue #724 review).
+// entirely and always surface the error (issue #724 review). Tag-first cuts
+// (a successful cut.Tagged and the tag-recovery branch) publish no
+// release_created event, so they arm the release watch (issue #961) directly
+// through the ReleaseWatchArmer seam; the dispatch and explicit-release paths
+// arm through ReleasePublisher → publishReleaseCreated instead, and
+// armReleaseWatch's dedup stays the single arbiter between the two.
 func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, text string, fail func(string)) {
 	const usage = "usage: !release [tag] [--release], run inside an /audit session thread with a READY verdict"
 	if l.tokens == nil {
@@ -327,7 +332,12 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 			if tagCut {
 				// A tag cut creates no GitHub Release object, so there is no
 				// release_created event to record (matching the board tag
-				// path); the reply names the path that ran.
+				// path); the reply names the path that ran. The cut landed
+				// upstream, so arm the release watch (issue #961) directly:
+				// there is no release_created publication to arm through.
+				if l.releaseWatchArmer != nil {
+					l.releaseWatchArmer(repo, tag, key)
+				}
 				l.postReleaseReply(ctx, channel, threadTS, "✅ Tagged "+repo+" "+slackEscape(tag))
 				return
 			}
@@ -353,10 +363,19 @@ func (l *Listener) runRelease(ctx context.Context, userID, channel, threadTS, te
 		// Tag-only cut (issue #755): a lightweight tag with no GitHub Release
 		// object — the tag push fired the repo's tag-triggered workflows.
 		// Mark the ledger entry done with an empty URL so repeats are
-		// suppressed, and publish nothing (no Release was created).
+		// suppressed, and publish nothing (no Release was created). The
+		// tag-first cut is the DEFAULT shape (issue #755) and publishes no
+		// release_created event, so arm the release watch (issue #961)
+		// directly through the seam — armReleaseWatch's dedup stays the
+		// single arbiter. The dispatch and explicit-release paths arm
+		// through releasePublisher → publishReleaseCreated instead and must
+		// not call this seam.
 		l.releaseMu.Lock()
 		l.releaseCuts[cutKey] = releaseCutEntry{at: now, done: true}
 		l.releaseMu.Unlock()
+		if l.releaseWatchArmer != nil {
+			l.releaseWatchArmer(repo, tag, key)
+		}
 		l.postReleaseReply(ctx, channel, threadTS, "✅ Tagged "+repo+" "+slackEscape(tag))
 		return
 	}

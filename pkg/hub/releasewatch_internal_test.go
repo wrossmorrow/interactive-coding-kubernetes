@@ -382,6 +382,67 @@ func TestReleaseWatchAtMostOncePerRepoTag(t *testing.T) {
 	}
 }
 
+// TestArmReleaseWatchForCutWrapper pins the exported wrapper's delegation
+// contract (issue #961): ArmReleaseWatchForCut forwards to armReleaseWatch
+// with the current UTC time as the cut, so with cfg.ReleaseWatch on it arms
+// the (repo, tag) watch (registry entry, cutAt ≈ now, dedup while running),
+// and with the flag off — like the seam wired into slackbot.Listener — it is
+// a complete no-op. Empty inputs are no-ops as well.
+func TestArmReleaseWatchForCutWrapper(t *testing.T) {
+	t.Parallel()
+
+	// Flag on: the wrapper arms through the single arbiter.
+	srv, _, _, _ := releaseWatchFixture(t, sessions.StatusActive)
+	before := time.Now().UTC()
+	srv.ArmReleaseWatchForCut(releaseWatchRepo, releaseWatchTag, releaseWatchSession)
+	after := time.Now().UTC()
+	srv.releaseWatchMu.Lock()
+	w := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	n := len(srv.releaseWatches)
+	srv.releaseWatchMu.Unlock()
+	if w == nil || n != 1 {
+		t.Fatalf("ArmReleaseWatchForCut must arm the watch (entry = %v, len = %d)", w, n)
+	}
+	if w.repo != releaseWatchRepo || w.tag != releaseWatchTag || w.sessionID != releaseWatchSession {
+		t.Fatalf("armed watch carries %+v, want the (repo, tag, session) passed to the wrapper", w)
+	}
+	if w.cutAt.Before(before) || w.cutAt.After(after) {
+		t.Fatalf("wrapper cutAt = %v, want within [%v, %v] (time.Now().UTC() passthrough)", w.cutAt, before, after)
+	}
+	// Dedup still applies through the wrapper while the watch runs.
+	srv.ArmReleaseWatchForCut(releaseWatchRepo, releaseWatchTag, releaseWatchSession)
+	srv.releaseWatchMu.Lock()
+	again := srv.releaseWatches[releaseWatchRepo+"@"+releaseWatchTag]
+	n = len(srv.releaseWatches)
+	srv.releaseWatchMu.Unlock()
+	if again != w || n != 1 {
+		t.Fatalf("duplicate wrapper arming while active must be ignored (entry = armed watch: %v, len = %d)", again == w, n)
+	}
+	waitReleaseWatches(t, srv)
+
+	// Empty repo/tag/session stay no-ops.
+	srv.ArmReleaseWatchForCut("", releaseWatchTag, releaseWatchSession)
+	srv.ArmReleaseWatchForCut(releaseWatchRepo, "", releaseWatchSession)
+	srv.ArmReleaseWatchForCut(releaseWatchRepo, releaseWatchTag, "")
+	srv.releaseWatchMu.Lock()
+	n = len(srv.releaseWatches)
+	srv.releaseWatchMu.Unlock()
+	if n != 0 {
+		t.Fatalf("empty-input wrapper calls armed %d watches, want 0", n)
+	}
+
+	// Flag off: the wrapper is a complete no-op (cfg.ReleaseWatch gate).
+	off, _, _, _ := releaseWatchFixture(t, sessions.StatusActive)
+	off.releaseWatch = false
+	off.ArmReleaseWatchForCut(releaseWatchRepo, releaseWatchTag, releaseWatchSession)
+	off.releaseWatchMu.Lock()
+	n = len(off.releaseWatches)
+	off.releaseWatchMu.Unlock()
+	if n != 0 {
+		t.Fatalf("wrapper armed %d watches with the flag off, want 0", n)
+	}
+}
+
 // TestReleaseWatchRecutRearmsAfterCompletion: after a watch completes, a
 // re-cut of the same tag arms a FRESH watch that delivers again (issue #858
 // review): re-cutting a tag after a failed/incomplete release must not be

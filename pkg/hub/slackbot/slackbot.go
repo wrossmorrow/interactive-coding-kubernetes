@@ -222,6 +222,12 @@ type Config struct {
 	// notifier threads/skips it like any other release_created event. Nil =
 	// no publication (the in-thread confirmation is unchanged).
 	ReleasePublisher func(repo, tag, htmlURL, sessionID, origin string)
+	// ReleaseWatchArmer arms the release watch (issue #850) for tag-first
+	// !release cuts (cut.Tagged and the tag-recovery branch), which publish
+	// no release_created event and so cannot arm through
+	// ReleasePublisher: wired to hub.Server.ArmReleaseWatchForCut with the
+	// audit session id and the cut tag. Nil = disabled (unchanged behavior).
+	ReleaseWatchArmer func(repo, tag, sessionID string)
 	// Natural-language submit-intent routing (issue #595): LLMEndpoint is
 	// an OpenAI-compatible base URL (…/v1; /chat/completions is appended)
 	// and LLMModel the model name; LLMToken is a bearer secret (never
@@ -316,12 +322,15 @@ type Listener struct {
 	// releasePublisher publishes the release_created hub event after a
 	// successful !release cut (issue #685); nil = no publication.
 	releasePublisher func(repo, tag, htmlURL, sessionID, origin string)
-	publicURL        string
-	threads          notify.ThreadStore
-	dispatch         Dispatcher
-	autoResume       bool
-	tokens           TokenProvider
-	drafts           DraftSubmitter
+	// releaseWatchArmer arms the release watch for tag-first cuts (issue
+	// #961), which publish no release_created event; nil = disabled.
+	releaseWatchArmer func(repo, tag, sessionID string)
+	publicURL         string
+	threads           notify.ThreadStore
+	dispatch          Dispatcher
+	autoResume        bool
+	tokens            TokenProvider
+	drafts            DraftSubmitter
 	// reactionActions maps Slack reaction shortcodes to the wired reaction
 	// actions (issue #656); written once in New, read-only after.
 	reactionActions map[string]string
@@ -506,6 +515,7 @@ func New(cfg Config) (*Listener, error) {
 		tagExists:          cfg.TagExists,
 		releaseExists:      cfg.ReleaseExists,
 		releasePublisher:   cfg.ReleasePublisher,
+		releaseWatchArmer:  cfg.ReleaseWatchArmer,
 		reactionActions:    reactionActions,
 		publicURL:          strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		threads:            threads,
