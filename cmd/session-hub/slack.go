@@ -122,6 +122,9 @@ func startSlackSocketListener(hubRole string, appToken, botToken, channel, allow
 		TagExists:         srv.TagExists,
 		ReleaseExists:     srv.ReleaseExists,
 		ReleasePublisher:  srv.PublishReleaseCreated,
+		// Tag-first cuts (issue #961) publish no release_created event,
+		// so they arm the release watch (issue #850) through this seam.
+		ReleaseWatchArmer: srv.ArmReleaseWatchForCut,
 		LatestTag:         func(repo string) (string, bool) { return srv.LatestTag(repo) },
 	})
 	if lerr != nil {
