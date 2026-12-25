@@ -22,23 +22,9 @@ concurrency:
 jobs:
   automerge:
     name: "Automerge PR #${{ inputs.pr_number || github.event.pull_request.number }}"
-    if: >-
-      ${{
-        github.event_name == 'workflow_dispatch' ||
-        (
-          github.event_name == 'pull_request_review' &&
-          github.event.review.state == 'approved' &&
-          github.event.pull_request.state == 'open' &&
-          !github.event.pull_request.draft &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.review.user.login != github.event.pull_request.user.login &&
-          !startsWith(github.event.review.body, 'Approved by merge-bot:') &&
-          (
-            (vars.AGENT_REVIEW_BOT_LOGIN != '' && github.event.review.user.login == vars.AGENT_REVIEW_BOT_LOGIN) ||
-            (!endsWith(github.event.review.user.login, '[bot]') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association))
-          )
-        )
-      }}
+    # Cheap pre-filter so non-approval reviews never boot a runner;
+    # full PR/author/merge-bot/trust eligibility is enforced by evaluation-gate.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.review.state == 'approved' }}
     uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-automerge.yml@v0
     with:
       review-runner: interactive-coding-kubernetes-review
@@ -48,5 +34,6 @@ jobs:
       review-login: ${{ github.event.review.user.login }}
       review-commit-id: ${{ github.event.review.commit_id }}
       merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}
+      evaluate-runnable: true
     secrets:
       MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}

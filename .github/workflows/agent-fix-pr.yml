@@ -50,39 +50,13 @@ concurrency:
 jobs:
   fix:
     name: "Fix PR #${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}"
+    # Cheap pre-filter so non-/fix comments and approved reviews never boot a runner;
+    # full branch/label/author/self-review eligibility is enforced by evaluation-gate.
     if: >-
       ${{
         github.event_name == 'workflow_dispatch' ||
-        (
-          github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request &&
-          (
-            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
-            (vars.SESSION_HUB_BOT != '' && github.event.comment.user.login == vars.SESSION_HUB_BOT)
-          ) &&
-          startsWith(github.event.comment.body, '/fix')
-        ) ||
-        (
-          github.event_name == 'pull_request_review' &&
-          github.event.pull_request.state == 'open' &&
-          !github.event.pull_request.draft &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          (
-            startsWith(github.event.pull_request.head.ref, 'bot/') ||
-            contains(github.event.pull_request.labels.*.name, 'agent-autoloop')
-          ) &&
-          !contains(github.event.pull_request.labels.*.name, 'needs-human') &&
-          !contains(github.event.pull_request.labels.*.name, 'skip-agent-fix') &&
-          (
-            github.event.review.state == 'changes_requested' ||
-            github.event.review.state == 'commented'
-          ) &&
-          github.event.review.user.login != github.event.pull_request.user.login &&
-          (
-            (vars.AGENT_REVIEW_BOT_LOGIN != '' && github.event.review.user.login == vars.AGENT_REVIEW_BOT_LOGIN) ||
-            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)
-          )
-        )
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/fix')) ||
+        (github.event_name == 'pull_request_review' && github.event.review.state != 'approved')
       }}
     uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-fix-pr.yml@v0
     with:
@@ -103,3 +77,6 @@ jobs:
       escalation-rounds: "3"
       escalation-runner: interactive-coding-kubernetes-review
       escalation-review-model: gemini-4-neon
+      evaluate-runnable: true
+      session-hub-bot: ${{ vars.SESSION_HUB_BOT }}
+      review-bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
