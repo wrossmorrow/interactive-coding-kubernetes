@@ -13639,6 +13639,35 @@ test("buildCardFlowDAG: multi-round review ↔ fix loop grouped by head_sha (iss
   assert.ok(loops.every((e) => e.vertical), "loop-back edges are the stepped vertical wrap");
 });
 
+test("buildCardFlowDAG: Solve node picks the NEWEST write-branch session/job under newest-first inputs (issue #956)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    sessions: [
+      // Hub ordering: card.sessions arrive updated_at DESC (board_cards.go),
+      // so the newest write-branch session is NOT the last element.
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_solve2", kind: "write-branch", startedAt: "2025-01-04T02:00:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_solve1", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_plan", kind: "planner", startedAt: "2025-01-04T00:00:00Z" }),
+    ],
+  });
+  const jobs = [
+    // Repo-window fill ordering: jobsByTask rows can arrive newest-first.
+    cfJob({ kind: "ci", sha: "bbb222", runId: 104, createdAt: "2025-01-05T01:00:00Z" }),
+    cfJob({ kind: "solve", sessionId: "s_solve2", sha: "bbb222", runId: 100, createdAt: "2025-01-05T00:00:00Z" }),
+    cfJob({ kind: "solve", sessionId: "s_solve1", sha: "aaa111", runId: 99, createdAt: "2025-01-04T01:30:00Z" }),
+  ];
+  const dag = cfDag(env, card, jobs, {});
+  const solve = cfNodesOf(dag, "solve")[0];
+  assert.ok(solve, "Solve node renders");
+  assert.equal(solve.sessionId, "s_solve2", "Solve targets the newest write-branch session, not the oldest");
+  assert.equal(solve.title, "s_solve2", "Solve name from the newest session");
+  assert.equal(solve.timestamp, "2025-01-05T00:00:00Z", "Solve timestamp from the newest solve job");
+  // Input arrays must be left untouched (filter+sort must not mutate the card).
+  assert.equal(card.sessions[2].session_id, "s_solve2", "caller's sessions array order preserved");
+});
+
 test("buildCardFlowDAG: escalation callouts — model switch, fix-triggered review, needs-human, egress (issue #956)", async () => {
   const env = await flowModelEnv();
   const card = cfCard({

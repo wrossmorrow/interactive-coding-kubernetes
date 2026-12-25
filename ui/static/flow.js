@@ -1736,8 +1736,16 @@ function buildCardFlowDAG(card, jobs, boardData) {
       if (sid) addEdge(`planner:${sid}`, issueId, "planner_to_issue");
     }
   }
-  const solveSessions = sessions.filter((s) => String(s.session_kind || "") === "write-branch");
-  const solveJobs = jobRows.filter((j) => String(j.kind || "") === "solve");
+  // The Solve node targets the LATEST write-branch session + solve job, but
+  // neither input is reliably ascending: the hub sorts card.sessions by
+  // updated_at DESC (board_cards.go, like handleListSessions) and the
+  // repo-window jobs fill is newest-first while the exact per-task read is
+  // created_at ASC. Sort both ascending before the [length - 1] pick so a
+  // re-solved card never renders its oldest round (review finding).
+  const solveSessions = sessions.filter((s) => String(s.session_kind || "") === "write-branch")
+    .sort((a, b) => String((a && a.started_at) || "").localeCompare(String((b && b.started_at) || "")));
+  const solveJobs = jobRows.filter((j) => String(j.kind || "") === "solve")
+    .sort((a, b) => String((a && a.created_at) || "").localeCompare(String((b && b.created_at) || "")));
   let solveNode = null;
   if (solveSessions.length || solveJobs.length) {
     const s = solveSessions[solveSessions.length - 1];
@@ -2049,6 +2057,16 @@ function renderCardFlowTab(card) {
       for (const j of rows) {
         const jid = String((j && j.id) || "") || JSON.stringify(j);
         if (j && !seenJob.has(jid)) { seenJob.add(jid); jobs.push(j); }
+      }
+      // The cache may hold only the capped repo-window subset (newest-first)
+      // without an exact per-task read: fire the exact read and repaint so a
+      // partial window never masquerades as the complete history — the same
+      // hardening renderCardJobs carries for issue #804.
+      if (jobsNeedsFetch(tid)) {
+        fetchJobsForTask(tid).then(() => {
+          // Repaint only while this card's Flow tab is still the open pane.
+          if (boardDetailCard === card && cardDetailTab === "flow") renderCardDetail(card);
+        });
       }
     } else if (jobsNeedsFetch(tid)) {
       fetchJobsForTask(tid).then(() => {
