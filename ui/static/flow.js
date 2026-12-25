@@ -1759,8 +1759,9 @@ function buildCardFlowDAG(card, jobs, boardData) {
   // origin row, cols 0–2 — the same columns every round (CI | Review | Fix)
   // and the exit lane (PR | Main Build | Release) use. blocked_by nodes keep
   // col 0 in rows of their own above the origin row (without widening it);
-  // the origin row only shifts down when planners need a row of their own.
-  const originRows = Math.max(blocked.length + (planners.length ? 1 : 0), 1);
+  // the origin shifts down only when planners need rows of their own — one
+  // row per planner (re-planned cards carry several), one per blocked_by.
+  const originRows = Math.max(blocked.length + planners.length, 1);
   const originRow = originRows - 1;
   blocked.forEach((n, i) => {
     put(addNode({

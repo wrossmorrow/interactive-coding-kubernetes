@@ -13789,6 +13789,35 @@ test("buildCardFlowDAG: one shared 3-column grid — origin/round/exit rows reus
   assert.notEqual(rowOf.get("blocked:9"), rowOf.get("planner:s_plan"), "blocked_by and planner never collide in col 0");
 });
 
+test("buildCardFlowDAG: multi-planner cards reserve one origin row per planner — no col-0 collisions, no off-canvas rows (issue #962 review)", async () => {
+  const env = await flowModelEnv();
+  // Re-planned cards carry several planner sessions; the shared-grid origin
+  // must reserve one row per planner, not one row for all of them.
+  const card = cfCard({
+    blocked_by: [9],
+    sessions: [
+      cfSession({ id: "s_plan1", kind: "planner", startedAt: "2025-01-03T00:00:00Z" }),
+      cfSession({ id: "s_plan2", kind: "planner", startedAt: "2025-01-04T00:00:00Z", extra: { forked_from: "s_plan1" } }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+    ],
+  });
+  const dag = cfDag(env, card, [], {});
+  const planNodes = cfNodesOf(dag, "planner");
+  assert.equal(planNodes.length, 2, "both planner sessions render");
+  const cells = new Map();
+  for (const n of dag.nodes) {
+    assert.ok(n.y >= 0, `${n.id} stays inside the viewBox (y >= 0)`);
+    const key = `${n.x}:${n.y}`;
+    const other = cells.get(key);
+    assert.ok(!other, `no two nodes share a cell: ${n.id} overlaps ${other}`);
+    cells.set(key, n.id);
+  }
+  const plannerRows = planNodes.map((n) => n.y).sort((a, b) => a - b);
+  assert.notEqual(plannerRows[0], plannerRows[1], "the two planners never stack in the same row");
+  assert.equal(plannerRows[plannerRows.length - 1], dag.nodes.find((n) => n.id === "issue:42").y, "the newest planner shares the origin row with Issue/Solve");
+  assert.ok(dag.edges.some((e) => e.from === "planner:s_plan1" && e.to === "planner:s_plan2" && e.kind === "fork_lineage"), "fork lineage edge between planners");
+});
+
 test("buildCardFlowDAG: PR #957 regression — trailing produced-sha fix re-buckets onto its trigger round; the APPROVE round exits from Review, never a Fix (issue #962)", async () => {
   const env = await flowModelEnv();
   const card = cfCard({
