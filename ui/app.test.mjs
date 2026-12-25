@@ -13664,7 +13664,9 @@ test("buildCardFlowDAG: Solve node picks the NEWEST write-branch session/job und
   const solve = cfNodesOf(dag, "solve")[0];
   assert.ok(solve, "Solve node renders");
   assert.equal(solve.sessionId, "s_solve2", "Solve targets the newest write-branch session, not the oldest");
-  assert.equal(solve.title, "s_solve2", "Solve name from the newest session");
+  // Subtitle is execution metadata (issue #962), not the session name: the
+  // newest session's head sha (s_solve2 carries sha bbb222).
+  assert.equal(solve.title, "bbb222", "Solve subtitle shows the head sha, not the session name");
   assert.equal(solve.timestamp, "2025-01-05T00:00:00Z", "Solve timestamp from the newest solve job");
   // Input arrays must be left untouched (filter+sort must not mutate the card).
   assert.equal(card.sessions[2].session_id, "s_solve2", "caller's sessions array order preserved");
@@ -13690,8 +13692,13 @@ test("buildCardFlowDAG: escalation callouts — model switch, fix-triggered revi
   assert.equal(r2rev.escalated, true, "model switch across rounds escalates R2's review");
   assert.ok(r2rev.escalations.some((t) => t.includes("claude-big")), "escalation names the new model");
   assert.ok(r2rev.escalations.includes("fix-triggered review"), "review sharing the fix job's run_id is fix-triggered");
-  const r2fix = cfNodesOf(dag, "fix").find((n) => n.round === "R2");
-  assert.ok(r2fix.escalations.some((t) => t.includes("grant-1")), "egress escalation ref rides the fix session node");
+  // The fix session + job record the produced sha (bbb222) while the trigger
+  // round (R1's REQUEST_CHANGES) reviewed aaa111 — they re-bucket onto R1
+  // (issue #962), so R2 renders no Fix beside its approving review.
+  assert.equal(cfNodesOf(dag, "fix").filter((n) => n.round === "R2").length, 0, "no Fix renders beside the APPROVE review");
+  const r1fix = cfNodesOf(dag, "fix").find((n) => n.round === "R1");
+  assert.ok(r1fix, "produced-sha fix re-buckets into R1");
+  assert.ok(r1fix.escalations.some((t) => t.includes("grant-1")), "egress escalation ref rides the re-bucketed fix session node");
   const pr = cfNodesOf(dag, "pr")[0];
   assert.ok(pr.escalations.includes("needs-human"), "needs-human label callout on the PR node");
   assert.equal(cfNodesOf(dag, "review").find((n) => n.round === "R1").escalations.length, 0, "no phantom callouts on clean rounds");
@@ -13713,9 +13720,15 @@ test("buildCardFlowDAG: pre-JobStore fallback — sessions-only cards stay order
   assert.equal(dag.rounds.length, 2, "rounds still group by session head_sha");
   assert.deepEqual([...cfNodesOf(dag, "review")].map((n) => n.round), ["R1", "R2"], "session-timestamp round order");
   assert.equal(cfNodesOf(dag, "ci").length, 0, "no CI jobs pre-JobStore — rounds render without them");
+  // The suggest session records the produced sha (bbb222) while the trigger
+  // round reviewed aaa111, so it re-buckets onto R1 (issue #962): R1 renders
+  // the Fix and the loop-back leaves R1's Fix.
+  const r1fix = cfNodesOf(dag, "fix").find((n) => n.round === "R1");
+  assert.ok(r1fix, "produced-sha fix session re-buckets into R1");
+  assert.equal(cfNodesOf(dag, "fix").filter((n) => n.round === "R2").length, 0, "R2 (the approving round) renders no Fix");
   const loops = cfEdgesOf(dag, "loop_back");
-  assert.equal(loops.length, 1, "loop-back from R1's review (no fix node) into R2");
-  assert.equal(loops[0].from, cfNodesOf(dag, "review")[0].id);
+  assert.equal(loops.length, 1, "loop-back from R1's fix into R2");
+  assert.equal(loops[0].from, r1fix.id);
   assert.equal(loops[0].to, cfNodesOf(dag, "review")[1].id);
   assert.equal(cfNodesOf(dag, "pr").length, 0, "no exit-lane nodes without a PR/release");
   // An empty jobs list on a full card is equally safe.
@@ -13739,6 +13752,156 @@ test("buildCardFlowDAG: falsy repo never joins an empty-string-keyed deployments
   assert.equal(cfNodesOf(dag, "release").length, 1, "release node unaffected");
   const real = cfDag(env, cfCard({ sessions: [] }), [], { deployments: { "alpha/repo": [{ tag: "v9.9.9", environment: "prod", health: "healthy" }] } });
   assert.equal(cfNodesOf(real, "deploy").length, 1, "real repo still matches boardData.deployments[repo]");
+});
+
+test("buildCardFlowDAG: one shared 3-column grid — origin/round/exit rows reuse cols 0–2; only Deploy extends to a 4th (issue #962)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    blocked_by: [9],
+    sessions: [
+      cfSession({ id: "s_plan", kind: "planner", startedAt: "2025-01-04T00:00:00Z" }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+    ],
+  });
+  const jobs = [cfJob({ kind: "ci", sha: "aaa111", runId: 101 }), cfJob({ kind: "ci", sha: "bbb222", runId: 104, createdAt: "2025-01-05T01:00:00Z" })];
+  const colX = (col) => 10 + col * (180 + 56); // CF_PAD + col * (CF_NODE_W + CF_GAP_X)
+  const xOf = (dag, id) => dag.nodes.find((n) => n.id === id).x;
+  const noDeploy = cfDag(env, card, jobs, {});
+  assert.equal(xOf(noDeploy, "blocked:9"), colX(0), "blocked_by keeps col 0");
+  assert.equal(xOf(noDeploy, "planner:s_plan"), colX(0), "planner joins the origin's first column");
+  assert.equal(xOf(noDeploy, "issue:42"), colX(1));
+  assert.equal(xOf(noDeploy, "solve"), colX(2), "Solve no longer forces a 4th origin column");
+  assert.equal(xOf(noDeploy, "ci:R1"), colX(0), "round rows reuse the origin's first column");
+  assert.equal(xOf(noDeploy, "review:R1"), colX(1));
+  assert.equal(xOf(noDeploy, "fix:R1"), colX(2));
+  assert.equal(xOf(noDeploy, "pr"), colX(0), "exit lane reuses the same grid");
+  assert.equal(xOf(noDeploy, "main_build"), colX(1));
+  assert.equal(xOf(noDeploy, "release"), colX(2));
+  assert.equal(noDeploy.width, colX(2) + 180 + 10, "a deploy-less card fits 3 node columns (~672px) with no dead column under Solve");
+  const withDeploy = cfDag(env, card, jobs, { deployments: { "alpha/repo": [{ tag: "v9.9.9", environment: "prod", health: "healthy" }] } });
+  assert.equal(xOf(withDeploy, "deploy:prod"), colX(3), "only the Deploy chain extends into a 4th column");
+  assert.equal(withDeploy.width, colX(3) + 180 + 10);
+  // blocked_by rows never share a cell with the planner row.
+  const rowOf = new Map(noDeploy.nodes.map((n) => [n.id, n.y]));
+  assert.notEqual(rowOf.get("blocked:9"), rowOf.get("planner:s_plan"), "blocked_by and planner never collide in col 0");
+});
+
+test("buildCardFlowDAG: multi-planner cards reserve one origin row per planner — no col-0 collisions, no off-canvas rows (issue #962 review)", async () => {
+  const env = await flowModelEnv();
+  // Re-planned cards carry several planner sessions; the shared-grid origin
+  // must reserve one row per planner, not one row for all of them.
+  const card = cfCard({
+    blocked_by: [9],
+    sessions: [
+      cfSession({ id: "s_plan1", kind: "planner", startedAt: "2025-01-03T00:00:00Z" }),
+      cfSession({ id: "s_plan2", kind: "planner", startedAt: "2025-01-04T00:00:00Z", extra: { forked_from: "s_plan1" } }),
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+    ],
+  });
+  const dag = cfDag(env, card, [], {});
+  const planNodes = cfNodesOf(dag, "planner");
+  assert.equal(planNodes.length, 2, "both planner sessions render");
+  const cells = new Map();
+  for (const n of dag.nodes) {
+    assert.ok(n.y >= 0, `${n.id} stays inside the viewBox (y >= 0)`);
+    const key = `${n.x}:${n.y}`;
+    const other = cells.get(key);
+    assert.ok(!other, `no two nodes share a cell: ${n.id} overlaps ${other}`);
+    cells.set(key, n.id);
+  }
+  const plannerRows = planNodes.map((n) => n.y).sort((a, b) => a - b);
+  assert.notEqual(plannerRows[0], plannerRows[1], "the two planners never stack in the same row");
+  assert.equal(plannerRows[plannerRows.length - 1], dag.nodes.find((n) => n.id === "issue:42").y, "the newest planner shares the origin row with Issue/Solve");
+  assert.ok(dag.edges.some((e) => e.from === "planner:s_plan1" && e.to === "planner:s_plan2" && e.kind === "fork_lineage"), "fork lineage edge between planners");
+});
+
+test("buildCardFlowDAG: PR #957 regression — trailing produced-sha fix re-buckets onto its trigger round; the APPROVE round exits from Review, never a Fix (issue #962)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    sessions: [
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      // The fix records the sha its commit PRODUCED — head_sha advances when it pushes.
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+    ],
+  });
+  const jobs = [
+    cfJob({ kind: "ci", sha: "aaa111", runId: 101, createdAt: "2025-01-05T00:00:00Z" }),
+    cfJob({ kind: "ci", sha: "bbb222", runId: 104, createdAt: "2025-01-05T01:00:00Z" }),
+  ];
+  const dag = cfDag(env, card, jobs, {});
+  assert.deepEqual([...dag.rounds].map((r) => r.label), ["R1", "R2"]);
+  assert.equal(cfNodesOf(dag, "fix").length, 1, "exactly one Fix node — the re-bucketed produced-sha fix");
+  assert.equal(cfNodesOf(dag, "fix")[0].round, "R1", "the fix sits on the round whose REQUEST_CHANGES it answered");
+  assert.equal(cfNodesOf(dag, "review").find((n) => n.round === "R2").verdict, "APPROVE");
+  const exitsToPr = cfEdgesOf(dag, "exit").filter((e) => e.to === "pr");
+  assert.equal(exitsToPr.length, 1, "one PR Merged exit edge");
+  assert.equal(exitsToPr[0].from, "review:R2", "PR Merged exits the approving round's Review");
+  assert.ok(!dag.edges.some((e) => e.kind === "exit" && String(e.from).startsWith("fix:")), "no exit edge routes out of a Fix");
+});
+
+test("card-flow edges: cross-column round edges flag stepped bus routing; flowEdgePathD honors it without touching pipeline-flow béziers (issue #962)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    sessions: [
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "REQUEST_CHANGES", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+      cfSession({ id: "s_fix2", kind: "suggest", startedAt: "2025-01-05T01:30:00Z", sha: "ccc333" }),
+    ],
+  });
+  const jobs = [cfJob({ kind: "ci", sha: "aaa111", runId: 101, createdAt: "2025-01-05T00:00:00Z" })];
+  const dag = cfDag(env, card, jobs, {});
+  const roundEdges = [...cfEdgesOf(dag, "round_fanout"), ...cfEdgesOf(dag, "loop_back")];
+  assert.ok(roundEdges.length >= 2, "fan-out + loop-back edges exist to check");
+  for (const e of roundEdges) assert.equal(e.stepped, true, `${e.kind} ${e.from}->${e.to} routes as a stepped bus`);
+  // Path-helper contract: a stepped cross-column edge is an orthogonal
+  // polyline with rounded corners (no cubic bézier); same-column drops fall
+  // back to the vertical bézier; unflagged edges (buildFlowDAG) and same-row
+  // edges are byte-for-byte unchanged.
+  const path = env.context.flowEdgePathD;
+  const stepped = path({ vertical: true, stepped: true, x1: 482, y1: 50, x2: 10, y2: 132 });
+  assert.ok(stepped.startsWith("M 482 50") && stepped.endsWith("L 10 132"), "descends from the source bottom into the target top");
+  assert.ok(stepped.includes(" Q "), "rounded corners through the row gap");
+  assert.ok(!stepped.includes("C "), "no cubic bézier in a stepped route");
+  const straight = path({ vertical: true, stepped: true, x1: 10, y1: 50, x2: 10, y2: 132 });
+  assert.ok(straight.includes("C "), "same-column stepped edges fall back to the vertical bézier");
+  assert.ok(path({ vertical: true, x1: 482, y1: 50, x2: 10, y2: 132 }).includes("C "), "unflagged vertical edges (buildFlowDAG) keep bézier routing");
+  assert.ok(path({ x1: 10, y1: 50, x2: 246, y2: 50 }).includes("C "), "same-row edges unchanged");
+});
+
+test("buildCardFlowDAG: execution-metadata subtitles — sha · duration · model (· conclusion) on Solve/Fix, merge time + diff stats on PR (issue #962)", async () => {
+  const env = await flowModelEnv();
+  const card = cfCard({
+    pr: { number: 77, title: "card flow PR", state: "merged", merged: true, merged_at: "2025-01-05T04:00:00Z", labels: [], html_url: "https://github.com/alpha/repo/pull/77", changed_files: 4, additions: 120, deletions: 30 },
+    sessions: [
+      cfSession({ id: "s_solve", kind: "write-branch", startedAt: "2025-01-04T01:00:00Z", endedAt: "2025-01-04T01:05:00Z", sha: "abc1234567890def", modelId: "anthropic/claude-opus-4-1" }),
+      cfSession({ id: "s_rev1", kind: "review", verdict: "REQUEST_CHANGES", startedAt: "2025-01-05T00:10:00Z", sha: "aaa111" }),
+      cfSession({ id: "s_fix1", kind: "suggest", startedAt: "2025-01-05T00:30:00Z", endedAt: "2025-01-05T00:32:00Z", sha: "bbb2222222", modelId: "anthropic/claude-sonnet-4-5" }),
+      cfSession({ id: "s_rev2", kind: "review", verdict: "APPROVE", startedAt: "2025-01-05T01:10:00Z", sha: "bbb222" }),
+    ],
+  });
+  const jobs = [
+    cfJob({ kind: "fix", sha: "bbb222", runId: 103, createdAt: "2025-01-05T00:20:00Z" }),
+    cfJob({ kind: "ci", sha: "bbb222", runId: 104, createdAt: "2025-01-05T01:00:00Z" }),
+  ];
+  const dag = cfDag(env, card, jobs, {});
+  assert.equal(cfNodesOf(dag, "solve")[0].title, "abc1234 · 5m 0s · claude-opus-4-1", "Solve subtitle: short sha · duration · provider-stripped model — never the session/card name");
+  const fix = cfNodesOf(dag, "fix")[0];
+  assert.equal(fix.title, "bbb2222 · 2m 0s · claude-sonnet-4-5 · success", "Fix subtitle adds the job conclusion");
+  assert.equal(cfNodesOf(dag, "pr")[0].title, "01-05 04:00 · 4 files · +120/−30", "PR subtitle: merge time + diff stats from card.pr");
+  // Degradation: every bit drops when its source field is missing.
+  const bare = cfDag(env, cfCard({
+    pr: { number: 77, title: "", state: "merged", merged: true, merged_at: "", labels: [], html_url: "" },
+    sessions: [cfSession({ id: "s_solve", kind: "write-branch" })],
+  }), [], {});
+  assert.equal(cfNodesOf(bare, "solve")[0].title, "Solve run", "subtitle bits degrade to the generic label");
+  assert.equal(cfNodesOf(bare, "pr")[0].title, "Pull request #77", "PR subtitle degrades to identity without merge time/stats");
 });
 
 test("cardFlowDotClass: main-build verdict vocabulary maps onto dot tones, never dim (issue #956 review)", async () => {

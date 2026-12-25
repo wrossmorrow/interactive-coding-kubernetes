@@ -1127,13 +1127,30 @@ function flowNodeEl(n) {
   return node;
 }
 
+// flowSteppedPathD: stepped bus route for cross-column downward edges in the
+// card-flow view (issue #962) — descend from the source bottom, run
+// horizontally inside the vertical gap between the two rows (midpoint of the
+// span), then descend into the target top, with rounded corners (quadratic
+// béziers). Only edges flagged e.stepped take this route; same-column drops
+// fall through to the plain vertical bézier.
+function flowSteppedPathD(e) {
+  const my = (e.y1 + e.y2) / 2;
+  const dir = e.x2 > e.x1 ? 1 : -1;
+  const r = Math.min(10, Math.abs(e.x2 - e.x1) / 2, (e.y2 - e.y1) / 2);
+  return `M ${e.x1} ${e.y1} L ${e.x1} ${my - r} Q ${e.x1} ${my} ${e.x1 + dir * r} ${my}`
+    + ` L ${e.x2 - dir * r} ${my} Q ${e.x2} ${my} ${e.x2} ${my + r} L ${e.x2} ${e.y2}`;
+}
+
 // flowEdgePathD: cubic bézier built from the endpoints precomputed by
 // buildFlowDAG — deterministic, never measured from the DOM. Same-band edges
 // run source right-center → target left-center (M x1 y1 C mx y1, mx y2,
 // x2 y2); cross-band edges (e.vertical, issue #339) run between the lower
 // node's top edge and the upper node's bottom edge with vertical control
-// handles.
+// handles. Card-flow cross-column round edges (e.stepped, issue #962) route
+// as a stepped bus through the row gap instead; repo-wide flow edges never
+// carry the flag, so buildFlowDAG rendering is unchanged.
 function flowEdgePathD(e) {
+  if (e.stepped && e.y2 > e.y1 && Math.abs(e.x2 - e.x1) >= 1) return flowSteppedPathD(e);
   if (e.vertical) {
     const my = (e.y1 + e.y2) / 2;
     return `M ${e.x1} ${e.y1} C ${e.x1} ${my}, ${e.x2} ${my}, ${e.x2} ${e.y2}`;
@@ -1619,9 +1636,14 @@ if (flowDeployCloseBtn) flowDeployCloseBtn.onclick = () => dismissModal();
 // escalation signals made visible (the card-level sibling of buildFlowDAG's
 // repo-wide layered DAG). Jobs are JobStore ledger rows (GET
 // /api/tasks/{id}/jobs, cached in jobsByTask); rounds group ci/review/fix
-// rows and review/suggest sessions by external_ref.head_sha, falling back
-// cleanly to card.sessions (started_at ordering) for pre-JobStore cards —
-// an empty/absent jobs list must never crash the builder. Nodes:
+// rows and review/suggest sessions by external_ref.head_sha (fixes whose
+// recorded produced sha differs from their trigger round's sha re-bucket
+// onto that trigger round — issue #962), falling back cleanly to
+// card.sessions (started_at ordering) for pre-JobStore cards — an
+// empty/absent jobs list must never crash the builder. One shared
+// 3-column grid (planner/Issue/Solve, CI/Review/Fix, PR/Main Build/Release)
+// keeps origin, round, and exit rows aligned; a row extends into a 4th
+// column only for the Deploy chain. Nodes:
 // blocked_by / planner / issue / solve / ci / review / fix / pr /
 // main_build / release / deploy; edge kinds: depends_on, fork_lineage,
 // planner_to_issue, solve_dispatch, round_fanout, review_to_fix, ci_to_fix,
@@ -1635,18 +1657,53 @@ const CF_GAP_X = 56;
 const CF_GAP_Y = 42;
 const CF_PAD = 10;
 
+// cfModelOf: the session's pi model id with any provider prefix stripped
+// (model_config.modelId can arrive as "provider/model") — subtitles show the
+// short name (issue #962).
 const cfModelOf = (s) => {
   const mc = s && typeof s.model_config === "object" && s.model_config ? s.model_config : null;
-  return mc ? String(mc.modelId || "").trim() : "";
+  const id = mc ? String(mc.modelId || "").trim() : "";
+  const i = id.lastIndexOf("/");
+  return i >= 0 ? id.slice(i + 1).trim() : id;
 };
 
-const cfSessionDuration = (s) => {
-  const a = Date.parse(String((s && s.started_at) || ""));
-  const b = Date.parse(String((s && s.ended_at) || ""));
+// cfShortSha: git-style 7-char abbreviation; empty stays empty.
+const cfShortSha = (sha) => String(sha || "").trim().slice(0, 7);
+
+// cfTimeShort: compact UTC "MM-DD HH:MM" for subtitle timestamps.
+const cfTimeShort = (iso) => {
+  const t = Date.parse(String(iso || ""));
+  return Number.isFinite(t) ? new Date(t).toISOString().slice(5, 16).replace("T", " ") : "";
+};
+
+// cfRangeDuration: human duration between two ISO timestamps; "" when either
+// end is missing or non-ascending (graceful degradation for pre-JobStore /
+// running records).
+const cfRangeDuration = (aRaw, bRaw) => {
+  const a = Date.parse(String(aRaw || ""));
+  const b = Date.parse(String(bRaw || ""));
   if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return "";
   const secs = Math.round((b - a) / 1000);
   const m = Math.floor(secs / 60);
   return m > 0 ? `${m}m ${secs % 60}s` : `${secs}s`;
+};
+
+const cfSessionDuration = (s) => cfRangeDuration(s && s.started_at, s && s.ended_at);
+const cfJobDuration = (j) => cfRangeDuration(j && j.started_at, j && j.ended_at);
+
+// cfExecBits: the execution-metadata subtitle shared by Solve/Fix nodes —
+// short head SHA · duration · short model name (· job conclusion for Fix).
+// Every bit drops when its source field is missing, so pre-JobStore / no
+// -model records degrade to fewer (or no) chips rather than junk.
+const cfExecBits = (s, j, withConclusion) => {
+  const ref = (j && j.external_ref) || {};
+  const bits = [
+    cfShortSha((s && s.head_sha) || ref.head_sha),
+    cfSessionDuration(s) || cfJobDuration(j),
+    cfModelOf(s),
+  ];
+  if (withConclusion) bits.push(String((j && j.conclusion) || ""));
+  return bits.filter(Boolean);
 };
 
 // Escalation annotations from a session's hub metadata (needs-attention,
@@ -1698,7 +1755,13 @@ function buildCardFlowDAG(card, jobs, boardData) {
     .sort((a, b) => String(a.started_at || "").localeCompare(String(b.started_at || "")));
   const issueN = (typeof boardIssueNumber === "function" ? boardIssueNumber(card) : 0) || 0;
   const issueId = issueN > 0 ? `issue:${issueN}` : "";
-  const originRows = Math.max(blocked.length, planners.length, 1);
+  // One shared 3-column grid (issue #962): planner | Issue | Solve on the
+  // origin row, cols 0–2 — the same columns every round (CI | Review | Fix)
+  // and the exit lane (PR | Main Build | Release) use. blocked_by nodes keep
+  // col 0 in rows of their own above the origin row (without widening it);
+  // the origin shifts down only when planners need rows of their own — one
+  // row per planner (re-planned cards carry several), one per blocked_by.
+  const originRows = Math.max(blocked.length + planners.length, 1);
   const originRow = originRows - 1;
   blocked.forEach((n, i) => {
     put(addNode({
@@ -1715,7 +1778,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
       title: String(s.session_name || "").trim() || "Planner session",
       status: String(s.status || ""), timestamp: String(s.started_at || "").trim(),
       sessionId: sid, url: "", escalations: cfSessionEscalations(s),
-    }), 1, originRows - planners.length + i);
+    }), 0, originRows - planners.length + i);
   });
   for (const s of planners) {
     const sid = String(s.session_id || "").trim();
@@ -1729,7 +1792,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
       title: String(issue.title || "").trim() || `Issue #${issueN}`,
       status: String(issue.state || "open"), timestamp: String(issue.updated_at || issue.closed_at || "").trim(),
       sessionId: null, url: String(issue.html_url || "").trim(),
-    }), 2, originRow);
+    }), 1, originRow);
     for (const b of blocked) addEdge(`blocked:${b}`, issueId, "depends_on");
     for (const s of planners) {
       const sid = String(s.session_id || "").trim();
@@ -1751,16 +1814,19 @@ function buildCardFlowDAG(card, jobs, boardData) {
     const s = solveSessions[solveSessions.length - 1];
     const j = solveJobs[solveJobs.length - 1];
     const ref = (j && j.external_ref) || {};
+    // Subtitle = execution metadata, not the (title-restating) session name
+    // (issue #962): short head SHA · duration · short model name.
+    const bits = cfExecBits(s, j, false);
     solveNode = addNode({
       id: "solve", kind: "solve", label: "Solve",
-      title: String((s && s.session_name) || "").trim() || "Solve run",
+      title: bits.join(" · ") || "Solve run",
       status: String((j && j.status) || (s && s.status) || ""),
       timestamp: String((j && j.created_at) || (s && s.started_at) || ""),
       sessionId: String((s && s.session_id) || (j && j.session_id) || "") || null,
       url: String(ref.url || "").trim(),
       escalations: cfSessionEscalations(s),
     });
-    put(solveNode, 3, originRow);
+    put(solveNode, 2, originRow);
   }
   const originEntry = solveNode ? solveNode.id : (issueId || (planners.length ? `planner:${planners[planners.length - 1].session_id}` : ""));
   if (solveNode && !issueId) for (const s of planners) addEdge(`planner:${String(s.session_id || "").trim()}`, "solve", "solve_dispatch");
@@ -1802,6 +1868,42 @@ function buildCardFlowDAG(card, jobs, boardData) {
     }
     groupByKey.get(key).items.push(it);
   }
+  // Re-bucket fixes onto the round they responded to (issue #962, seen on
+  // PR #957): a fix records the head_sha it PRODUCED (its head advances when
+  // it pushes), so pure sha grouping lands a trailing fix beside the review
+  // of that produced sha — an approving round rendering a phantom Fix. Walk
+  // the chronological groups tracking the last round whose review verdict is
+  // non-APPROVE (or whose CI failed) — the trigger round — and move a fix
+  // whose recorded sha differs from the trigger's sha into the trigger
+  // round. A fix that already records the responded-to sha (equal to the
+  // trigger's) keeps bucketing as before.
+  const groupFailed = (g) => g.items.some((it) => {
+    if (it.kind === "review" && it.src === "session") {
+      const v = String((it.session && it.session.verdict) || "").trim();
+      return v !== "" && v !== "APPROVE";
+    }
+    if (it.kind === "ci" && it.src === "job") {
+      const status = String((it.job && it.job.status) || "");
+      const concl = String((it.job && it.job.conclusion) || "");
+      return status === "failed" || FAILING_CHECK_CONCLUSIONS.has(concl);
+    }
+    return false;
+  });
+  let triggerGroup = null;
+  for (const g of groups) {
+    // Update the trigger from this group's own verdicts first: a fix sitting
+    // in the same sha group as its triggering review stays put.
+    if (groupFailed(g)) triggerGroup = g;
+    if (triggerGroup && g !== triggerGroup) {
+      const moved = g.items.filter((it) => it.kind === "fix" && it.sha && it.sha !== triggerGroup.sha);
+      if (moved.length) {
+        const movedSet = new Set(moved);
+        g.items = g.items.filter((it) => !movedSet.has(it));
+        triggerGroup.items.push(...moved);
+      }
+    }
+  }
+  const keptGroups = groups.filter((g) => g.items.length);
   // Fix-job run ids first: a review session sharing one is fix-triggered.
   const fixRunIds = new Set();
   for (const it of roundItems) {
@@ -1813,7 +1915,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
   let firstReviewModel = ""; // the baseline review model across rounds
   const rounds = [];
   const roundTails = []; // last node of each round — feeds loop-back/exit edges
-  groups.forEach((g, gi) => {
+  keptGroups.forEach((g, gi) => {
     const label = `R${gi + 1}`;
     const row = originRow + 1 + gi;
     const byKind = { ci: [], review: [], fix: [] };
@@ -1833,7 +1935,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
         url: String(ref.url || "").trim(),
         badge: attempt > 1 ? `attempt ${attempt}` : (byKind.ci.length > 1 ? `×${byKind.ci.length}` : ""),
       });
-      put(rn.ci, 4, row);
+      put(rn.ci, 0, row);
     }
     const revSessions = byKind.review.filter((it) => it.src === "session").map((it) => it.session);
     const revJobs = byKind.review.filter((it) => it.src === "job").map((it) => it.job);
@@ -1863,7 +1965,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
         url: String(((revJob && revJob.external_ref) || {}).url || "").trim(),
         verdict, model, escalated, escalations,
       });
-      put(rn.review, 5, row);
+      put(rn.review, 1, row);
     }
     const fixJobs = byKind.fix.filter((it) => it.src === "job").map((it) => it.job);
     const fixSessions = byKind.fix.filter((it) => it.src === "session").map((it) => it.session);
@@ -1874,9 +1976,12 @@ function buildCardFlowDAG(card, jobs, boardData) {
       const escalations = cfSessionEscalations(s);
       let escalated = false;
       if (model && firstReviewModel && model !== firstReviewModel) { escalated = true; escalations.push(`escalated → ${model}`); }
+      // Subtitle = execution metadata (issue #962): short head SHA ·
+      // duration · short model · job conclusion.
+      const bits = cfExecBits(s, j, true);
       rn.fix = addNode({
         id: `fix:${label}`, kind: "fix", round: label, label: "Fix",
-        title: String((s && s.session_name) || "").trim() || String((j && j.summary) || "fix run"),
+        title: bits.join(" · ") || "fix run",
         status: String((s && s.status) || (j && j.status) || ""),
         conclusion: String((j && j.conclusion) || ""),
         timestamp: String((j && j.created_at) || (s && s.started_at) || ""),
@@ -1884,7 +1989,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
         url: String(((j && j.external_ref) || {}).url || "").trim(),
         model, escalated, escalations,
       });
-      put(rn.fix, 6, row);
+      put(rn.fix, 2, row);
     }
     // Round edges: fan out from Solve (round 1) or loop back from the
     // previous round's tail; a non-approving review or failed CI pulls in
@@ -1902,7 +2007,11 @@ function buildCardFlowDAG(card, jobs, boardData) {
       const concl = String(rn.ci.conclusion || "");
       if (rn.ci.status === "failed" || FAILING_CHECK_CONCLUSIONS.has(concl)) addEdge(rn.ci.id, rn.fix.id, "ci_to_fix");
     }
-    const tail = rn.fix || rn.review || rn.ci;
+    // An approving round's tail is never a Fix (issue #962): loop-back and
+    // exit edges must leave the round's CI/Review, not a fix beside the
+    // approving review.
+    const approving = rn.review && rn.review.verdict === "APPROVE";
+    const tail = approving ? (rn.review || rn.ci) : (rn.fix || rn.review || rn.ci);
     if (tail) roundTails.push(tail.id);
     rounds.push({ label, row, y: 0, h: CF_NODE_H });
   });
@@ -1916,15 +2025,23 @@ function buildCardFlowDAG(card, jobs, boardData) {
     const pr = (card.pr && Number(card.pr.number) > 0) ? card.pr : { number: prN, merged: false, state: "open" };
     const merged = !!pr.merged;
     const needsHuman = (typeof cardLabels === "function" ? cardLabels(card) : []).some((l) => String(l).toLowerCase() === "needs-human");
+    // Subtitle = merge time + diff stats from card.pr (issue #962) instead of
+    // restating the PR title; every bit degrades when the field is absent.
+    const prBits = [merged ? cfTimeShort(pr.merged_at) : ""];
+    const prFiles = Number(pr.changed_files) || 0;
+    const prAdd = Number(pr.additions) || 0;
+    const prDel = Number(pr.deletions) || 0;
+    if (prFiles > 0) prBits.push(`${prFiles} file${prFiles === 1 ? "" : "s"}`);
+    if (prAdd || prDel) prBits.push(`+${prAdd}/−${prDel}`);
     const prNode = addNode({
       id: "pr", kind: "pr", label: merged ? "PR Merged" : (String(pr.state || "open") === "closed" ? "PR Closed" : "PR Open"),
-      title: String(pr.title || "").trim() || `Pull request #${prN}`,
+      title: prBits.filter(Boolean).join(" · ") || String(pr.title || "").trim() || `Pull request #${prN}`,
       status: merged ? "merged" : String(pr.state || "open"),
       timestamp: String(pr.merged_at || ""),
       sessionId: null, url: String(pr.html_url || "").trim(),
       escalations: needsHuman ? ["needs-human"] : [],
     });
-    put(prNode, 4, exitRow);
+    put(prNode, 0, exitRow);
     addEdge(exitPrev, "pr", "exit");
     exitPrev = "pr";
   }
@@ -1937,7 +2054,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
       status: verdict, timestamp: "", sessionId: null,
       url: String(mb.html_url || mb.url || "").trim(),
     });
-    put(node, 5, exitRow);
+    put(node, 1, exitRow);
     addEdge(exitPrev, node.id, "exit");
     exitPrev = node.id;
   }
@@ -1948,7 +2065,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
       status: "released", timestamp: String(card.release.published_at || ""), sessionId: null,
       url: String(card.release.html_url || "").trim() || `https://github.com/${String((card && card.repo) || "")}/releases/tag/${encodeURIComponent(rel)}`,
     });
-    put(node, 6, exitRow);
+    put(node, 2, exitRow);
     addEdge(exitPrev, node.id, "exit");
     exitPrev = node.id;
     // Deployment lookup mirrors buildFlowDAG's repoName key: compute the
@@ -1959,7 +2076,7 @@ function buildCardFlowDAG(card, jobs, boardData) {
     const deploys = deployKey && boardData && boardData.deployments && Array.isArray(boardData.deployments[deployKey])
       ? boardData.deployments[deployKey] : [];
     const tagIndex = new Set([rel]);
-    let col = 7;
+    let col = 3; // the exit lane's 4th column — only the Deploy chain extends here
     for (const d of deploys) {
       if (!d || typeof d !== "object") continue;
       const tag = flowResolveTag([d.tag, d.version, d.image_tag], tagIndex);
@@ -1989,6 +2106,11 @@ function buildCardFlowDAG(card, jobs, boardData) {
     const a = nodeById.get(e.from);
     const b = nodeById.get(e.to);
     e.vertical = b.y > a.y;
+    // Cross-column round edges (Solve → next round CI/Review fan-out, and
+    // the Fix-tail loop-back) route as stepped buses through the row gap
+    // (issue #962); flowEdgePathD honors the flag, buildFlowDAG edges never
+    // carry it.
+    if (e.vertical && (e.kind === "round_fanout" || e.kind === "loop_back")) e.stepped = true;
     if (e.vertical) {
       e.x1 = a.x + a.w / 2; e.y1 = a.y + a.h;
       e.x2 = b.x + b.w / 2; e.y2 = b.y;
