@@ -549,44 +549,74 @@ func reviewTransitionEvent(repo string, number int, pr *PullInfo, prev, list []P
 	return &ev, driver.ID
 }
 
-// publishPREvent emits one PR lifecycle event (pr_opened / pr_review /
-// pr_merged, issue #511) on the hub event log with the Repo envelope set.
-// The merge-gate verdict (issue #785) is stamped from the cached board
-// state at publish time — publishEvent is non-blocking; the caller must NOT
-// hold w.mu (automergeVerdict takes w.mu through the cache getters).
-func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
-	if w.hub == nil {
-		return
-	}
-	if ev.Automerge == "" {
-		ev.Automerge, ev.AutomergeReason = w.automergeVerdict(ev.Repo, ev.PRNumber)
-	}
-	b, err := json.Marshal(ev)
-	if err != nil {
-		return
-	}
-	w.hub.publishEvent(events.Event{Type: evType, Repo: ev.Repo, Payload: json.RawMessage(b)})
+// automergeVerdict struct (issue #967): the single source of truth shared
+// by the Slack lifecycle-event verdict (publishPREvent/automergeVerdict)
+// and the board-card stamping (boardViewFromCards), so the Factory badge
+// and the Slack chip can never disagree.
+//
+// Verdict: "eligible", "blocked", or "unknown" (a verdict input — PR
+// record, policy, or file list — is not cached yet; consumers render no
+// chip). FastPath names the passing gate behind "eligible":
+// "maintainer-approval" or "policy". Reasons is the ordered gate trail
+// behind "blocked": the FIRST entry is the single cause AutomergeReason
+// carries (first hit wins); the remainder are secondary failing gates the
+// renderer may surface alongside. Detail is the actuals-vs-limits comparison
+// (caps, blocked-path hits) the same predicate stamped on the board card.
+// Label is the repo's opt-in label name (policy.OptInLabel, defaulting to
+// the fixed boardAutomergeLabel). OptedIn reports the opt-in label's
+// presence — one INPUT of the policy-track verdict, never the sole
+// determinant that short-circuits the policy comparison (issue #967).
+type automergeVerdict struct {
+	Verdict  string
+	FastPath string
+	Reasons  []string
+	Detail   *BoardPolicy
+	Label    string
+	OptedIn  bool
+	Merged   bool
 }
 
-// automergeVerdict derives the merge-gate verdict (issue #785) for a PR
-// lifecycle event from the already-cached board state: the repo's
-// automerge-policy.json (policyData), the PR's cached record (prData), the
-// changed-file list (filesData), the cached reviews (reviewsData), and the
-// fixed "automerge" opt-in label (boardAutomergeLabel) on the cached record.
-// It never fetches: a pr_opened straight off a webhook before the first poll
-// sweep has no policy or file cache yet and fails open to "unknown" (the
-// notifier renders no chip) rather than claiming "no automerge" from missing
-// data.
+// primary returns the first blocked reason (the single AutomergeReason
+// cause). Empty for non-blocked verdicts.
+func (v automergeVerdict) primary() string {
+	if v.Verdict != "blocked" || len(v.Reasons) == 0 {
+		return ""
+	}
+	return v.Reasons[0]
+}
+
+// branchAllowed reports whether pr's head branch passes the policy's
+// allowedBranchPrefixes gate (gar allowedBranchPrefixes). A policy without
+// the key (nil) imposes no gate; prefixes match as case-insensitive
+// prefixes of the head branch.
+func branchAllowed(policy *AutomergePolicy, pr *PullInfo) bool {
+	if policy == nil || policy.AllowedBranchPrefixes == nil {
+		return true
+	}
+	head := strings.TrimSpace(pr.Head)
+	for _, pref := range policy.AllowedBranchPrefixes {
+		pref = strings.TrimSpace(pref)
+		if pref == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(head), strings.ToLower(pref)) {
+			return true
+		}
+	}
+	return false
+}
+
+// verdictFromCache derives the verdict from already-cached state (the shape
+// both the watcher cache and the board-card build path hold). Shared by
+// TaskWatcher.automergeVerdict and boardViewFromCards; policy nil (or pr
+// nil) yields "unknown" — the fail-open shape that predates issue #967, so
+// the badge and the chip render no verdict from missing data rather than
+// claiming "no automerge".
 //
-// Verdicts:
-//   - "eligible": the maintainer-approval fast path is active (see below),
-//     OR the opt-in label is present AND the PR is within the policy's
-//     file/line caps with no blocked-path hits.
-//   - "blocked": definitively not automergeable — missing opt-in label,
-//     a policy block label, a blocked-path glob hit, or over a policy cap
-//     — with a human-readable reason.
-//   - "unknown": a verdict input (PR record, policy, or file list) is not
-//     cached yet.
+// Missing verdict inputs keep this contract end to end: a never-cached
+// changed-file list (nil, e.g. a pr_opened straight off a webhook before the
+// first poll sweep) yields "unknown" — not a truncated-/files over-report —
+// while a fetched-but-short list against a blockedPaths policy stays blocked.
 //
 // Maintainer-approval fast path (issue #898, gar v0.15.0
 // automergeOnMaintainerApproval): when the policy enables the key and a
@@ -599,66 +629,252 @@ func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 // (legacy record without author/mergeability, missing review association)
 // fails closed to the normal verdict.
 //
-// Callers must NOT hold w.mu (this takes it through the cache getters);
-// every publishPREvent caller already publishes outside the lock.
-func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string) {
-	p := w.getPull(repo, number)
-	if p == nil {
-		return "unknown", ""
+// Policy track (issue #967): a policy block label blocks outright; then a
+// merged/closed PR keeps the "unknown" shape (the fast path requires
+// state "open" and the pre-merge gates say nothing about how a PR landed).
+// An open PR's opt-in label and policy-track reason gates are evaluated
+// together with the caps/blocked-path comparison rather than short-
+// circuiting on the label: the reasons list leads with the block label, the
+// missing opt-in label, the branch-prefix gate, then the detail gates.
+func verdictFromCache(policy *AutomergePolicy, pr *PullInfo, files []PullFileDetail, reviews []PullReview) automergeVerdict {
+	label := effectiveOptInLabel(policy)
+	if policy == nil || pr == nil {
+		return automergeVerdict{Verdict: "unknown", Label: label}
 	}
-	policy := w.getPolicy(repo)
-	if policy != nil && maintainerApprovalFastPathActive(policy, p, w.getReviews(repo, number)) {
+	v := automergeVerdict{Label: label, OptedIn: hasPullLabel(pr.Labels, label)}
+	// The actuals-vs-limits comparison runs first (issue #967): it is the
+	// detail both the card badge and the Slack chip expose, and it exists
+	// for every verdict path — the fast-path pass rides alongside it
+	// instead of short-circuiting it away.
+	bp := withinPolicy(policy, pr, files)
+	v.Detail = bp
+	if bp == nil {
+		return automergeVerdict{Verdict: "unknown", Label: label}
+	}
+	if maintainerApprovalFastPathActive(policy, pr, reviews) {
 		// The fast-path predicate already checked the core invariants
 		// (open, non-draft, no block label, mergeable); the opt-in label
 		// and the caps/blocked-path gates are bypassed.
-		return "eligible", ""
+		v.Verdict = "eligible"
+		v.FastPath = "maintainer-approval"
+		return v
+	}
+	if pr.Merged || !strings.EqualFold(strings.TrimSpace(pr.State), "open") {
+		// How a PR landed is decided at merge time by gar (merge-commit
+		// pushes are not webhook-replayed); the pre-merge gates cannot
+		// classify it, so a merged/closed PR keeps the "unknown" shape and
+		// no eligibility chip (never "no automerge" on a merged PR, #967).
+		return automergeVerdict{Verdict: "unknown", Label: label, Merged: pr.Merged, Detail: bp}
+	}
+	if files == nil && bp.BlockedPathsTruncated {
+		// The changed-file list was never cached at all (a pr_opened
+		// straight off a webhook before the first poll sweep): the
+		// blocked-path comparison has no data to run, which is a missing
+		// verdict input, not a truncated /files page. Keep the "unknown" /
+		// no-chip shape per this function's contract instead of citing the
+		// 100-record cap for data that was never fetched; a list that WAS
+		// fetched but came back short stays blocked via the truncation
+		// reason below.
+		return automergeVerdict{Verdict: "unknown", Label: label, Detail: bp}
 	}
 	// A policy block label stops automerge outright (gar blockLabels),
-	// opt-in label or no opt-in label: surface it with its reason before
-	// the opt-in gate so a `skip-automerge` + `automerge` PR does not read
-	// as "eligible" while gar refuses to merge it.
-	if bl := policyBlockLabelHit(policy, p.Labels); bl != "" {
-		return "blocked", "block label: " + bl
+	// opt-in label or no opt-in label: it leads the reason list so a
+	// `skip-automerge` + `automerge` PR does not read as "eligible" while
+	// gar refuses to merge it.
+	if bl := policyBlockLabelHit(policy, pr.Labels); bl != "" {
+		v.Reasons = append(v.Reasons, "block label: "+bl)
 	}
-	if !hasPullLabel(p.Labels, boardAutomergeLabel) {
-		return "blocked", "missing automerge label"
+	if !v.OptedIn {
+		v.Reasons = append(v.Reasons, "missing "+label+" label")
 	}
-	if policy == nil {
-		return "unknown", ""
+	if !branchAllowed(policy, pr) {
+		// Same treatment as the other gates: when the policy declares
+		// allowedBranchPrefixes, gar refuses to merge the PR, so a prefix
+		// miss blocks (with an explicit reason) exactly like the caps.
+		v.Reasons = append(v.Reasons, "branch not in allowedBranchPrefixes")
 	}
-	files := w.getFiles(repo, number)
-	if files == nil {
-		return "unknown", ""
-	}
-	bp := withinPolicy(policy, p, files)
-	if bp == nil {
-		return "unknown", ""
-	}
+	// The bare predicates (not "cap > 0 && !within") are the gate: an
+	// explicit "maxChangedFiles": 0 / "maxChangedLines": 0 cap is a real
+	// cap that any change violates, and withinPolicy keeps the Within* flag
+	// true only when the key is absent from the policy.
 	if !bp.WithinFiles {
-		return "blocked", fmt.Sprintf("over max_changed_files (%d > %d)", p.ChangedFiles, bp.MaxChangedFiles)
+		v.Reasons = append(v.Reasons, fmt.Sprintf("over maxChangedFiles (%d > %d)", pr.ChangedFiles, bp.MaxChangedFiles))
 	}
 	if !bp.WithinLines {
 		// Report the effective counted lines (test/comment exclusions
 		// applied when the policy enables them), not the raw sum.
 		counted := bp.CountedLines
 		if counted == 0 {
-			counted = p.Additions + p.Deletions
+			counted = pr.Additions + pr.Deletions
 		}
-		return "blocked", fmt.Sprintf("over max_changed_lines (%d > %d)", counted, bp.MaxChangedLines)
+		v.Reasons = append(v.Reasons, fmt.Sprintf("over maxChangedLines (%d > %d)", counted, bp.MaxChangedLines))
 	}
 	if len(bp.BlockedPathHits) > 0 {
 		if pat := firstBlockedPathPattern(policy, bp.BlockedPathHits); pat != "" {
-			return "blocked", "blocked path: " + pat
+			v.Reasons = append(v.Reasons, "blocked path: "+pat)
+		} else {
+			v.Reasons = append(v.Reasons, "blocked path: "+bp.BlockedPathHits[0])
 		}
-		return "blocked", "blocked path: " + bp.BlockedPathHits[0]
 	}
 	if bp.BlockedPathsTruncated {
 		// /pulls/{n}/files truncated the list at its 100-record page cap,
 		// so files beyond page one were never checked against blockedPaths.
 		// Fail closed rather than reporting a clean verdict on partial data.
-		return "blocked", "blocked-path check incomplete: file list truncated by the /files 100-record cap"
+		v.Reasons = append(v.Reasons, "blocked-path check incomplete: file list truncated by the /files 100-record cap")
 	}
-	return "eligible", ""
+	if len(v.Reasons) > 0 {
+		v.Verdict = "blocked"
+		return v
+	}
+	v.Verdict = "eligible"
+	v.FastPath = "policy"
+	return v
+}
+
+// automergeMergedOutcome classifies how an already-merged PR landed (issue
+// #967): "maintainer-approval" only when the policy enables
+// automergeOnMaintainerApproval and a review on the PR head SHA passes the
+// identical human-maintainer identity gates the pre-merge fast path applies
+// (reviewAuthorQualifies — OWNER/MEMBER/COLLABORATOR, non-bot, not the PR
+// author); the repo policy's opt-in label (falling back to the fixed default)
+// otherwise reads as "policy", but only when the policy-track gates the
+// pre-merge verdict treats as determinative also pass (no policy block label
+// — which closes the fast path pre-merge too — the allowedBranchPrefixes
+// gate, and the caps/blocked-path comparison via withinPolicy): a PR that
+// gar would have refused reads as a human override, not an automerge outcome,
+// so it stamps no chip. Unknown (empty) when nothing qualifies —
+// pr_merged then renders no eligibility chip rather than a stale pre-merge
+// prediction. Cached review states carry GitHub's canonical spellings
+// (APPROVED/APPROVALS...); the comparison is case-insensitive.
+func automergeMergedOutcome(policy *AutomergePolicy, pr *PullInfo, files []PullFileDetail, reviews []PullReview) string {
+	if pr == nil || !pr.Merged {
+		return ""
+	}
+	// A policy block label stops automerge outright pre-merge — the fast
+	// path fails closed on it (maintainerApprovalFastPathActive) — so a
+	// block-labeled PR never stamps an eligibility chip post-merge either:
+	// a human merge of such a PR was an override gar would have refused.
+	if policyBlockLabelHit(policy, pr.Labels) != "" {
+		return ""
+	}
+	if policy != nil && policy.AutomergeOnMaintainerApproval != nil && *policy.AutomergeOnMaintainerApproval {
+		// GitHub review commit_ids are the PR head SHAs; the merge commit SHA
+		// is the newly created merge/squash commit on the base branch, which
+		// no review ever lands on. Match qualifying approvals against the
+		// head SHA first (mirroring the pre-merge maintainerApprovalQualifies),
+		// keeping the merge SHA only as a fallback for records without a
+		// HeadSHA — matching against MergeCommitSHA first made the outcome
+		// unreachable on freshly fetched merged PRs, which always carry it.
+		headSHA := strings.TrimSpace(pr.HeadSHA)
+		if headSHA == "" {
+			headSHA = strings.TrimSpace(pr.MergeCommitSHA)
+		}
+		for _, rv := range reviews {
+			if !strings.EqualFold(strings.TrimSpace(rv.State), "APPROVED") {
+				continue
+			}
+			if headSHA != "" && strings.TrimSpace(rv.CommitID) != headSHA {
+				continue
+			}
+			// The same identity gates maintainerApprovalQualifies applies
+			// pre-merge: a self-approval or bot approval on the head commit
+			// is not a human maintainer approval.
+			if reviewAuthorQualifies(pr, rv) {
+				return "maintainer-approval"
+			}
+		}
+	}
+	if hasPullLabel(pr.Labels, effectiveOptInLabel(policy)) {
+		// The "policy" outcome reads as "gar merged it on the policy
+		// track": apply the same determinative gates the pre-merge verdict
+		// stacks behind the opt-in label — the branch-prefix gate and the
+		// caps/blocked-path comparison (withinPolicy, including its
+		// fail-closed truncation marker). Any failing gate means the merge
+		// was a human override, so stamp no chip instead of crediting
+		// automerge for a PR gar would have rejected. A nil comparison
+		// result (withinPolicy returns nil only for an absent policy) also
+		// fails closed — mirroring the pre-merge verdict, which reads a nil
+		// policy as unknown and mints no chip.
+		if branchAllowed(policy, pr) {
+			if bp := withinPolicy(policy, pr, files); bp != nil && bp.WithinFiles && bp.WithinLines && len(bp.BlockedPathHits) == 0 && !bp.BlockedPathsTruncated {
+				return "policy"
+			}
+		}
+	}
+	return ""
+}
+
+// effectiveOptInLabel returns the repo policy's optInLabel key when set,
+// falling back to the fixed boardAutomergeLabel default (label-less policies
+// have honored it since the verdict's introduction; issue #967). Shared by
+// the verdict and the merged-outcome label gate so both honor the policy key.
+func effectiveOptInLabel(policy *AutomergePolicy) string {
+	if policy != nil && strings.TrimSpace(policy.OptInLabel) != "" {
+		return strings.TrimSpace(policy.OptInLabel)
+	}
+	return boardAutomergeLabel
+}
+
+// publishPREvent emits one PR lifecycle event (pr_opened / pr_review /
+// pr_merged, issue #511) on the hub event log with the Repo envelope set.
+// The merge-gate verdict (issue #785, policy-based since issue #967) is
+// stamped from the cached board state at publish time — publishEvent is
+// non-blocking; the caller must NOT hold w.mu (automergeVerdict takes w.mu
+// through the cache getters).
+func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
+	if w.hub == nil {
+		return
+	}
+	if ev.Automerge == "" {
+		if v := w.automergeVerdictFor(ev.Repo, ev.PRNumber); v.Verdict == "eligible" || v.Verdict == "blocked" {
+			ev.Automerge = v.Verdict
+			ev.AutomergeReason = v.primary()
+			if v.Verdict == "eligible" {
+				ev.AutomergeFastPath = v.FastPath
+			}
+		} else if v.Merged {
+			// A merged PR tells the outcome, not a stale prediction (#967):
+			// verified maintainer approval on the merge SHA reads as the fast
+			// path, an opted-in label otherwise; nothing determinable (or
+			// anything gar would have refused) renders no eligibility chip
+			// at all.
+			if out := automergeMergedOutcome(w.getPolicy(ev.Repo), w.getPull(ev.Repo, ev.PRNumber), w.getFiles(ev.Repo, ev.PRNumber), w.getReviews(ev.Repo, ev.PRNumber)); out != "" {
+				ev.Automerge = "eligible"
+				ev.AutomergeFastPath = out
+			}
+		}
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	w.hub.publishEvent(events.Event{Type: evType, Repo: ev.Repo, Payload: json.RawMessage(b)})
+}
+
+// automergeVerdict derives the merge-gate verdict (issue #785, policy-based
+// since issue #967) for a PR lifecycle event from the already-cached board
+// state via verdictFromCache: the repo's automerge-policy.json (policyData),
+// the PR's cached record (prData), the changed-file list (filesData), and
+// the cached reviews (reviewsData). It never fetches: a pr_opened straight
+// off a webhook before the first poll sweep has no policy or file cache yet
+// and fails open to "unknown" (the notifier renders no chip) rather than
+// claiming "no automerge" from missing data.
+//
+// Callers must NOT hold w.mu (this takes it through the cache getters);
+// every publishPREvent caller already publishes outside the lock.
+func (w *TaskWatcher) automergeVerdictFor(repo string, number int) automergeVerdict {
+	p := w.getPull(repo, number)
+	if p == nil {
+		return automergeVerdict{Verdict: "unknown"}
+	}
+	return verdictFromCache(w.getPolicy(repo), p, w.getFiles(repo, number), w.getReviews(repo, number))
+}
+
+// automergeVerdict keeps the (verdict, reason) convenience shape over
+// automergeVerdictFor: the verdict plus its primary blocked reason.
+func (w *TaskWatcher) automergeVerdict(repo string, number int) (string, string) {
+	v := w.automergeVerdictFor(repo, number)
+	return v.Verdict, v.primary()
 }
 
 // maintainerApprovalQualifies reports whether rv is a qualifying verified-
@@ -675,6 +891,20 @@ func maintainerApprovalQualifies(pr *PullInfo, rv PullReview) bool {
 	if pr.HeadSHA == "" || rv.CommitID != pr.HeadSHA {
 		return false
 	}
+	return reviewAuthorQualifies(pr, rv)
+}
+
+// reviewAuthorQualifies reports whether rv's author passes the human
+// maintainer identity gates of the automergeOnMaintainerApproval fast path
+// (issue #898), independent of which SHA the review sits on: state is the
+// caller's choice (both callers filter APPROVED first), but association must
+// be OWNER/MEMBER/COLLABORATOR, the login must be a non-bot account (no
+// "[bot]" suffix, no "Approved by merge-bot:" body prefix), and the reviewer
+// must not be the PR author — a missing author (legacy cached PR record)
+// fails closed rather than comparing "" against the review login. Shared by
+// the pre-merge fast path and the merged-outcome classifier so the identical
+// approval claim is judged identically.
+func reviewAuthorQualifies(pr *PullInfo, rv PullReview) bool {
 	switch strings.ToUpper(strings.TrimSpace(rv.AuthorAssociation)) {
 	case "OWNER", "MEMBER", "COLLABORATOR":
 	default:
@@ -687,10 +917,7 @@ func maintainerApprovalQualifies(pr *PullInfo, rv PullReview) bool {
 	if strings.HasPrefix(strings.TrimSpace(rv.Body), "Approved by merge-bot:") {
 		return false
 	}
-	// The reviewer must not be the PR author; a missing author (legacy
-	// cached PR record) fails closed rather than comparing "" against the
-	// review login.
-	if pr.Author == "" || strings.EqualFold(login, pr.Author) {
+	if pr == nil || pr.Author == "" || strings.EqualFold(login, pr.Author) {
 		return false
 	}
 	return true

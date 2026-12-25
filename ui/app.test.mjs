@@ -4160,6 +4160,153 @@ test("truncated blocked-path list surfaces the incomplete-check policy chip and 
   assert.ok(!modalText.includes("Blocked paths touched:"), "no hit list rendered for the truncated card");
 });
 
+test("unknown stamped verdict renders no chip on an open truncated-list card (issue #967)", async () => {
+  // An open card whose changed-file list was never fetched stamps
+  // automerge_state "unknown" (with blocked_paths_truncated still set by
+  // the within-policy comparison): the badge must render no "⚠ no auto-
+  // merge" warn in exact parity with publishPREvent omitting the Slack
+  // verdict on unknown. Legacy payloads without a stamped state keep the
+  // truncated-list warn above.
+  const unknownCard = {
+    ...boardLiveCard,
+    pr: { ...boardLiveCard.pr, changed_files: 250 },
+    policy: {
+      present: true, max_changed_files: 10, max_changed_lines: 500,
+      within_files: true, within_lines: true, blocked_path_hits: [],
+      blocked_paths_truncated: true, automerge_state: "unknown",
+    },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [unknownCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const t = textTree(card);
+  assert.ok(!t.includes("auto-merge"), `no eligibility chip on an unknown verdict, got: ${t}`);
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(!chip, "no warn chip on the unknown stamped verdict");
+});
+
+test("stamped verdict drives the badge from automerge_state/automerge_reasons (issue #967)", async () => {
+  // The hub stamps automerge_state + automerge_reasons on every classified
+  // card; the badge must consume them so it agrees with the Slack chip on
+  // branch prefixes and the full gate trail, while distinguishing the
+  // opt-in label state ("missing <label> label") from policy compliance.
+  const blockedCard = {
+    ...boardLiveCard,
+    pr: { ...boardLiveCard.pr, changed_files: 5, labels: ["bug"] },
+    policy: {
+      present: true, max_changed_files: 0, max_changed_lines: 5000,
+      within_files: false, within_lines: true, blocked_path_hits: [],
+      automerge_state: "blocked",
+      automerge_reasons: [
+        "missing automerge label",
+        "branch not in allowedBranchPrefixes",
+        "over maxChangedFiles (5 > 0)",
+      ],
+    },
+  };
+  // A blocked verdict whose only reason is the missing opt-in label: the
+  // board badge has never blocked on the opt-in label, so consuming the
+  // reasons verbatim must NOT flip this card to "⚠ no auto-merge".
+  const labelOnlyCard = {
+    ...boardLiveCard,
+    pr_number: 13,
+    pr: { ...boardLiveCard.pr, number: 13, labels: ["bug"] },
+    issue_number: 13,
+    policy: {
+      present: true, max_changed_files: 10, max_changed_lines: 500,
+      within_files: true, within_lines: true, blocked_path_hits: [],
+      automerge_state: "blocked",
+      automerge_reasons: ["missing automerge label"],
+    },
+  };
+  const eligibleCard = {
+    ...boardLiveCard,
+    pr_number: 15,
+    pr: { ...boardLiveCard.pr, number: 15 },
+    issue_number: 15,
+    policy: {
+      present: true, max_changed_files: 10, max_changed_lines: 500,
+      within_files: true, within_lines: true, blocked_path_hits: [],
+      automerge_state: "eligible", automerge_fast_path: "policy",
+    },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [blockedCard, labelOnlyCard, eligibleCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 3, { what: "board cards" });
+  const cards = findChildrenByClass(env.element("#board"), "board-card");
+
+  const blocked = cards.find((c) => textTree(c).includes("PR #11"));
+  assert.ok(blocked, "found the verdict-blocked card");
+  const blockedChip = findChildrenByClass(blocked, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(blockedChip, "warn chip on the stamped blocked verdict");
+  // The badge counts the policy-compliance violations only: the opt-in
+  // label reason is not one, so 3 reasons render ·2.
+  assert.ok(blockedChip.textContent.includes("·2"), `count excludes the opt-in label reason, got: ${blockedChip.textContent}`);
+  blockedChip.click();
+  assert.equal(env.element("#policy-modal").hidden, false, "policy modal shown");
+  const titleText = env.element("#policy-modal-title").textContent;
+  assert.ok(titleText.includes("no auto-merge"), `modal title reads blocked, got: ${titleText}`);
+  const modalText = textTree(env.element("#policy-modal-body"));
+  assert.ok(modalText.includes("missing automerge label"), "modal lists the full gate trail, opt-in label reason included");
+  assert.ok(modalText.includes("branch not in allowedBranchPrefixes"), "modal lists the branch-prefix reason");
+  assert.ok(modalText.includes("over maxChangedFiles (5 > 0)"), "modal lists the zero-cap reason verbatim");
+  env.element("#policy-modal-close").click();
+
+  const labelOnly = cards.find((c) => textTree(c).includes("PR #13"));
+  assert.ok(labelOnly, "found the label-only card");
+  const labelOnlyText = textTree(labelOnly);
+  assert.ok(labelOnlyText.includes("auto-merge ✓"), "opt-in-label-only blocked verdict keeps the pass chip");
+  assert.ok(!labelOnlyText.includes("⚠ no auto-merge"), "no warn flip on a missing opt-in label alone");
+
+  const eligible = cards.find((c) => textTree(c).includes("PR #15"));
+  assert.ok(eligible, "found the eligible card");
+  const eligibleText = textTree(eligible);
+  assert.ok(eligibleText.includes("auto-merge ✓"), "eligible verdict renders the pass chip");
+  assert.ok(!eligibleText.includes("⚠ no auto-merge"), "no warn chip on the eligible verdict");
+});
+
+test("merged PRs and legacy zero caps render without a contradictory badge (issue #967)", async () => {
+  // A merged card carries no stamped verdict (the hub stamps eligible/blocked
+  // only): the badge must render no "auto-merge ✓" / "⚠ no auto-merge"
+  // contradiction on it.
+  const mergedCard = {
+    ...boardMergedCard,
+    policy: { present: true, max_changed_files: 10, max_changed_lines: 500, within_files: true, within_lines: true, blocked_path_hits: [] },
+  };
+  // Legacy fallback (no stamped verdict) with an explicit zero cap: the
+  // within_* flags carry the comparison, so zero caps are not skipped by a
+  // truthy max_changed_files check.
+  const zeroCapCard = {
+    ...boardLiveCard,
+    pr_number: 17,
+    pr: { ...boardLiveCard.pr, number: 17, changed_files: 1 },
+    issue_number: 17,
+    policy: { present: true, max_changed_files: 0, max_changed_lines: 0, within_files: false, within_lines: false, blocked_path_hits: [] },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [mergedCard, zeroCapCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 2, { what: "board cards" });
+  const cards = findChildrenByClass(env.element("#board"), "board-card");
+
+  const merged = cards.find((c) => textTree(c).includes("PR #14"));
+  assert.ok(merged, "found the merged card");
+  const mergedText = textTree(merged);
+  assert.ok(!mergedText.includes("auto-merge ✓"), "no stale auto-merge pass chip on a merged PR");
+  assert.ok(!mergedText.includes("⚠ no auto-merge"), "no stale no-auto-merge chip on a merged PR");
+
+  const zeroCap = cards.find((c) => textTree(c).includes("PR #17"));
+  assert.ok(zeroCap, "found the zero-cap card");
+  const zeroChip = findChildrenByClass(zeroCap, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(zeroChip, "zero caps flag a violation via within_* = false even without a stamped verdict");
+});
+
 test("maintainer-approved fast path renders the auto-merge chip clean over policy problems", async () => {
   // issue #898: the hub stamps maintainer_approved when the gar
   // automergeOnMaintainerApproval fast path is active, bypassing the

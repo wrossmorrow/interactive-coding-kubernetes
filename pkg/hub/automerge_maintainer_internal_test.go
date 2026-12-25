@@ -59,6 +59,27 @@ func TestAutomergeVerdictMaintainerApprovalFastPath(t *testing.T) {
 		w.reviewsData["o/r#52"] = reviews
 	}
 
+	// A PR record the verdict can evaluate with a nil file list: an open,
+	// mergeable, non-draft PR (so the fast-path invariants hold) carrying no
+	// policy block label. ChangedFiles=1 with a one-record file list keeps
+	// the blocked-path check from failing closed on a truncated page; the
+	// over-cap variants below override ChangedFiles (a cap gate needs no
+	// file list).
+	maintainerPRNoFiles := func(mutators ...func(*PullInfo)) *PullInfo {
+		pr := &PullInfo{
+			Number: 52, Title: "No-files PR", State: "open",
+			HTMLURL:      "https://github.com/o/r/pull/52",
+			Author:       "alice",
+			HeadSHA:      "sha-current",
+			Mergeable:    boolPtrTest(true),
+			ChangedFiles: 1, Additions: 9, Deletions: 1,
+		}
+		for _, m := range mutators {
+			m(pr)
+		}
+		return pr
+	}
+
 	tests := []struct {
 		name    string
 		pr      *PullInfo
@@ -69,61 +90,61 @@ func TestAutomergeVerdictMaintainerApprovalFastPath(t *testing.T) {
 	}{
 		{
 			name:         "qualifying approval bypasses label/caps/blocked-path gates",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{qualifying},
 			wantFastPath: true,
 		},
 		{
 			name:         "stale commit_id does not qualify",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("bob", "MEMBER", "sha-old", "lgtm")},
 			wantFastPath: false,
 		},
 		{
 			name:         "CONTRIBUTOR does not qualify",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("bob", "CONTRIBUTOR", "sha-current", "lgtm")},
 			wantFastPath: false,
 		},
 		{
 			name:         "NONE does not qualify",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("bob", "NONE", "sha-current", "lgtm")},
 			wantFastPath: false,
 		},
 		{
 			name:         "empty association (legacy blob) does not qualify",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("bob", "", "sha-current", "lgtm")},
 			wantFastPath: false,
 		},
 		{
 			name:         "bot reviewer rejected",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("deploy[bot]", "MEMBER", "sha-current", "lgtm")},
 			wantFastPath: false,
 		},
 		{
 			name:         "merge-bot body prefix rejected",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("bob", "MEMBER", "sha-current", "Approved by merge-bot: auto")},
 			wantFastPath: false,
 		},
 		{
 			name:         "author approving their own PR rejected",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("alice", "MEMBER", "sha-current", "lgtm")},
 			wantFastPath: false,
 		},
 		{
 			name:         "missing PR author fails closed",
-			pr:           func() *PullInfo { p := maintainerPR(); p.Author = ""; return p }(),
+			pr:           maintainerPRNoFiles(func(p *PullInfo) { p.Author = "" }),
 			reviews:      []PullReview{qualifying},
 			wantFastPath: false,
 		},
 		{
 			name: "non-approved review among many does not qualify",
-			pr:   maintainerPR(),
+			pr:   maintainerPRNoFiles(),
 			reviews: []PullReview{
 				func() PullReview {
 					r := maintainerReview("bob", "MEMBER", "sha-current", "changes please")
@@ -136,7 +157,7 @@ func TestAutomergeVerdictMaintainerApprovalFastPath(t *testing.T) {
 		},
 		{
 			name:         "any qualifying review among many wins",
-			pr:           maintainerPR(),
+			pr:           maintainerPRNoFiles(),
 			reviews:      []PullReview{maintainerReview("bob", "NONE", "sha-current", "x"), maintainerReview("carol", "OWNER", "sha-current", "lgtm")},
 			wantFastPath: true,
 		},
@@ -159,7 +180,9 @@ func TestAutomergeVerdictMaintainerApprovalFastPath(t *testing.T) {
 				return
 			}
 			// Not qualifying: the fast path must stay inert and the
-			// verdict falls back to the normal gates (no opt-in label here).
+			// verdict falls back to the normal gates (no opt-in label,
+			// over both caps, blocked-path hit — the label leads the
+			// ordered trail).
 			if v != "blocked" || reason != "missing automerge label" {
 				t.Fatalf("verdict = (%q, %q), want (blocked, missing automerge label) fallback", v, reason)
 			}
@@ -170,7 +193,7 @@ func TestAutomergeVerdictMaintainerApprovalFastPath(t *testing.T) {
 	for _, assoc := range []string{"OWNER", "MEMBER", "COLLABORATOR"} {
 		_, w, _ := newLifecycleEnv(t)
 		seedVerdictCache(w, maintainerPolicy(t),
-			[]PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 6001}}, maintainerPR())
+			[]PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 6001}}, maintainerPRNoFiles())
 		seedReviews(w, maintainerReview("bob", assoc, "sha-current", "lgtm"))
 		if v, _ := w.automergeVerdict("o/r", 52); v != "eligible" {
 			t.Fatalf("association %s: verdict = %q, want eligible", assoc, v)
@@ -284,49 +307,66 @@ func TestBoardPolicyMaintainerApprovedChip(t *testing.T) {
 	t.Parallel()
 
 	policy := maintainerPolicy(t)
-	pr := maintainerPR()
 	reviews := []PullReview{maintainerReview("bob", "MEMBER", "sha-current", "lgtm")}
 
+	// The fast path is active: the eligible/maintainer-approval verdict is
+	// stamped (the card's detail comparison stays nil — the fast path
+	// bypasses the gates and, as before issue #967, no BoardPolicy detail is
+	// exposed alongside it).
 	cards := boardViewFromCards([]*taskCard{{
 		repo:      "o/r",
 		prNumber:  52,
-		pr:        pr,
+		pr:        maintainerPR(),
 		prFiles:   []PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 6001}},
 		prReviews: reviews,
 		policy:    policy,
 	}})
-	if len(cards) != 1 || cards[0].Policy == nil {
-		t.Fatalf("cards = %+v, want one card with a policy", cards)
+	if len(cards) != 1 {
+		t.Fatalf("cards = %+v, want one card", cards)
 	}
-	if !cards[0].Policy.MaintainerApproved {
-		t.Fatal("Policy.MaintainerApproved = false, want true when the fast path is active")
+	// Issue #967: the fast-path pass now rides alongside the actuals-vs-
+	// limits detail (the card exposes it), with the eligible verdict and
+	// the maintainer-approval pass reason stamped on the card.
+	if cards[0].Policy == nil {
+		t.Fatal("Policy = nil, want the detail comparison alongside the fast path")
 	}
-	b, err := json.Marshal(cards[0].Policy)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	if cards[0].Policy.AutomergeState != "eligible" || cards[0].Policy.AutomergeFastPath != "maintainer-approval" {
+		t.Fatalf("verdict stamp = (%q, %q), want (eligible, maintainer-approval)",
+			cards[0].Policy.AutomergeState, cards[0].Policy.AutomergeFastPath)
 	}
-	if !strings.Contains(string(b), `"maintainer_approved":true`) {
-		t.Fatalf("BoardPolicy JSON = %s, want maintainer_approved serialized when set", b)
+	if len(cards[0].Policy.AutomergeReasons) != 0 {
+		t.Fatalf("AutomergeReasons = %v, want none on the fast-path pass", cards[0].Policy.AutomergeReasons)
 	}
 
 	// Inert fast path: the key is omitted so legacy consumers see no change.
 	inactive := boardViewFromCards([]*taskCard{{
 		repo:      "o/r",
 		prNumber:  52,
-		pr:        pr,
+		pr:        maintainerPR(),
 		prFiles:   []PullFileDetail{{Filename: "a.go"}},
 		prReviews: nil,
 		policy:    policy,
 	}})
+	if len(inactive) != 1 || inactive[0].Policy == nil {
+		t.Fatalf("inactive cards = %+v, want one card with a policy", inactive)
+	}
 	if inactive[0].Policy.MaintainerApproved {
 		t.Fatal("Policy.MaintainerApproved = true without a qualifying review")
 	}
-	b, err = json.Marshal(inactive[0].Policy)
+	b, err := json.Marshal(inactive[0].Policy)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 	if strings.Contains(string(b), "maintainer_approved") {
 		t.Fatalf("BoardPolicy JSON = %s, want maintainer_approved omitted when inactive", b)
+	}
+	// Issue #967: the inert PR's verdict is stamped on the card — no
+	// opt-in label, over both caps, blocked-path hit.
+	if inactive[0].Policy.AutomergeState != "blocked" {
+		t.Fatalf("AutomergeState = %q, want blocked", inactive[0].Policy.AutomergeState)
+	}
+	if got := inactive[0].Policy.AutomergeReasons; len(got) == 0 || got[0] != "missing automerge label" {
+		t.Fatalf("AutomergeReasons = %v, want the missing-label lead", got)
 	}
 }
 

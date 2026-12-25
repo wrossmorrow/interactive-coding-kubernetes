@@ -748,21 +748,36 @@ func boardViewFromCards(cards []*taskCard) []BoardCard {
 			card.MainBuild = &BoardRun{Status: c.mainBuild.Status, Conclusion: c.mainBuild.Conclusion, HTMLURL: c.mainBuild.HTMLURL}
 		}
 		if c.policy != nil && c.pr != nil {
-			card.Policy = withinPolicy(c.policy, c.pr, c.prFiles)
-			// Stamp the maintainer-approval fast-path outcome (issue #898)
-			// so the Factory chip agrees with the Slack automergeVerdict,
-			// which runs the same predicate over the same cached state.
-			if card.Policy != nil && maintainerApprovalFastPathActive(c.policy, c.pr, c.prReviews) {
-				card.Policy.MaintainerApproved = true
-			}
-			// Stamp the policy block-label hit (issue #904) so the Factory chip
-			// agrees with the Slack automergeVerdict, whose "block label: <name>"
-			// reason comes from the same policyBlockLabelHit predicate over the
-			// same cached PR labels. The verdict reports the first hit; the
-			// fast path above can never be active alongside a block label
-			// (maintainerApprovalFastPathActive fails closed on one), so the
-			// two stamps are mutually exclusive.
+			// One source of truth (issue #967): the same verdict predicate the
+			// Slack lifecycle events stamp (publishPREvent/automergeVerdict)
+			// runs over the same cached state, so the Factory badge and the
+			// Slack chip can never disagree. The detail stamps (caps,
+			// blocked-path hits, block labels, fast-path pass) come from the
+			// verdict's own comparison.
+			v := verdictFromCache(c.policy, c.pr, c.prFiles, c.prReviews)
+			card.Policy = v.Detail
 			if card.Policy != nil {
+				// Every verdict the shared predicate classifies is stamped,
+				// including "unknown" (merged/closed PRs, uncached file lists):
+				// the badge must distinguish "no verdict derivable" from a
+				// legacy payload without a stamped state (issue #967) and render
+				// no chip. publishPREvent omits the Slack field entirely on
+				// "unknown" instead, so the two stay in lockstep on meaning.
+				card.Policy.AutomergeState = v.Verdict
+				if v.Verdict == "eligible" {
+					card.Policy.AutomergeFastPath = v.FastPath
+				}
+				if len(v.Reasons) > 0 {
+					card.Policy.AutomergeReasons = v.Reasons
+				}
+				// Stamp the maintainer-approval fast-path outcome (issue #898)
+				// and the first policy block-label hit (issue #904) from the
+				// shared verdict: the fast path and the block label are
+				// mutually exclusive (maintainerApprovalFastPathActive fails
+				// closed on a block label).
+				if v.FastPath == "maintainer-approval" {
+					card.Policy.MaintainerApproved = true
+				}
 				if bl := policyBlockLabelHit(c.policy, c.pr.Labels); bl != "" {
 					card.Policy.BlockedLabels = []string{bl}
 				}

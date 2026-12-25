@@ -560,12 +560,16 @@ type fields struct {
 	deletions       int    // deleted lines (pr_merged)
 	automerge       string // merge-gate verdict (pr_* events; issue #785): eligible/blocked/unknown
 	automergeReason string // blocked-verdict cause (pr_* events; issue #785)
-	mention         string // controlled "<@USERID>" token for a human-loop trigger (issue #786); empty = no mention. Already pattern-validated at resolve time — never runs through slackEscape (the escape would kill the mention); the token is built only from IDs matching slackUserIDPattern.
-	linkedIssue     int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
-	summary         string // final-assistant-message excerpt (planner_turn_end, issue #554)
-	fullText        string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
-	digest          string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
-	verdict         string // audit verdict (READY/HOLD) parsed from the payload (planner_turn_end, issue #639; empty = not an audit turn)
+	// automergeFastPath names the passing gate behind an "eligible" verdict
+	// (issue #967): "maintainer-approval" or "policy". Empty on events from
+	// older hubs, which render the bare pass chip.
+	automergeFastPath string
+	mention           string // controlled "<@USERID>" token for a human-loop trigger (issue #786); empty = no mention. Already pattern-validated at resolve time — never runs through slackEscape (the escape would kill the mention); the token is built only from IDs matching slackUserIDPattern.
+	linkedIssue       int    // issue number stitched from pr_opened's head branch bot/issue-<N> (issue #553; 0 = none)
+	summary           string // final-assistant-message excerpt (planner_turn_end, issue #554)
+	fullText          string // full latest assistant message, when the hub enriched the event (planner_turn_end, issue #641; empty = summary only)
+	digest            string // sanitized LLM digest replacing the summary render (planner_turn_end, issue #595; empty = deterministic render)
+	verdict           string // audit verdict (READY/HOLD) parsed from the payload (planner_turn_end, issue #639; empty = not an audit turn)
 
 	// issue_created fields (issue #550)
 	issueTitle string // issue title
@@ -1133,35 +1137,37 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			return fields{}, false
 		}
 		var p struct {
-			Repo            string `json:"repo"`
-			PRNumber        int    `json:"pr_number"`
-			Title           string `json:"title"`
-			HTMLURL         string `json:"html_url"`
-			Action          string `json:"action"`
-			Head            string `json:"head"`
-			Base            string `json:"base"`
-			Reviewer        string `json:"reviewer"`
-			ChangedFiles    int    `json:"changed_files"`
-			Additions       int    `json:"additions"`
-			Deletions       int    `json:"deletions"`
-			Automerge       string `json:"automerge"`
-			AutomergeReason string `json:"automerge_reason"`
+			Repo              string `json:"repo"`
+			PRNumber          int    `json:"pr_number"`
+			Title             string `json:"title"`
+			HTMLURL           string `json:"html_url"`
+			Action            string `json:"action"`
+			Head              string `json:"head"`
+			Base              string `json:"base"`
+			Reviewer          string `json:"reviewer"`
+			ChangedFiles      int    `json:"changed_files"`
+			Additions         int    `json:"additions"`
+			Deletions         int    `json:"deletions"`
+			Automerge         string `json:"automerge"`
+			AutomergeReason   string `json:"automerge_reason"`
+			AutomergeFastPath string `json:"automerge_fast_path"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return fields{}, false
 		}
 		f := fields{
-			repo:            firstNonEmpty(p.Repo, ev.Repo),
-			prNumber:        p.PRNumber,
-			prTitle:         p.Title,
-			prURL:           p.HTMLURL,
-			status:          p.Action,
-			reviewer:        p.Reviewer,
-			changed:         p.ChangedFiles,
-			additions:       p.Additions,
-			deletions:       p.Deletions,
-			automerge:       p.Automerge,
-			automergeReason: p.AutomergeReason,
+			repo:              firstNonEmpty(p.Repo, ev.Repo),
+			prNumber:          p.PRNumber,
+			prTitle:           p.Title,
+			prURL:             p.HTMLURL,
+			status:            p.Action,
+			reviewer:          p.Reviewer,
+			changed:           p.ChangedFiles,
+			additions:         p.Additions,
+			deletions:         p.Deletions,
+			automerge:         p.Automerge,
+			automergeReason:   p.AutomergeReason,
+			automergeFastPath: p.AutomergeFastPath,
 		}
 		if ev.Type == "pr_opened" {
 			// Only pr_opened derives the stitched issue number (issue #553):
@@ -2218,7 +2224,7 @@ func compactStatusLine(eventType string, f fields) (string, bool) {
 		// can ride the hub's automerge track, "\u2014 no automerge (reason)"
 		// when it definitively cannot; "unknown" (verdict inputs not cached
 		// at publish time) renders no chip rather than a misleading verdict.
-		if chip := prAutomergeChip(f); chip != "" {
+		if chip := prAutomergeChip(f, eventType); chip != "" {
 			parts = append(parts, chip)
 		}
 	case "issue_created":
@@ -2360,15 +2366,33 @@ func prDiffStats(f fields) string {
 	return fmt.Sprintf("%d files, +%d/\u2212%d", f.changed, f.additions, f.deletions)
 }
 
-// prAutomergeChip renders the merge-gate verdict chip (issue #785): "\u2014
-// automerge" for an eligible PR, "\u2014 no automerge (reason)" for a
-// blocked one. The reason carries repo-controlled policy content (glob
-// patterns, cap numbers), so it gets the same escape-then-cap treatment
-// as the other dynamic segments. Any other value ("unknown", or an
-// event from a hub older than the field) renders no chip.
-func prAutomergeChip(f fields) string {
+// prAutomergeChip renders the merge-gate verdict chip (issue #785,
+// detail-parity since issue #967): "\u2014 automerge" for an eligible PR —
+// "\u2014 automerge (maintainer approved)" when the verdict names the gar
+// v0.15.0 fast path as the passing gate — and "\u2014 no automerge (reason)"
+// for a blocked one, the reason carrying the first failing gate in the
+// board policy modal's detail class (cap over with actuals vs. limits,
+// blocked-path glob, block label). The reason names repo-controlled policy
+// content (glob patterns, label names, cap numbers), so it gets the same
+// escape-then-cap treatment as the other dynamic segments. Any other value
+// ("unknown", a merged event with no determinable outcome, or an event from
+// a hub older than the field) renders no chip.
+func prAutomergeChip(f fields, eventType string) string {
 	switch f.automerge {
 	case "eligible":
+		if eventType == "pr_merged" && f.automergeFastPath != "" {
+			// A merged PR tells the outcome, not a stale prediction (#967):
+			// the hub only stamps "eligible" on a merged event when the
+			// outcome was determinable (fast-path approval on the merge SHA
+			// or the opt-in label).
+			if f.automergeFastPath == "maintainer-approval" {
+				return "\u2014 automerge (maintainer approved)"
+			}
+			return "\u2014 automerge (policy)"
+		}
+		if f.automergeFastPath == "maintainer-approval" {
+			return "\u2014 automerge (maintainer approved)"
+		}
 		return "\u2014 automerge"
 	case "blocked":
 		reason := oneLine(slackEscape(strings.TrimSpace(f.automergeReason)), 120)
