@@ -180,12 +180,20 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	// tag by the release.yml contract). The input is trimmed before the
 	// stamp decision (issue #969) so a whitespace-only version neither
 	// stamps Kind=release nor produces an empty-tag release row, matching
-	// armReleaseWatch's own trimming.
+	// armReleaseWatch's own trimming. The trimmed value is also written back
+	// into req.Inputs before dispatch (review of #971): since the input IS
+	// the cut tag by the release.yml contract, sending the untrimmed value
+	// verbatim would leave release.yml cutting a padded tag while the ledger
+	// row and watch track the trimmed one — a tag mismatch the post-cut
+	// verifier would poll forever.
 	kind := state.JobKindOther
 	var tag string
-	if v := strings.TrimSpace(req.Inputs["version"]); v != "" {
-		kind = state.JobKindRelease
-		tag = v
+	if v, ok := req.Inputs["version"]; ok {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			kind = state.JobKindRelease
+			tag = trimmed
+			req.Inputs["version"] = trimmed
+		}
 	}
 
 	if _, err := s.dispatchReleaseWorkflow(r.Context(), id.AccessToken, req.Repo, req.Workflow, req.Ref, kind, tag, req.Inputs); err != nil {
@@ -195,7 +203,9 @@ func (s *Server) handleBoardWorkflowDispatch(w http.ResponseWriter, r *http.Requ
 	// Release watch (issue #960): a non-dry-run release cut made from an
 	// audit session arms the post-cut verifier with the cut tag. A dry-run
 	// cut produces no artifacts, so it never arms.
-	if tag != "" && req.SessionID != "" && req.Inputs["dry_run"] != "true" {
+	// The dry_run comparison is trimmed for the same reason: " true" must not
+	// be mistaken for a non-dry-run cut and arm a watch that can never verify.
+	if tag != "" && req.SessionID != "" && strings.TrimSpace(req.Inputs["dry_run"]) != "true" {
 		s.armReleaseWatch(req.Repo, tag, req.SessionID, time.Now().UTC())
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
