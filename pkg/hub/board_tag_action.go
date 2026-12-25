@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -38,6 +39,12 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 		Repo            string `json:"repo"`
 		TagName         string `json:"tag_name"`
 		TargetCommitish string `json:"target_commitish"`
+		// SessionID is the optional audit session the tag-only cut was made
+		// from (the UI threads it from openCutReleaseModal, issue #960):
+		// when the release watch is on, it arms the post-cut verifier for
+		// the tag. No release_created event rides on it — tag-only cuts keep
+		// emitting nothing.
+		SessionID string `json:"session_id"`
 	}
 	if err := json.NewDecoder(boardBodyLimit(w, r)).Decode(&req); err != nil {
 		boardError(w, http.StatusBadRequest, "bad request: "+err.Error(), id.AccessToken)
@@ -46,6 +53,7 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.TagName = strings.TrimSpace(req.TagName)
 	req.TargetCommitish = strings.TrimSpace(req.TargetCommitish)
+	req.SessionID = strings.TrimSpace(req.SessionID)
 	if !validBoardRepo(req.Repo) {
 		boardError(w, http.StatusBadRequest, "invalid repo: want owner/name", id.AccessToken)
 		return
@@ -68,12 +76,26 @@ func (s *Server) handleBoardCreateTag(w http.ResponseWriter, r *http.Request) {
 		// Repo-scope write gate (issue #583).
 		return
 	}
+	// Session-write gate on the client-supplied session_id (#691, shared
+	// helper issue #960): same behavior as the sibling release/issue
+	// handlers — unknown session fails open.
+	if !s.requireSessionWriteForID(w, r, req.SessionID) {
+		return
+	}
 
 	tagged, err := s.CreateTag(r.Context(), id.AccessToken, req.Repo, req.TagName, req.TargetCommitish)
 	if err != nil {
 		s.respondBoardGitHubError(w, id.AccessToken, err)
 		return
 	}
+	// Release watch (issue #960): a tag-only cut made from an audit session
+	// under --release-watch arms the same post-cut verifier the release path
+	// arms (publishReleaseCreated), so a ghost-wedged tag-triggered pipeline
+	// still surfaces a verdict. armReleaseWatch is a no-op with the flag off
+	// or an empty session id, and duplicate arming dedups against the
+	// still-running watch — the "Also create GitHub Release" follow-up
+	// POST /api/board/releases arms again here and is ignored.
+	s.armReleaseWatch(req.Repo, tagged.TagName, req.SessionID, time.Now().UTC())
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"tag_name": tagged.TagName,
 		"ref":      tagged.Ref,

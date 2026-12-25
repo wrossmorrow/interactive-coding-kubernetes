@@ -88,7 +88,11 @@ func TestJobRunnerWorkflowDispatchWritesQueuedRow(t *testing.T) {
 		t.Fatalf("job rows = %d, want 1", len(rows))
 	}
 	row := rows[0]
-	if row.Status != state.JobStatusQueued || row.Repo != "o/r" || row.Kind != state.JobKindOther {
+	// Issue #933/#960 parity: the board dispatch handler stamps a dispatch
+	// carrying the release.yml contract's "version" input as a release cut —
+	// Kind=release with the cut tag on ExternalRef.Tag, mirroring
+	// Server.CutRelease's dispatch path.
+	if row.Status != state.JobStatusQueued || row.Repo != "o/r" || row.Kind != state.JobKindRelease {
 		t.Fatalf("unexpected job row: %+v", row)
 	}
 	if row.ExternalRef == nil || row.ExternalRef.Provider != string(state.JobProviderGitHubActions) ||
@@ -98,6 +102,10 @@ func TestJobRunnerWorkflowDispatchWritesQueuedRow(t *testing.T) {
 	// Issue #926: the dispatch ref rides on the ledger row.
 	if row.ExternalRef.Ref != "main" {
 		t.Fatalf("ledger row ExternalRef.Ref = %q, want the dispatch ref main", row.ExternalRef.Ref)
+	}
+	// Issue #933: the version input's tag rides on the row.
+	if row.ExternalRef.Tag != "v1.0.0" {
+		t.Fatalf("ledger row ExternalRef.Tag = %q, want the cut tag v1.0.0", row.ExternalRef.Tag)
 	}
 }
 

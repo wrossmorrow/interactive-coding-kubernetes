@@ -1155,6 +1155,130 @@ func TestRepoScopeBoardCreateReleaseGuardsTargetSession(t *testing.T) {
 	}
 }
 
+// TestRepoScopeBoardCreateTagAndDispatchGuardsTargetSession mirrors
+// TestRepoScopeBoardCreateReleaseGuardsTargetSession for the two cut
+// handlers that gained the shared session-write gate in issue #960:
+// /api/board/tags and /api/board/workflow-dispatches deny a caller without
+// session write on a known victim session, fail open on an unknown session,
+// and accept the caller's own writable session — with no upstream GitHub cut
+// call for the denied requests.
+func TestRepoScopeBoardCreateTagAndDispatchGuardsTargetSession(t *testing.T) {
+	t.Parallel()
+	var ghTagCalls, ghDispatchCalls atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/scratch":
+			_ = json.NewEncoder(w).Encode(map[string]any{"default_branch": "main"})
+			return
+		case "/repos/o/scratch/commits/main":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": "0123456789abcdef0123456789abcdef01234567"})
+			return
+		case "/repos/o/scratch/git/refs":
+			ghTagCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ref": "refs/tags/v1.0.0"})
+			return
+		case "/repos/o/scratch/actions/workflows/release.yml/dispatches":
+			ghDispatchCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer gh.Close()
+
+	authz := newAuthzFakeAuthorizer()
+	authz.set("alice", "o/scratch", PermWrite)
+	s, base := newAuthzTestServer(t, authz)
+	s.githubAPIBaseURL = gh.URL
+
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-victim-repo", SessionKind: sessions.KindInteractive, Status: sessions.StatusPaused,
+		Repo: "o/victim", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-victim-repoless", SessionKind: sessions.KindAnalyst, Status: sessions.StatusPaused,
+		Repo: "", Author: "bob",
+	})
+	authzSeed(t, s, sessions.Metadata{
+		SessionID: "s-own", SessionKind: sessions.KindPlanner, Status: sessions.StatusPaused,
+		Repo: "o/scratch", Author: "alice",
+	})
+
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Forwarded-User", "alice")
+		req.Header.Set("X-Forwarded-Access-Token", "tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(out)
+	}
+
+	tagCall := func(sessionID string) (int, string) {
+		body := `{"repo":"o/scratch","tag_name":"v1.0.0"}`
+		if sessionID != "" {
+			body = `{"repo":"o/scratch","tag_name":"v1.0.0","session_id":"` + sessionID + `"}`
+		}
+		return post("/api/board/tags", body)
+	}
+	dispatchCall := func(sessionID string) (int, string) {
+		body := `{"repo":"o/scratch","workflow":"release.yml","ref":"main","inputs":{"version":"v1.0.0"}}`
+		if sessionID != "" {
+			body = `{"repo":"o/scratch","workflow":"release.yml","ref":"main","inputs":{"version":"v1.0.0"},"session_id":"` + sessionID + `"}`
+		}
+		return post("/api/board/workflow-dispatches", body)
+	}
+
+	// Cross-repo victim session: 403 on both handlers, no upstream cut call.
+	if code, body := tagCall("s-victim-repo"); code != http.StatusForbidden {
+		t.Fatalf("tag victim repo session = %d (%s), want 403", code, body)
+	}
+	if code, body := dispatchCall("s-victim-repo"); code != http.StatusForbidden {
+		t.Fatalf("dispatch victim repo session = %d (%s), want 403", code, body)
+	}
+	// Repo-less victim session: 403 on both handlers.
+	if code, body := tagCall("s-victim-repoless"); code != http.StatusForbidden {
+		t.Fatalf("tag victim repo-less session = %d (%s), want 403", code, body)
+	}
+	if code, body := dispatchCall("s-victim-repoless"); code != http.StatusForbidden {
+		t.Fatalf("dispatch victim repo-less session = %d (%s), want 403", code, body)
+	}
+	if ghTagCalls.Load() != 0 || ghDispatchCalls.Load() != 0 {
+		t.Fatalf("rejected requests made upstream cut calls (tag=%d dispatch=%d), want 0/0", ghTagCalls.Load(), ghDispatchCalls.Load())
+	}
+
+	// Unknown session_id: fail open (shared gate mirrors handleBoardCreateIssue).
+	if code, body := tagCall("does-not-exist"); code != http.StatusCreated {
+		t.Fatalf("tag unknown session = %d (%s), want 201", code, body)
+	}
+	if code, body := dispatchCall("does-not-exist"); code != http.StatusCreated {
+		t.Fatalf("dispatch unknown session = %d (%s), want 201", code, body)
+	}
+	// Caller's own writable session: succeeds on both handlers.
+	if code, body := tagCall("s-own"); code != http.StatusCreated {
+		t.Fatalf("tag own session = %d (%s), want 201", code, body)
+	}
+	if code, body := dispatchCall("s-own"); code != http.StatusCreated {
+		t.Fatalf("dispatch own session = %d (%s), want 201", code, body)
+	}
+	if ghTagCalls.Load() != 2 || ghDispatchCalls.Load() != 2 {
+		t.Fatalf("upstream cut calls (tag=%d dispatch=%d), want 2/2", ghTagCalls.Load(), ghDispatchCalls.Load())
+	}
+}
+
 func TestRepoScopeSettingsRetargetRepoRequiresTargetWrite(t *testing.T) {
 	t.Parallel()
 	authz := newAuthzFakeAuthorizer()

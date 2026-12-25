@@ -308,3 +308,44 @@ func TestBoardWorkflowDispatchUpstreamErrorPropagation(t *testing.T) {
 		})
 	}
 }
+
+// TestBoardWorkflowDispatchSessionID: the optional session_id (issue #960,
+// threaded from the cut-release modal like the releases POST, issue #685) is
+// accepted and trimmed like the sibling fields, and never rides upstream —
+// the dispatch POST stays a ref+inputs body on the wire. The ledger stamp
+// (Kind=release + ExternalRef.Tag) and the release-watch arming it drives are
+// asserted in TestReleaseWatchBoardWorkflowDispatchStampsAndArms; the
+// session-write gate in
+// TestRepoScopeBoardCreateTagAndDispatchGuardsTargetSession.
+func TestBoardWorkflowDispatchSessionID(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	ghServer := httptest.NewServer(gh)
+	defer ghServer.Close()
+	srv := newBoardActionsServer(t, hub.AuthConfig{Mode: "proxy-headers"}, ghServer.URL)
+
+	rec := boardPost(t, srv.Routes(), "/api/board/workflow-dispatches", map[string]any{
+		"repo":       "o/r",
+		"workflow":   "release.yml",
+		"ref":        "main",
+		"inputs":     map[string]string{"version": "v0.2.5", "dry_run": "false"},
+		"session_id": "  s-audit  ",
+	}, workflowDispatchHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	reqs := gh.recorded()
+	if len(reqs) != 1 {
+		t.Fatalf("expected exactly one upstream request, got %+v", reqs)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[0].Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["session_id"]; ok {
+		t.Fatalf("session_id leaked upstream: %s", reqs[0].Body)
+	}
+	if len(body) != 2 {
+		t.Fatalf("upstream body must contain exactly ref and inputs: %s", reqs[0].Body)
+	}
+}
