@@ -159,9 +159,9 @@ const POLICY_OPT_IN_LABEL_REASON = /^missing .+ label$/;
 
 // policyChipModel resolves the card's automerge badge from its stamped
 // verdict (issue #967): the hub stamps policy.automerge_state ("eligible" /
-// "blocked", empty on unknown) plus policy.automerge_reasons on every
-// classified card, and the badge consumes them so it can never disagree with
-// the Slack chip. Returns:
+// "blocked" / "unknown") plus policy.automerge_reasons on every card with a
+// policy, and the badge consumes them so it can never disagree with the
+// Slack chip. Returns:
 //   - null when no chip should render: a merged/closed PR (or any unknown
 //     verdict) never earns "auto-merge ✓" or "⚠ no auto-merge" (#967), and
 //     so no policy at all renders nothing;
@@ -188,6 +188,11 @@ function policyChipModel(card) {
   if (p.automerge_state === "eligible") {
     return p.maintainer_approved ? { kind: "approved" } : { kind: "pass" };
   }
+  // The hub stamped "unknown": no verdict is derivable (merged/closed PRs,
+  // never-cached file lists), so no chip renders in exact parity with
+  // publishPREvent omitting the Slack field — including an open card whose
+  // truncated blocked-path check has no data to run.
+  if (p.automerge_state === "unknown") return null;
   // Legacy / unknown: no stamped verdict. A merged or closed PR keeps the
   // no-chip shape — the pre-merge gates say nothing about how a PR landed
   // (#967) — rather than a stale "auto-merge ✓".

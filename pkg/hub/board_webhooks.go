@@ -733,7 +733,7 @@ func verdictFromCache(policy *AutomergePolicy, pr *PullInfo, files []PullFileDet
 
 // automergeMergedOutcome classifies how an already-merged PR landed (issue
 // #967): "maintainer-approval" only when the policy enables
-// automergeOnMaintainerApproval and a review on the merge SHA passes the
+// automergeOnMaintainerApproval and a review on the PR head SHA passes the
 // identical human-maintainer identity gates the pre-merge fast path applies
 // (reviewAuthorQualifies — OWNER/MEMBER/COLLABORATOR, non-bot, not the PR
 // author); the repo policy's opt-in label (falling back to the fixed default)
@@ -758,21 +758,27 @@ func automergeMergedOutcome(policy *AutomergePolicy, pr *PullInfo, files []PullF
 		return ""
 	}
 	if policy != nil && policy.AutomergeOnMaintainerApproval != nil && *policy.AutomergeOnMaintainerApproval {
-		mergeSHA := strings.TrimSpace(pr.MergeCommitSHA)
-		if mergeSHA == "" {
-			mergeSHA = strings.TrimSpace(pr.HeadSHA)
+		// GitHub review commit_ids are the PR head SHAs; the merge commit SHA
+		// is the newly created merge/squash commit on the base branch, which
+		// no review ever lands on. Match qualifying approvals against the
+		// head SHA first (mirroring the pre-merge maintainerApprovalQualifies),
+		// keeping the merge SHA only as a fallback for records without a
+		// HeadSHA — matching against MergeCommitSHA first made the outcome
+		// unreachable on freshly fetched merged PRs, which always carry it.
+		headSHA := strings.TrimSpace(pr.HeadSHA)
+		if headSHA == "" {
+			headSHA = strings.TrimSpace(pr.MergeCommitSHA)
 		}
 		for _, rv := range reviews {
 			if !strings.EqualFold(strings.TrimSpace(rv.State), "APPROVED") {
 				continue
 			}
-			if mergeSHA != "" && strings.TrimSpace(rv.CommitID) != mergeSHA {
+			if headSHA != "" && strings.TrimSpace(rv.CommitID) != headSHA {
 				continue
 			}
 			// The same identity gates maintainerApprovalQualifies applies
-			// pre-merge: a self-approval or bot approval on the merge commit
-			// (reachable on fast-forward merges or the head-SHA fallback) is
-			// not a human maintainer approval.
+			// pre-merge: a self-approval or bot approval on the head commit
+			// is not a human maintainer approval.
 			if reviewAuthorQualifies(pr, rv) {
 				return "maintainer-approval"
 			}

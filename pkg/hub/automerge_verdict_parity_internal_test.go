@@ -124,7 +124,7 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 		},
 		{
 			// Cache-missing (no policy): both paths keep the pre-#967
-			// unknown/no-chip shape (the card stamps no state on unknown).
+			// unknown/no-chip shape (the card stamps no policy at all).
 			name:      "cache missing: no policy",
 			policy:    nil,
 			pr:        parityPR(),
@@ -134,7 +134,9 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 		{
 			// Merged PR: the pre-merge gates say nothing about how it
 			// landed, so the verdict keeps the no-chip shape — never
-			// "no automerge" on a merged PR (#967).
+			// "no automerge" on a merged PR (#967). The card stamps the
+			// "unknown" verdict so the badge can distinguish it from a
+			// legacy payload without a stamped state.
 			name:      "merged PR: no eligibility verdict",
 			policy:    blockedPathPolicy,
 			pr:        parityPR(func(p *PullInfo) { p.Merged = true; p.State = "closed" }),
@@ -204,8 +206,16 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			if cards[0].Policy == nil {
 				t.Fatal("Policy = nil, want a stamped policy")
 			}
-			if cards[0].Policy.AutomergeState != tc.wantState {
-				t.Fatalf("Policy.AutomergeState = %q, want %q", cards[0].Policy.AutomergeState, tc.wantState)
+			// The card stamps the verdict verbatim, "unknown" included: the
+			// badge distinguishes a derivable no-verdict card from a legacy
+			// payload with no stamped state (publishPREvent omits the Slack
+			// field on "unknown" instead).
+			wantBoardState := tc.wantState
+			if wantBoardState == "" {
+				wantBoardState = "unknown"
+			}
+			if cards[0].Policy.AutomergeState != wantBoardState {
+				t.Fatalf("Policy.AutomergeState = %q, want %q", cards[0].Policy.AutomergeState, wantBoardState)
 			}
 			if got := firstString(cards[0].Policy.AutomergeReasons); got != tc.wantReason {
 				t.Fatalf("Policy.AutomergeReasons[0] = %q, want %q", got, tc.wantReason)
@@ -296,10 +306,11 @@ func TestVerdictAllowedBranchPrefixes(t *testing.T) {
 }
 
 // TestAutomergeMergedOutcome pins the pr_merged outcome classification
-// (issue #967): a qualifying human maintainer approval on the merge SHA
+// (issue #967): a qualifying human maintainer approval on the PR head SHA
 // (identical identity gates as the pre-merge fast path, and only when the
 // policy enables automergeOnMaintainerApproval) reads as "maintainer-
-// approval", the repo policy's opt-in label otherwise reads as "policy",
+// approval" — GitHub review commit_ids are head SHAs, never the merge
+// commit — the repo policy's opt-in label otherwise reads as "policy",
 // and nothing qualifying yields no chip.
 func TestAutomergeMergedOutcome(t *testing.T) {
 	t.Parallel()
@@ -317,11 +328,16 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 		return []PullReview{maintainerReview("bob", "MEMBER", commit, "lgtm")}
 	}
 
-	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-merge")); got != "maintainer-approval" {
-		t.Fatalf("outcome = %q, want maintainer-approval for a qualifying approval on the merge SHA", got)
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-head")); got != "maintainer-approval" {
+		t.Fatalf("outcome = %q, want maintainer-approval for a qualifying approval on the head SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-head")); got != "" {
-		t.Fatalf("outcome = %q, want none for an approval on a stale head SHA", got)
+	// GitHub reviews never land on the merge commit: an approval pinned to
+	// merge_commit_sha is not the review SHA the fast path matches.
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-merge")); got != "" {
+		t.Fatalf("outcome = %q, want none for an approval on the merge-commit SHA", got)
+	}
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, approvedOn("sha-stale")); got != "" {
+		t.Fatalf("outcome = %q, want none for an approval on a stale SHA", got)
 	}
 	// The identity gates apply post-merge exactly as pre-merge
 	// (maintainerApprovalQualifies): a self-approval, a bot, a
@@ -329,22 +345,27 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 	// classify as maintainer-approval.
 	self := merged()
 	self.Author = "bob"
-	if got := automergeMergedOutcome(fastPolicy, self, nil, approvedOn("sha-merge")); got != "" {
-		t.Fatalf("outcome = %q, want none for a self-approval on the merge SHA", got)
+	if got := automergeMergedOutcome(fastPolicy, self, nil, approvedOn("sha-head")); got != "" {
+		t.Fatalf("outcome = %q, want none for a self-approval on the head SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("renovate[bot]", "MEMBER", "sha-merge", "lgtm")}); got != "" {
-		t.Fatalf("outcome = %q, want none for a bot approval on the merge SHA", got)
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("renovate[bot]", "MEMBER", "sha-head", "lgtm")}); got != "" {
+		t.Fatalf("outcome = %q, want none for a bot approval on the head SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("bob", "MEMBER", "sha-merge", "Approved by merge-bot: lgtm")}); got != "" {
-		t.Fatalf("outcome = %q, want none for a merge-bot-relayed approval on the merge SHA", got)
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("bob", "MEMBER", "sha-head", "Approved by merge-bot: lgtm")}); got != "" {
+		t.Fatalf("outcome = %q, want none for a merge-bot-relayed approval on the head SHA", got)
 	}
-	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("bob", "OUTSIDE_COLLABORATOR", "sha-merge", "lgtm")}); got != "" {
+	if got := automergeMergedOutcome(fastPolicy, merged(), nil, []PullReview{maintainerReview("bob", "OUTSIDE_COLLABORATOR", "sha-head", "lgtm")}); got != "" {
 		t.Fatalf("outcome = %q, want none for a non-maintainer association", got)
 	}
 	// The maintainer leg is policy-gated: with automergeOnMaintainerApproval
-	// absent, a merge-SHA approval never reads as the fast path.
-	if got := automergeMergedOutcome(&AutomergePolicy{}, merged(), nil, approvedOn("sha-merge")); got != "" {
+	// absent, a head-SHA approval never reads as the fast path.
+	if got := automergeMergedOutcome(&AutomergePolicy{}, merged(), nil, approvedOn("sha-head")); got != "" {
 		t.Fatalf("outcome = %q, want none with the fast-path key disabled", got)
+	}
+	// Records without a HeadSHA keep the merge-SHA fallback: an approval on
+	// the only SHA the record carries still qualifies.
+	if got := automergeMergedOutcome(fastPolicy, merged(func(p *PullInfo) { p.HeadSHA = "" }), nil, approvedOn("sha-merge")); got != "maintainer-approval" {
+		t.Fatalf("outcome = %q, want maintainer-approval via the merge-SHA fallback for a record without a head SHA", got)
 	}
 	// The label leg honors the repo policy's optInLabel (falling back to
 	// the fixed default) instead of the hardcoded constant.
@@ -382,7 +403,7 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 		// fast-path predicate fails closed on it), so the maintainer leg
 		// never credits a block-labeled merge either.
 		fast := &AutomergePolicy{AutomergeOnMaintainerApproval: boolPtrTest(true), BlockLabels: []string{"skip-automerge"}}
-		if got := automergeMergedOutcome(fast, pr, nil, approvedOn("sha-merge")); got != "" {
+		if got := automergeMergedOutcome(fast, pr, nil, approvedOn("sha-head")); got != "" {
 			t.Fatalf("outcome = %q, want none for a block-labeled merged PR with a maintainer approval", got)
 		}
 	})
@@ -453,7 +474,7 @@ func TestAutomergeMergedOutcome(t *testing.T) {
 }
 
 // TestPublishPREventMergedOutcomeStamps pins the publish funnel: a merged
-// event tells the outcome (fast path from a merge-SHA approval, or the
+// event tells the outcome (fast path from a head-SHA approval, or the
 // policy label), and an undeterminable merge stamps no eligibility chip at
 // all (issue #967).
 func TestPublishPREventMergedOutcomeStamps(t *testing.T) {
@@ -466,9 +487,9 @@ func TestPublishPREventMergedOutcomeStamps(t *testing.T) {
 			[]PullFileDetail{{Filename: ".github/workflows/ci.yml", Additions: 6001}},
 			&PullInfo{Number: 52, Title: "Fast-path PR", State: "closed", Merged: true,
 				HTMLURL: "https://github.com/o/r/pull/52", Author: "alice",
-				MergeCommitSHA: "sha-merge", Labels: []string{boardAutomergeLabel}})
+				MergeCommitSHA: "sha-merge", HeadSHA: "sha-head", Labels: []string{boardAutomergeLabel}})
 		w.mu.Lock()
-		w.reviewsData["o/r#52"] = []PullReview{maintainerReview("bob", "MEMBER", "sha-merge", "lgtm")}
+		w.reviewsData["o/r#52"] = []PullReview{maintainerReview("bob", "MEMBER", "sha-head", "lgtm")}
 		w.mu.Unlock()
 
 		w.publishPREvent("pr_merged", prLifecycleEvent("o/r", 52, w.getPull("o/r", 52), "merged", ""))

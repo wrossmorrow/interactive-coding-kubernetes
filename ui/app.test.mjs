@@ -4160,6 +4160,34 @@ test("truncated blocked-path list surfaces the incomplete-check policy chip and 
   assert.ok(!modalText.includes("Blocked paths touched:"), "no hit list rendered for the truncated card");
 });
 
+test("unknown stamped verdict renders no chip on an open truncated-list card (issue #967)", async () => {
+  // An open card whose changed-file list was never fetched stamps
+  // automerge_state "unknown" (with blocked_paths_truncated still set by
+  // the within-policy comparison): the badge must render no "⚠ no auto-
+  // merge" warn in exact parity with publishPREvent omitting the Slack
+  // verdict on unknown. Legacy payloads without a stamped state keep the
+  // truncated-list warn above.
+  const unknownCard = {
+    ...boardLiveCard,
+    pr: { ...boardLiveCard.pr, changed_files: 250 },
+    policy: {
+      present: true, max_changed_files: 10, max_changed_lines: 500,
+      within_files: true, within_lines: true, blocked_path_hits: [],
+      blocked_paths_truncated: true, automerge_state: "unknown",
+    },
+  };
+  const env = await bootApp({
+    storedView: "factory",
+    boardResponse: { generated_at: "2025-01-03T00:00:00Z", github_configured: true, cards: [unknownCard] },
+  });
+  await waitFor(() => findChildrenByClass(env.element("#board"), "board-card").length === 1, { what: "board card" });
+  const card = findChildrenByClass(env.element("#board"), "board-card")[0];
+  const t = textTree(card);
+  assert.ok(!t.includes("auto-merge"), `no eligibility chip on an unknown verdict, got: ${t}`);
+  const chip = findChildrenByClass(card, "bchip").find((c) => (c.className || "").includes("warn"));
+  assert.ok(!chip, "no warn chip on the unknown stamped verdict");
+});
+
 test("stamped verdict drives the badge from automerge_state/automerge_reasons (issue #967)", async () => {
   // The hub stamps automerge_state + automerge_reasons on every classified
   // card; the badge must consume them so it agrees with the Slack chip on
