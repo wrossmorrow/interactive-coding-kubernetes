@@ -12994,6 +12994,31 @@ test("metrics cost trend chart sorts legend by ending total and rounds y ticks (
   assert.equal(aLine.getAttribute("stroke"), firstColor, "biggest spender gets the first palette color");
 });
 
+test("metrics cost trend y ticks share one precision when the nice step is fractional (issue #992)", async () => {
+  // One repo, three $3 sessions → cumulative $3/$6/$9. maxY $9 → raw step
+  // $2.25 → nice step $2.5 (the fractional 2.5 × 10⁰ bucket) → axisMax $10.
+  // Every y tick must render at the SAME precision ($x.00), not alternate
+  // between whole-dollar ($0, $5) and fractional ($2.50, $7.50) forms.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: [
+      { session_id: "f1", session_name: "f1", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-01T00:00:00Z", tokens: { input: 1000000, output: 0 } },
+      { session_id: "f2", session_name: "f2", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 1000000, output: 0 } },
+      { session_id: "f3", session_name: "f3", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-03T00:00:00Z", tokens: { input: 1000000, output: 0 } },
+    ],
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "cost trend chart" });
+  const chart = findChildrenByClass(env.element("#metrics"), "metrics-cost-chart")[0];
+  const yTicks = findChildrenByClass(chart, "metrics-cost-tick")
+    .filter((n) => !/^\d{4}-\d{2}-\d{2}$/.test(n.textContent || ""))
+    .map((n) => n.textContent);
+  assert.deepEqual(yTicks, ["$0.00", "$2.50", "$5.00", "$7.50", "$10.00"], `fractional step renders every tick at two decimals, got: ${JSON.stringify(yTicks)}`);
+  const precisions = new Set(yTicks.map((t) => t.split(".")[1].length));
+  assert.equal(precisions.size, 1, `all y ticks share one decimal precision, got: ${JSON.stringify(yTicks)}`);
+});
+
 test("metrics cost trend chart respects the Window/Repo filters (issue #981)", async () => {
   const env = await bootApp({
     storedView: "metrics",
