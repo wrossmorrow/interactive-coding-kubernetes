@@ -12179,6 +12179,210 @@ test("metrics Estimated cost panel hides the $0.00 aggregate for telemetry-less 
   assert.ok(teleText.includes("#settings rates"), "panel attributes the rates to #settings");
 });
 
+// ── issue #980: cost table moved to the bottom, sorting, filters, pagination
+
+const metricsCostRates = {
+  success: true,
+  cost_rates: {
+    models: { default: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 } },
+    compute: { cpuPerHour: 0.1, gbPerHour: 0, ephemeralGbPerHour: 0 },
+  },
+};
+
+// One costable board card: a single session carrying `tokens` (LLM $ at the
+// default model rate) plus any extra session fields (pod_requests/active_sec
+// for a Compute $ bill, model_config for the model filter).
+const metricsCostCard = (num, opts = {}) => ({
+  repo: opts.repo || "owner/repo",
+  issue_number: num,
+  issue: { number: num, state: "open", updated_at: opts.issueUpdated || "" },
+  pr_number: opts.prNumber || 0,
+  sessions: opts.sessions !== undefined ? opts.sessions : [{
+    session_id: `sess_${num}`, session_name: `w${num}`, session_kind: "interactive", status: "active",
+    updated_at: opts.updatedAt || "2025-01-02T00:00:00Z",
+    tokens: opts.tokens !== undefined ? opts.tokens : { input: 1000000, output: 0 },
+    model_config: opts.model || { provider: "anthropic", modelId: "claude-x" },
+    ...(opts.sessionExtra || {}),
+  }],
+});
+
+const metricsCostBoard = (cards) => ({ generated_at: "2025-01-04T00:00:00Z", github_configured: true, cards });
+
+const costTableOf = (env) => findChildrenByClass(env.element("#metrics"), "metrics-cost-table")[0] || null;
+const costTableRows = (env) => {
+  const table = costTableOf(env);
+  if (!table) return [];
+  const tbody = table.children[table.children.length - 1];
+  return tbody.children.map((tr) => tr.children[0].textContent);
+};
+const costSortHeader = (env, col) => findChildrenByClass(env.element("#metrics"), "metrics-cost-sort").find((th) => th.getAttribute("data-col") === col) || null;
+const costSelect = (env, cls) => findChildrenByClass(env.element("#metrics"), cls)[0] || null;
+const costIndicator = (env) => findChildrenByClass(env.element("#metrics"), "metrics-cost-indicator")[0].textContent;
+
+test("metrics Estimated cost panel renders after the Factory funnel (issue #980)", async () => {
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsFunnelBoard,
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-panel").length === 4, { what: "four metrics panels" });
+  const panels = findChildrenByClass(env.element("#metrics"), "metrics-panel").map(textTree);
+  assert.ok(panels[0].includes("Tokens & cache"), `tokens first, got: ${panels.join(" | ")}`);
+  assert.ok(panels[1].includes("Compute & right-sizing"), `compute second, got: ${panels.join(" | ")}`);
+  assert.ok(panels[2].includes("Factory funnel"), `funnel third, got: ${panels.join(" | ")}`);
+  assert.ok(panels[3].includes("Estimated cost"), `cost panel last, got: ${panels.join(" | ")}`);
+});
+
+test("metrics cost table sorts by LLM $/Compute $/Date on header click and toggles direction (issue #980)", async () => {
+  // #101: $3 LLM (1M input), session 2025-01-01; #202: $12.3 LLM (4.1M
+  // input), session 2025-01-03; #303: $0.1 compute bill (1 core × $0.1/h ×
+  // 1h), session 2025-01-02.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard([
+      metricsCostCard(101, { tokens: { input: 1000000, output: 0 }, updatedAt: "2025-01-01T00:00:00Z" }),
+      metricsCostCard(202, { tokens: { input: 4100000, output: 0 }, updatedAt: "2025-01-03T00:00:00Z" }),
+      metricsCostCard(303, {
+        tokens: {},
+        updatedAt: "2025-01-02T00:00:00Z",
+        sessionExtra: { active_sec: 3600, pod_requests: { cpu_millis: 1000, mem_bytes: 0, ephemeral_bytes: 0 } },
+      }),
+    ]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Default: Total descending — $12.30, $3.00, $0.10.
+  assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#101", "owner/repo#303"], "default Total-desc ordering");
+
+  // Sort by Compute $ desc: the $0.10 compute card leads.
+  costSortHeader(env, "compute").click();
+  assert.deepEqual(costTableRows(env), ["owner/repo#303", "owner/repo#101", "owner/repo#202"], "Compute $ desc ordering");
+
+  // Click the active column again: direction flips to ascending.
+  costSortHeader(env, "compute").click();
+  assert.deepEqual(costTableRows(env), ["owner/repo#101", "owner/repo#202", "owner/repo#303"], "Compute $ asc ordering after toggle");
+
+  // Sort by Date desc (newest session first): #202 (01-03), #303 (01-02), #101 (01-01).
+  costSortHeader(env, "date").click();
+  assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#303", "owner/repo#101"], "Date desc ordering");
+  assert.ok(textTree(env.element("#metrics")).includes("Date ▾"), "active sort column is marked");
+
+  // Sort by LLM $ desc restores the LLM ranking ($12.30 first).
+  costSortHeader(env, "llm").click();
+  assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#101", "owner/repo#303"], "LLM $ desc ordering");
+});
+
+test("metrics cost table repo and model filters narrow rows locally (issue #980)", async () => {
+  // #101 (owner/repo): claude-x 1M input ($3) + gpt-y 2M input ($6) → $9 total.
+  // #202 (other/repo): gpt-y 4.1M input → $12.30.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard([
+      metricsCostCard(101, {
+        sessions: [
+          { session_id: "s_a1", session_name: "a1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 1000000, output: 0 }, model_config: { provider: "anthropic", modelId: "claude-x" } },
+          { session_id: "s_a2", session_name: "a2", session_kind: "interactive", status: "active", updated_at: "2025-01-02T01:00:00Z", tokens: { input: 2000000, output: 0 }, model_config: { provider: "openai", modelId: "gpt-y" } },
+        ],
+      }),
+      metricsCostCard(202, { repo: "other/repo", tokens: { input: 4100000, output: 0 }, model: { provider: "openai", modelId: "gpt-y" } }),
+    ]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  const modelSel = costSelect(env, "metrics-cost-model");
+  assert.ok(repoSel && modelSel, "panel-local repo/model selects exist");
+  assert.deepEqual(repoSel.children.filter((c) => c instanceof FakeElement).map((o) => o.value), ["all", "other/repo", "owner/repo"], "distinct repo options");
+  assert.deepEqual(modelSel.children.filter((c) => c instanceof FakeElement).map((o) => o.value), ["all", "anthropic/claude-x", "openai/gpt-y"], "distinct model options");
+  assert.deepEqual(costTableRows(env), ["other/repo#202", "owner/repo#101"], "default Total-desc: $12.30 before $9.00");
+
+  // Repo filter drops non-matching cards.
+  repoSel.value = "other/repo";
+  repoSel._fire("change", { target: repoSel });
+  assert.deepEqual(costTableRows(env), ["other/repo#202"], "repo filter narrows to one row");
+  assert.equal(costIndicator(env), "1–1 of 1", "indicator tracks the filtered count");
+  repoSel.value = "all";
+  repoSel._fire("change", { target: repoSel });
+
+  // Model filter re-estimates each card from the model-filtered sessions:
+  // #101 drops its claude-x session and re-prices at $6.00 (not $9.00).
+  modelSel.value = "openai/gpt-y";
+  modelSel._fire("change", { target: modelSel });
+  const text = textTree(env.element("#metrics"));
+  assert.ok(text.includes("$6.00"), `model filter re-estimated #101 at $6.00, got: ${text}`);
+  assert.ok(!text.includes("$9.00"), "the unfiltered $9.00 estimate is gone");
+  assert.deepEqual(costTableRows(env), ["other/repo#202", "owner/repo#101"], "Total-desc after re-estimation");
+  assert.equal(costIndicator(env), "1–2 of 2", "both cards stay costable under the model filter");
+});
+
+test("metrics cost table paginates at 25 rows with Prev/Next and a page indicator (issue #980)", async () => {
+  const cards = [];
+  for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  assert.equal(costTableRows(env).length, 25, "page 1 is capped at 25 rows");
+  assert.equal(costIndicator(env), "1–25 of 30", "page-1 indicator");
+  const prev = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.ok(prev && next, "Prev/Next controls exist");
+  assert.equal(prev.disabled, true, "Prev disabled on page 1");
+  assert.equal(next.disabled, false, "Next enabled on page 1");
+
+  next.click();
+  assert.equal(costIndicator(env), "26–30 of 30", "page-2 indicator");
+  assert.equal(costTableRows(env).length, 5, "page 2 shows the remainder");
+  // The repaint replaces the pager DOM; re-query before asserting state.
+  const next2 = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  const prev2 = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  assert.equal(next2.disabled, true, "Next disabled on the last page");
+  assert.equal(prev2.disabled, false, "Prev enabled on page 2");
+
+  // A filter change resets to page 1.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.value = repoSel.value;
+  repoSel._fire("change", { target: repoSel });
+  assert.equal(costIndicator(env), "1–25 of 30", "filter change reset to page 1");
+});
+
+test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
+  const cards = [];
+  for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const boardResp = metricsCostBoard(cards);
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: boardResp,
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Jump to page 2, then shrink the board to 3 cards and repaint via a
+  // hub-event refetch: the page clamps instead of rendering blank.
+  vm.runInContext("metricsCostState.page = 1; renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "26–30 of 30", "page 2 reached");
+  boardResp.cards = boardResp.cards.slice(0, 3);
+  const before = countSessionsGets(env);
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:10Z" });
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+
+  assert.equal(vm.runInContext("metricsCostState.page", env.context), 0, "page clamped to the last valid page");
+  assert.equal(costIndicator(env), "1–3 of 3", "indicator tracks the shrunken row set");
+  assert.equal(costTableRows(env).length, 3, "rows still render (no blank table)");
+  assert.equal(vm.runInContext("metricsCostState.sort", env.context), "total", "sort state survived the repaint");
+});
+
 test("metrics view window + repo filters re-aggregate in place and persist", async () => {
   const env = await bootApp({
     storedView: "metrics",

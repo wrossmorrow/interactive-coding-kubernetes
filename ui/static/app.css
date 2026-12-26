@@ -1068,6 +1068,15 @@ button.release-chip { cursor: pointer; background: transparent; font-family: inh
 .metrics-table { border-collapse: collapse; font-size: 12px; }
 .metrics-table th, .metrics-table td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; overflow-wrap: anywhere; }
 .metrics-table th { color: var(--muted); font-weight: 600; }
+/* Issue #980: sortable headers + pager for the per-card cost table. */
+.metrics-cost-sort { cursor: pointer; user-select: none; }
+.metrics-cost-sort:hover { color: var(--fg); }
+.metrics-cost-pager { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.metrics-cost-pager button {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--fg); font-size: 12px; padding: 2px 8px; cursor: pointer;
+}
+.metrics-cost-pager button:disabled { opacity: 0.5; cursor: default; }
 .metrics-filter-window {
   background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
   color: var(--fg); font-size: 12px; padding: 3px 6px;

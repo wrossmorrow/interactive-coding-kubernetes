@@ -233,10 +233,35 @@ function renderMetricsComputePanel(sessions) {
   return panel;
 }
 
+// ── Estimated-cost table view state (issue #980) ──
+// The per-card cost table's sort column/direction, panel-local repo/model
+// filters, and current page live in module-level state (not in the
+// repainted panel DOM), so the 3s hub-event repaints of renderMetrics()
+// preserve them — the issue #338 persistent-chrome pattern expressed as
+// state. The table is paginated client-side; the page is clamped when the
+// row set shrinks between repaints so it never renders blank.
+const METRICS_COST_PAGE_SIZE = 25;
+const METRICS_COST_SORTS = new Set(["llm", "compute", "total", "date"]);
+let metricsCostState = { sort: "total", dir: -1, repo: "all", model: "all", page: 0 };
+
+// Card date for the sortable Date column: newest session time (over
+// card.sessions), falling back to issue.updated_at then pr.merged_at; 0
+// (rendered "—") when the card carries none.
+function metricsCardDate(c) {
+  let t = 0;
+  for (const s of Array.isArray(c && c.sessions) ? c.sessions : []) t = Math.max(t, metricsSessionTime(s));
+  if (!t) t = Date.parse((c && c.issue && c.issue.updated_at) || "") || 0;
+  if (!t) t = Date.parse((c && c.pr && c.pr.merged_at) || "") || 0;
+  return t;
+}
+const fmtCostDate = (t) => t ? new Date(t).toISOString().slice(0, 10) : "—";
+
 // Estimated-cost panel (issue #872): derived LLM $ vs Compute $ rollups at
 // the hub's settings rates — a per-session total line plus the per-card
 // (task) rollups from the board payload. Purely render-time: nothing is
-// written back to sessions/tasks/jobs rows.
+// written back to sessions/tasks/jobs rows. The per-card table gained
+// sortable columns, panel-local Repo/Model filters, and 25/page pagination
+// in issue #980.
 function renderMetricsCostPanel(sessions, board) {
   const panel = el("section", "metrics-panel");
   panel.append(el("h3", "metrics-panel-title", "Estimated cost"));
@@ -266,22 +291,144 @@ function renderMetricsCostPanel(sessions, board) {
     panel.append(el("div", "metrics-line dim", "No costable session telemetry in the selected view."));
   }
   // Per-card (task) rollups: one row per board card with costable sessions.
+  // The Repo/Model selects are panel-local (not the global metrics
+  // Window/Repo filters): /api/board cards are not scoped by those filters
+  // (issue #980). The model filter re-estimates each card through
+  // cardCostEstimate's sessions override with card.sessions filtered by
+  // metricsModelKey.
   const cards = board && Array.isArray(board.cards) ? board.cards : [];
-  const rows = [];
-  for (const c of cards) {
+  const costable = cards.filter((c) => {
     const e = cardCostEstimate(c, rates);
+    return e && (e.llm || e.compute);
+  });
+  if (!costable.length) return panel;
+
+  // Distinct filter values derived from the costable rows; a selected value
+  // that is no longer present falls back to "all" instead of stranding the
+  // table on zero rows (repo-drop guard, issue #338 pattern).
+  const repos = [...new Set(costable.map((c) => c.repo || ""))].sort();
+  const models = [...new Set(costable.flatMap((c) => (Array.isArray(c.sessions) ? c.sessions : []).map(metricsModelKey).filter(Boolean)))].sort();
+  if (metricsCostState.repo !== "all" && !repos.includes(metricsCostState.repo)) metricsCostState.repo = "all";
+  if (metricsCostState.model !== "all" && !models.includes(metricsCostState.model)) metricsCostState.model = "all";
+
+  let rows = [];
+  for (const c of costable) {
+    let modelSessions = null;
+    if (metricsCostState.model !== "all") {
+      modelSessions = (Array.isArray(c.sessions) ? c.sessions : []).filter((s) => metricsModelKey(s) === metricsCostState.model);
+      if (!modelSessions.length) continue;
+    }
+    const e = cardCostEstimate(c, rates, modelSessions);
     if (!e || (!e.llm && !e.compute)) continue;
+    const repo = c.repo || "";
+    if (metricsCostState.repo !== "all" && repo !== metricsCostState.repo) continue;
     const num = (c.issue_number || c.pr_number) || "?";
     // Keep numeric totals in the rows and format only at render time: the
-    // sort must be numeric on the total, not lexicographic on "$9.50"-style
+    // sort must be numeric on the totals, not lexicographic on "$9.50"-style
     // formatted text (digit-boundary inversions).
-    rows.push([`${c.repo || "(repo)"}#${num}`, e.llm, e.compute, e.total]);
+    rows.push({ label: `${repo || "(repo)"}#${num}`, repo, llm: e.llm, compute: e.compute, total: e.total, date: metricsCardDate(c) });
   }
-  rows.sort((a, b) => b[3] - a[3]);
-  if (rows.length) {
-    panel.append(metricsTable(["task/card", "LLM $", "Compute $", "Total"],
-      rows.map((r) => [r[0], fmtCost(r[1]), fmtCost(r[2]), fmtCost(r[3])])));
+  if (METRICS_COST_SORTS.has(metricsCostState.sort)) {
+    const key = metricsCostState.sort;
+    const dir = metricsCostState.dir;
+    rows.sort((a, b) => (a[key] - b[key]) * dir);
   }
+
+  // Pagination: clamp the page when the row count shrinks between hub-event
+  // repaints so the table never renders blank (issue #980).
+  const n = rows.length;
+  const maxPage = Math.max(0, Math.ceil(n / METRICS_COST_PAGE_SIZE) - 1);
+  if (metricsCostState.page > maxPage) metricsCostState.page = maxPage;
+  if (metricsCostState.page < 0) metricsCostState.page = 0;
+  const start = metricsCostState.page * METRICS_COST_PAGE_SIZE;
+  const pageRows = rows.slice(start, start + METRICS_COST_PAGE_SIZE);
+
+  // Panel-local Repo/Model selects. The selects are repainted each time (the
+  // panel region is rebuilt); the selected values and page live in
+  // metricsCostState and survive the repaint.
+  const bar = el("div", "board-filters");
+  const addOpt = (sel, value, label) => { const o = el("option", null, label); o.value = value; sel.append(o); };
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"));
+  const repoSel = el("select", "board-filter-repo metrics-cost-repo");
+  addOpt(repoSel, "all", "All repos");
+  for (const r of repos) addOpt(repoSel, r, r || "(no repo)");
+  repoSel.value = metricsCostState.repo;
+  repoSel.addEventListener("change", () => {
+    metricsCostState.repo = repoSel.value;
+    metricsCostState.page = 0;
+    renderMetrics();
+  });
+  repoWrap.append(repoSel);
+  const modelWrap = el("label", "board-filter-item");
+  modelWrap.append(el("span", "board-filter-label", "Model"));
+  const modelSel = el("select", "board-filter-repo metrics-cost-model");
+  addOpt(modelSel, "all", "All models");
+  for (const m of models) addOpt(modelSel, m, m);
+  modelSel.value = metricsCostState.model;
+  modelSel.addEventListener("change", () => {
+    metricsCostState.model = modelSel.value;
+    metricsCostState.page = 0;
+    renderMetrics();
+  });
+  modelWrap.append(modelSel);
+  bar.append(repoWrap, modelWrap);
+  panel.append(bar);
+
+  if (!n) {
+    panel.append(el("div", "metrics-line dim", "No costable cards match the selected filters."));
+    return panel;
+  }
+
+  // Sortable headers (issue #980): clicking a column sorts by it descending,
+  // clicking the active column again flips the direction; default Total desc.
+  const table = el("table", "metrics-table metrics-cost-table");
+  const hr = el("tr");
+  for (const [label, col] of [["task/card", null], ["LLM $", "llm"], ["Compute $", "compute"], ["Total", "total"], ["Date", "date"]]) {
+    const th = el("th", null, label);
+    if (!col) { hr.append(th); continue; }
+    th.className = "metrics-cost-sort";
+    th.setAttribute("data-col", col);
+    if (metricsCostState.sort === col) th.textContent = label + (metricsCostState.dir < 0 ? " ▾" : " ▴");
+    th.addEventListener("click", () => {
+      if (metricsCostState.sort === col) metricsCostState.dir = -metricsCostState.dir;
+      else { metricsCostState.sort = col; metricsCostState.dir = -1; }
+      metricsCostState.page = 0;
+      renderMetrics();
+    });
+    hr.append(th);
+  }
+  const thead = el("thead");
+  thead.append(hr);
+  table.append(thead);
+  const tbody = el("tbody");
+  for (const r of pageRows) {
+    const tr = el("tr");
+    tr.append(el("td", null, r.label), el("td", null, fmtCost(r.llm)), el("td", null, fmtCost(r.compute)), el("td", null, fmtCost(r.total)), el("td", null, fmtCostDate(r.date)));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  panel.append(table);
+
+  // Prev/Next + "x–y of n" pager (client-side, issue #980).
+  const pager = el("div", "metrics-cost-pager");
+  const prev = el("button", "metrics-cost-prev", "← Prev");
+  prev.type = "button";
+  if (metricsCostState.page <= 0) prev.disabled = true;
+  prev.addEventListener("click", () => {
+    metricsCostState.page = Math.max(0, metricsCostState.page - 1);
+    renderMetrics();
+  });
+  const next = el("button", "metrics-cost-next", "Next →");
+  next.type = "button";
+  if (metricsCostState.page >= maxPage) next.disabled = true;
+  next.addEventListener("click", () => {
+    metricsCostState.page = Math.min(maxPage, metricsCostState.page + 1);
+    renderMetrics();
+  });
+  const end = Math.min(start + METRICS_COST_PAGE_SIZE, n);
+  pager.append(prev, el("span", "metrics-cost-indicator", `${start + 1}–${end} of ${n}`), next);
+  panel.append(pager);
   return panel;
 }
 
@@ -420,9 +567,11 @@ function renderMetrics() {
     metricsPanelsEl.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
   } else {
     metricsPanelsEl.append(renderMetricsTokensPanel(sessions));
-    metricsPanelsEl.append(renderMetricsCostPanel(sessions, lastMetricsBoard));
     metricsPanelsEl.append(renderMetricsComputePanel(sessions));
     metricsPanelsEl.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
+    // Cost panel last (issue #980): the per-card table is the tallest panel;
+    // keeping it below the funnel stops it pushing the other panels off-screen.
+    metricsPanelsEl.append(renderMetricsCostPanel(sessions, lastMetricsBoard));
   }
   box.scrollTop = scrollTop;
 }
