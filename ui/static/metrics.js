@@ -492,11 +492,13 @@ function metricsNiceStep(rawStep) {
   return nice * pow;
 }
 
-// Tick label formatter: whole dollars when the step is whole, otherwise
-// two decimals — consistent precision across all ticks (unlike fmtCost's
-// mixed $x.xx/$x.x/$x output, issue #990).
-function metricsTickCost(v) {
-  return Number.isInteger(v) ? "$" + v : "$" + v.toFixed(2);
+// Tick label formatter: precision is axis-uniform, derived from the STEP
+// (issue #992), not from the individual value — a fractional step (2.5 × 10ⁿ)
+// must not mix $0/$2.50/$5 down one axis. Whole-dollar step → all ticks
+// $0/$5/$10; fractional step → all ticks $0.00/$2.50/$5.00 (toFixed masks
+// any float drift from the v += step accumulation).
+function metricsTickCost(v, step) {
+  return Number.isInteger(step) ? "$" + v : "$" + v.toFixed(2);
 }
 
 // Line colors cycled per repo in the legend (Tableau-10 subset). Repos are
@@ -548,7 +550,7 @@ function renderMetricsCostTrend(sessions, rates) {
   // would double-draw the x axis.
   for (let v = 0; v <= axisMax + step * 1e-6; v += step) {
     if (v > 0) svg.append(svgNode("line", { x1: padL, y1: y(v).toFixed(1), x2: W - padR, y2: y(v).toFixed(1), class: "metrics-cost-grid" }));
-    svg.append(svgNode("text", { x: padL - 6, y: y(v) + 3, "text-anchor": "end", class: "metrics-cost-tick" }, metricsTickCost(v)));
+    svg.append(svgNode("text", { x: padL - 6, y: y(v) + 3, "text-anchor": "end", class: "metrics-cost-tick" }, metricsTickCost(v, step)));
   }
   // x ticks: up to 5 date labels across the time span (exactly one centered
   // tick when all costable sessions share a timestamp). The rightmost tick
