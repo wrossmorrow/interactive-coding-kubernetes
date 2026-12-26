@@ -555,8 +555,8 @@ func reviewTransitionEvent(repo string, number int, pr *PullInfo, prev, list []P
 // and the Slack chip can never disagree.
 //
 // Verdict: "eligible", "blocked", or "unknown" (a verdict input — PR
-// record, policy, or file list — is not cached yet; consumers render no
-// chip). FastPath names the passing gate behind "eligible":
+// record, policy, or file list — is not cached yet; the notifier renders a
+// neutral "verdict pending" statement for this state, issue #988). FastPath names the passing gate behind "eligible":
 // "maintainer-approval" or "policy". Reasons is the ordered gate trail
 // behind "blocked": the FIRST entry is the single cause AutomergeReason
 // carries (first hit wins); the remainder are secondary failing gates the
@@ -831,13 +831,20 @@ func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 			ev.AutomergeReason = v.primary()
 			if v.Verdict == "eligible" {
 				ev.AutomergeFastPath = v.FastPath
+			} else {
+				// Carry the full ordered gate trail (issue #988) so the
+				// Slack chip can expose every failing gate, not just the
+				// label-lead AutomergeReason — same trail the board policy
+				// modal renders.
+				ev.AutomergeReasons = v.Reasons
 			}
 		} else if v.Merged {
 			// A merged PR tells the outcome, not a stale prediction (#967):
 			// verified maintainer approval on the merge SHA reads as the fast
 			// path, an opted-in label otherwise; nothing determinable (or
-			// anything gar would have refused) renders no eligibility chip
-			// at all.
+			// anything gar would have refused) leaves the verdict unknown —
+			// the notifier renders its neutral "verdict pending" statement
+			// rather than silence (issue #988).
 			if out := automergeMergedOutcome(w.getPolicy(ev.Repo), w.getPull(ev.Repo, ev.PRNumber), w.getFiles(ev.Repo, ev.PRNumber), w.getReviews(ev.Repo, ev.PRNumber)); out != "" {
 				ev.Automerge = "eligible"
 				ev.AutomergeFastPath = out
@@ -857,8 +864,9 @@ func (w *TaskWatcher) publishPREvent(evType string, ev PRLifecycleEvent) {
 // the PR's cached record (prData), the changed-file list (filesData), and
 // the cached reviews (reviewsData). It never fetches: a pr_opened straight
 // off a webhook before the first poll sweep has no policy or file cache yet
-// and fails open to "unknown" (the notifier renders no chip) rather than
-// claiming "no automerge" from missing data.
+// and fails open to "unknown" (the notifier renders its neutral "verdict
+// pending" statement, issue #988) rather than claiming "no automerge" from
+// missing data.
 //
 // Callers must NOT hold w.mu (this takes it through the cache getters);
 // every publishPREvent caller already publishes outside the lock.
