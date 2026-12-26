@@ -65,9 +65,14 @@ const fmtBytes = (n) => n == null ? "?" : n < 1024 ? n + "B" : n < 1048576 ? (n 
 const fmtPct = (r) => r == null ? "—" : (r * 100).toFixed(0) + "%";
 const fmtSecs = (n) => n == null ? "?" : String(Math.round(n * 10) / 10) + "s";
 
-function metricsSessionTime(s) { return Date.parse((s && (s.updated_at || s.started_at)) || "") || 0; }
+// Session run time (issue #996): ended_at → started_at, with updated_at only
+// as a last-resort fallback for legacy sessions that carry no run-time field.
+// Prefer updated_at and hub-side backfills/archival touches stamp old
+// sessions with the backfill timestamp, which shifts cost-trend points and
+// window filters onto the backfill date.
+function metricsSessionTime(s) { return Date.parse((s && (s.ended_at || s.started_at || s.updated_at)) || "") || 0; }
 
-// Window (over updated_at/started_at) + repo filter over the raw session list.
+// Window (over ended_at/started_at, updated_at fallback — metricsSessionTime) + repo filter over the raw session list.
 function metricsFilteredSessions(sessions) {
   const win = METRICS_WINDOWS.find((w) => w.id === metricsFilters.window);
   const cutoff = win && win.ms ? Date.now() - win.ms : 0;
@@ -457,9 +462,11 @@ const fmtCostDate = (t) => t ? new Date(t).toISOString().slice(0, 10) : "—";
 // rate); the raw per-card table below keeps the per-task detail.
 //
 // metricsCostTrend groups the (Window/Repo-filtered) sessions by s.repo and
-// accumulates each repo's estimateSessionCost total chronologically.
-// Sessions without a costable estimate or without a parseable session time
-// (metricsSessionTime) are dropped; returns null when nothing costable is
+// accumulates each repo's estimateSessionCost total chronologically, plotting
+// each session at its run time (metricsSessionTime: ended_at/started_at, not
+// the hub-backfill-prone updated_at — issue #996). Sessions without a
+// costable estimate or without a parseable session time (metricsSessionTime)
+// are dropped; returns null when nothing costable is
 // left so callers fail closed (issue #872 pattern — never render a
 // misleading empty/zero chart).
 function metricsCostTrend(sessions, rates) {
