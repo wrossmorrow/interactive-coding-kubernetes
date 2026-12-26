@@ -495,10 +495,19 @@ function metricsNiceStep(rawStep) {
 // Tick label formatter: precision is axis-uniform, derived from the STEP
 // (issue #992), not from the individual value — a fractional step (2.5 × 10ⁿ)
 // must not mix $0/$2.50/$5 down one axis. Whole-dollar step → all ticks
-// $0/$5/$10; fractional step → all ticks $0.00/$2.50/$5.00 (toFixed masks
-// any float drift from the v += step accumulation).
+// $0/$5/$10; fractional step → every tick at a precision that actually fits
+// the step (issue #994): a fixed 2 decimals collapses sub-0.05 nice steps
+// (0.025 → $0.03, 0.0025 → $0.00), so derive the decimal count from the
+// step's magnitude — a 2.5 mantissa needs one more decimal than a 1/5
+// mantissa at the same power. toFixed masks any float drift from the
+// v += step accumulation.
 function metricsTickCost(v, step) {
-  return Number.isInteger(step) ? "$" + v : "$" + v.toFixed(2);
+  if (Number.isInteger(step)) return "$" + v;
+  const pow = Math.floor(Math.log10(step));
+  const mantissa = step / Math.pow(10, pow);
+  const is25 = Math.abs(mantissa - 2.5) < 1e-9;
+  const decimals = Math.max(2, -pow + (is25 ? 1 : 0));
+  return "$" + v.toFixed(decimals);
 }
 
 // Line colors cycled per repo in the legend (Tableau-10 subset). Repos are
