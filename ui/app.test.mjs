@@ -12929,12 +12929,27 @@ test("metrics cost trend chart renders per-repo cumulative polylines above the r
   assert.ok(aLine, "a/repo's 2-point cumulative line present");
   const ys = aLine.getAttribute("points").trim().split(/\s+/).map((p) => Number(p.split(",")[1]));
   assert.ok(ys[1] < ys[0], `cumulative cost rises over time (y ${ys[0]} → ${ys[1]})`);
+  // Issue #990: no per-point dots on multi-point series — only the 1-point
+  // b/repo series keeps its dot (a lone polyline point would render nothing).
+  const dots = findChildrenByClass(chart, "metrics-cost-dot");
+  assert.equal(dots.length, 1, `dot only on the single-point series, got ${dots.length}`);
+  // Issue #990: nice round y ticks + light gridlines. maxY $6 → step $2 →
+  // ticks $0/$2/$4/$6 (not fmtCost's ragged mixed-precision output), with a
+  // gridline at each tick above the axis.
+  const yTicks = findChildrenByClass(chart, "metrics-cost-tick")
+    .filter((n) => !/^\d{4}-\d{2}-\d{2}$/.test(n.textContent || ""))
+    .map((n) => n.textContent);
+  assert.deepEqual(yTicks, ["$0", "$2", "$4", "$6"], `y ticks are round multiples, got: ${JSON.stringify(yTicks)}`);
+  assert.equal(findChildrenByClass(chart, "metrics-cost-grid").length, 3, "one gridline per tick above the x axis (v=0 skips)" );
   // Date-labeled x ticks.
   assert.ok(textTree(chart).includes("2025-01-01"), `x ticks are date-labeled, got: ${textTree(chart)}`);
-  // Per-repo legend.
+  // Per-repo legend, sorted by ending total, each entry labeled with its
+  // final cumulative spend (issue #990). Both repos end at $6 here.
   const legend = findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0];
   assert.ok(legend, "legend renders");
   assert.ok(textTree(legend).includes("a/repo") && textTree(legend).includes("b/repo"), `legend lists both repos, got: ${textTree(legend)}`);
+  assert.ok(textTree(legend).includes("a/repo ($6.00)"), `legend shows a/repo's ending total, got: ${textTree(legend)}`);
+  assert.ok(textTree(legend).includes("b/repo ($6.00)"), `legend shows b/repo's ending total, got: ${textTree(legend)}`);
   // Chart sits ABOVE the raw per-card table inside the Estimated cost panel
   // (the persistent cost panel wraps them in dynamic zones — issue #985 —
   // so compare the zones' positions within the panel).
@@ -12943,6 +12958,40 @@ test("metrics cost trend chart renders per-repo cumulative polylines above the r
   const trendIdx = panel.children.indexOf(findChildrenByClass(env.element("#metrics"), "metrics-cost-trend")[0].parentNode);
   const tableIdx = panel.children.indexOf(costTableOf(env).parentNode);
   assert.ok(trendIdx >= 0 && tableIdx >= 0 && trendIdx < tableIdx, `chart above table (trend@${trendIdx} < table@${tableIdx})`);
+});
+
+test("metrics cost trend chart sorts legend by ending total and rounds y ticks (issue #990)", async () => {
+  // Insertion order is c/repo ($3) then a/repo ($12); the legend and colors
+  // must be ordered by FINAL cumulative spend descending, so the biggest
+  // spender (a/repo) comes first and takes METRICS_TREND_COLORS[0]. maxY $12
+  // → nice step $5 → ticks $0/$5/$10/$15.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: [
+      { session_id: "c1", session_name: "c1", session_kind: "interactive", repo: "c/repo", status: "closed", updated_at: "2025-01-01T00:00:00Z", tokens: { input: 1000000, output: 0 } },
+      { session_id: "a1", session_name: "a1", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 2000000, output: 0 } },
+      { session_id: "a2", session_name: "a2", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-03T00:00:00Z", tokens: { input: 2000000, output: 0 } },
+    ],
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "cost trend chart" });
+  const chart = findChildrenByClass(env.element("#metrics"), "metrics-cost-chart")[0];
+  const yTicks = findChildrenByClass(chart, "metrics-cost-tick")
+    .filter((n) => !/^\d{4}-\d{2}-\d{2}$/.test(n.textContent || ""))
+    .map((n) => n.textContent);
+  assert.deepEqual(yTicks, ["$0", "$5", "$10", "$15"], `y ticks land on nice multiples of the step, got: ${JSON.stringify(yTicks)}`);
+  // Legend sorted by ending total descending, with totals appended.
+  const legend = findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0];
+  const legendText = textTree(legend);
+  assert.ok(legendText.includes("a/repo ($12.0)"), `legend shows the ending total, got: ${legendText}`);
+  assert.ok(legendText.includes("c/repo ($3.00)"), `legend shows the smaller repo's total, got: ${legendText}`);
+  assert.ok(legendText.indexOf("a/repo") < legendText.indexOf("c/repo"), `legend sorted by ending spend descending, got: ${legendText}`);
+  // The biggest spender's polyline takes the first palette color.
+  const firstColor = vm.runInContext("METRICS_TREND_COLORS[0]", env.context);
+  const aLine = findChildrenByClass(chart, "metrics-cost-line").find((l) => l.getAttribute("points").trim().split(/\s+/).length === 2);
+  assert.ok(aLine, "a/repo's 2-point line present");
+  assert.equal(aLine.getAttribute("stroke"), firstColor, "biggest spender gets the first palette color");
 });
 
 test("metrics cost trend chart respects the Window/Repo filters (issue #981)", async () => {

@@ -482,14 +482,34 @@ function metricsCostTrend(sessions, rates) {
   });
 }
 
-// Line colors cycled per repo in the legend (Tableau-10 subset).
+// Nice-number y-tick step (issue #990): rounds rawStep up to the nearest
+// 1/2/2.5/5 × 10^n so axis labels land on round multiples instead of
+// ragged 4-way divisions of the raw max.
+function metricsNiceStep(rawStep) {
+  const pow = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const frac = rawStep / pow;
+  const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 5 ? 5 : 10;
+  return nice * pow;
+}
+
+// Tick label formatter: whole dollars when the step is whole, otherwise
+// two decimals — consistent precision across all ticks (unlike fmtCost's
+// mixed $x.xx/$x.x/$x output, issue #990).
+function metricsTickCost(v) {
+  return Number.isInteger(v) ? "$" + v : "$" + v.toFixed(2);
+}
+
+// Line colors cycled per repo in the legend (Tableau-10 subset). Repos are
+// sorted by final cumulative spend descending before colors are assigned
+// (issue #990), so the biggest spender reliably gets the first color.
 const METRICS_TREND_COLORS = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#b07aa1", "#76b7b2", "#edc948", "#9c755f"];
 
 // renderMetricsCostTrend builds the inline-SVG chart (zero dependencies,
 // in the spirit of metricsSparkline, issue #140): a fixed viewBox with
-// preserveAspectRatio, $-labeled y ticks, date-labeled x ticks, one polyline
-// + dot markers per repo, and an HTML legend. Returns null when no series
-// can be drawn (no costable sessions or a degenerate all-zero span).
+// preserveAspectRatio, nice-rounded $-labeled y ticks + gridlines,
+// date-labeled x ticks, one polyline per repo (dots only on single-point
+// series), and an HTML legend sorted by ending total. Returns null when no
+// series can be drawn (no costable sessions or a degenerate all-zero span).
 function renderMetricsCostTrend(sessions, rates) {
   const series = metricsCostTrend(sessions, rates);
   if (!series) return null;
@@ -504,10 +524,15 @@ function renderMetricsCostTrend(sessions, rates) {
   // Fail closed on a degenerate span (single or no costable points cannot
   // shape a trend line; an all-zero y-axis would be a misleading flat line).
   if (!isFinite(minT) || maxY <= 0) return null;
+  // Nice y-tick scale (issue #990): a round step (1/2/2.5/5 × 10^n) with the
+  // axis max rounded up to a multiple of it — labels land on $0/$5/$10/…
+  // style multiples instead of raw-max fractions.
+  const step = metricsNiceStep(maxY / 4);
+  const axisMax = Math.ceil(maxY / step) * step;
   const W = 640, H = 260, padL = 56, padR = 16, padT = 12, padB = 30;
   const iw = W - padL - padR, ih = H - padT - padB;
   const x = (t) => padL + (maxT === minT ? iw / 2 : ((t - minT) / (maxT - minT)) * iw);
-  const y = (v) => padT + ih - (Math.min(v, maxY) / maxY) * ih;
+  const y = (v) => padT + ih - (Math.min(v, axisMax) / axisMax) * ih;
   const svgNode = (tag, attrs, text) => {
     const n = document.createElementNS(SVG_NS, tag);
     for (const k of Object.keys(attrs)) n.setAttribute(k, String(attrs[k]));
@@ -518,10 +543,12 @@ function renderMetricsCostTrend(sessions, rates) {
   // Axes: y (left) and x (bottom).
   svg.append(svgNode("line", { x1: padL, y1: padT, x2: padL, y2: H - padB, class: "metrics-cost-axis" }));
   svg.append(svgNode("line", { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, class: "metrics-cost-axis" }));
-  // y ticks: 4 even divisions of the max cumulative $, labeled via fmtCost.
-  for (let i = 0; i <= 4; i++) {
-    const v = (maxY * i) / 4;
-    svg.append(svgNode("text", { x: padL - 6, y: y(v) + 3, "text-anchor": "end", class: "metrics-cost-tick" }, fmtCost(v)));
+  // y ticks at multiples of the nice step, with light horizontal gridlines
+  // beneath the polylines (issue #990). The v=0 gridline is skipped — it
+  // would double-draw the x axis.
+  for (let v = 0; v <= axisMax + step * 1e-6; v += step) {
+    if (v > 0) svg.append(svgNode("line", { x1: padL, y1: y(v).toFixed(1), x2: W - padR, y2: y(v).toFixed(1), class: "metrics-cost-grid" }));
+    svg.append(svgNode("text", { x: padL - 6, y: y(v) + 3, "text-anchor": "end", class: "metrics-cost-tick" }, metricsTickCost(v)));
   }
   // x ticks: up to 5 date labels across the time span (exactly one centered
   // tick when all costable sessions share a timestamp). The rightmost tick
@@ -533,27 +560,38 @@ function renderMetricsCostTrend(sessions, rates) {
     const last = span > 0 && i === nTicks;
     svg.append(svgNode("text", { x: x(t), y: H - padB + 14, "text-anchor": last ? "end" : "middle", class: "metrics-cost-tick" }, new Date(t).toISOString().slice(0, 10)));
   }
-  // One polyline + dot markers per repo; dots keep single-point series visible.
-  for (let i = 0; i < series.length; i++) {
-    const s = series[i];
+  // Sort by final cumulative spend descending (issue #990) before assigning
+  // colors: the biggest spender reliably gets the first palette color and
+  // chart + legend render in the same order.
+  const total = (s) => (s.points.length ? s.points[s.points.length - 1].cum : 0);
+  const ordered = [...series].sort((a, b) => total(b) - total(a));
+  // One polyline per repo. Dots only on single-point series: dense
+  // multi-point stretches must read as clean lines (overlapping dots blob
+  // together — issue #990), but a lone point would render nothing as a
+  // polyline, so it keeps its dot.
+  for (let i = 0; i < ordered.length; i++) {
+    const s = ordered[i];
     const color = METRICS_TREND_COLORS[i % METRICS_TREND_COLORS.length];
     svg.append(svgNode("polyline", {
       class: "metrics-cost-line",
       stroke: color,
       points: s.points.map((p) => `${x(p.t).toFixed(1)},${y(p.cum).toFixed(1)}`).join(" "),
     }));
-    for (const p of s.points) {
+    if (s.points.length === 1) {
+      const p = s.points[0];
       svg.append(svgNode("circle", { class: "metrics-cost-dot", cx: x(p.t).toFixed(1), cy: y(p.cum).toFixed(1), r: 2.5, fill: color }));
     }
   }
   const wrap = el("div", "metrics-cost-trend");
   wrap.append(svg);
+  // Legend in the same sorted order, each entry labeled with the repo's
+  // ending cumulative total (issue #990).
   const legend = el("div", "metrics-cost-legend");
-  for (let i = 0; i < series.length; i++) {
+  for (let i = 0; i < ordered.length; i++) {
     const item = el("span", "metrics-cost-legend-item");
     const swatch = el("span", "metrics-cost-swatch", "▬");
     swatch.style.color = METRICS_TREND_COLORS[i % METRICS_TREND_COLORS.length];
-    item.append(swatch, series[i].repo);
+    item.append(swatch, `${ordered[i].repo} (${fmtCost(total(ordered[i]))})`);
     legend.append(item);
   }
   wrap.append(legend);
