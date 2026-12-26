@@ -258,7 +258,8 @@ type PRLifecycleEvent struct {
 	// (issue #785, policy-based since #967): "eligible" or "blocked". Empty
 	// when the verdict inputs (policy, file list, PR record) are not cached
 	// yet or a merged PR has no determinable outcome — the notifier renders
-	// no chip for either. See automergeVerdict.
+	// a neutral "verdict pending" statement for that case (issue #988)
+	// rather than silence. See automergeVerdict.
 	Automerge string `json:"automerge,omitempty"`
 	// AutomergeFastPath names the passing gate behind an "eligible" verdict:
 	// "maintainer-approval" (gar v0.15.0 automergeOnMaintainerApproval fast
@@ -270,6 +271,14 @@ type PRLifecycleEvent struct {
 	// / blocked-path glob), in the same detail class as the board policy
 	// modal (issue #967). Set only when Automerge == "blocked".
 	AutomergeReason string `json:"automerge_reason,omitempty"`
+	// AutomergeReasons carries the full ordered gate trail behind a
+	// "blocked" verdict (issue #988): the same list the board policy modal
+	// renders (BoardPolicy.AutomergeReasons), so the Slack chip can expose
+	// every failing gate instead of implying a label-only fix when policy
+	// gates also fail. The leading entry matches AutomergeReason; empty on
+	// events from hubs older than the field. Set only when Automerge ==
+	// "blocked".
+	AutomergeReasons []string `json:"automerge_reasons,omitempty"`
 }
 
 // IssueInfo is the subset of GitHub's issues response used by the board.

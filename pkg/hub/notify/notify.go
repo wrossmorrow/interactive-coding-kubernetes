@@ -560,6 +560,11 @@ type fields struct {
 	deletions       int    // deleted lines (pr_merged)
 	automerge       string // merge-gate verdict (pr_* events; issue #785): eligible/blocked/unknown
 	automergeReason string // blocked-verdict cause (pr_* events; issue #785)
+	// automergeReasons is the full ordered gate trail behind a blocked
+	// verdict (pr_* events; issue #988): same list the board policy modal
+	// renders. The leading entry matches automergeReason; empty on events
+	// from hubs older than the field, which render the single-reason chip.
+	automergeReasons []string
 	// automergeFastPath names the passing gate behind an "eligible" verdict
 	// (issue #967): "maintainer-approval" or "policy". Empty on events from
 	// older hubs, which render the bare pass chip.
@@ -1137,20 +1142,21 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			return fields{}, false
 		}
 		var p struct {
-			Repo              string `json:"repo"`
-			PRNumber          int    `json:"pr_number"`
-			Title             string `json:"title"`
-			HTMLURL           string `json:"html_url"`
-			Action            string `json:"action"`
-			Head              string `json:"head"`
-			Base              string `json:"base"`
-			Reviewer          string `json:"reviewer"`
-			ChangedFiles      int    `json:"changed_files"`
-			Additions         int    `json:"additions"`
-			Deletions         int    `json:"deletions"`
-			Automerge         string `json:"automerge"`
-			AutomergeReason   string `json:"automerge_reason"`
-			AutomergeFastPath string `json:"automerge_fast_path"`
+			Repo              string   `json:"repo"`
+			PRNumber          int      `json:"pr_number"`
+			Title             string   `json:"title"`
+			HTMLURL           string   `json:"html_url"`
+			Action            string   `json:"action"`
+			Head              string   `json:"head"`
+			Base              string   `json:"base"`
+			Reviewer          string   `json:"reviewer"`
+			ChangedFiles      int      `json:"changed_files"`
+			Additions         int      `json:"additions"`
+			Deletions         int      `json:"deletions"`
+			Automerge         string   `json:"automerge"`
+			AutomergeReason   string   `json:"automerge_reason"`
+			AutomergeReasons  []string `json:"automerge_reasons"`
+			AutomergeFastPath string   `json:"automerge_fast_path"`
 		}
 		if json.Unmarshal(ev.Payload, &p) != nil {
 			return fields{}, false
@@ -1167,6 +1173,7 @@ func (n *Notifier) evaluate(ev events.Event) (fields, bool) {
 			deletions:         p.Deletions,
 			automerge:         p.Automerge,
 			automergeReason:   p.AutomergeReason,
+			automergeReasons:  p.AutomergeReasons,
 			automergeFastPath: p.AutomergeFastPath,
 		}
 		if ev.Type == "pr_opened" {
@@ -2221,9 +2228,11 @@ func compactStatusLine(eventType string, f fields) (string, bool) {
 			}
 		}
 		// Merge-gate verdict chip (issue #785): "\u2014 automerge" when the PR
-		// can ride the hub's automerge track, "\u2014 no automerge (reason)"
-		// when it definitively cannot; "unknown" (verdict inputs not cached
-		// at publish time) renders no chip rather than a misleading verdict.
+		// can ride the hub's automerge track, "\u2014 no automerge (trail)"
+		// when it definitively cannot, and the neutral "\u2014 automerge:
+		// verdict pending" statement when the verdict inputs were not cached
+		// at publish time — never silence, which readers reasonably read as
+		// "fine" (issue #988).
 		if chip := prAutomergeChip(f, eventType); chip != "" {
 			parts = append(parts, chip)
 		}
@@ -2367,16 +2376,19 @@ func prDiffStats(f fields) string {
 }
 
 // prAutomergeChip renders the merge-gate verdict chip (issue #785,
-// detail-parity since issue #967): "\u2014 automerge" for an eligible PR —
-// "\u2014 automerge (maintainer approved)" when the verdict names the gar
-// v0.15.0 fast path as the passing gate — and "\u2014 no automerge (reason)"
-// for a blocked one, the reason carrying the first failing gate in the
-// board policy modal's detail class (cap over with actuals vs. limits,
-// blocked-path glob, block label). The reason names repo-controlled policy
-// content (glob patterns, label names, cap numbers), so it gets the same
-// escape-then-cap treatment as the other dynamic segments. Any other value
-// ("unknown", a merged event with no determinable outcome, or an event from
-// a hub older than the field) renders no chip.
+// detail-parity since issue #967, full gate trail since issue #988):
+// "\u2014 automerge" for an eligible PR — "\u2014 automerge (maintainer
+// approved)" when the verdict names the gar v0.15.0 fast path as the
+// passing gate — and "\u2014 no automerge (trail)" for a blocked one, the
+// trail exposing the ordered failing gates (see automergeReasonTrail) so a
+// label-lead reason never implies a label-only fix when policy gates also
+// fail. The trail names repo-controlled policy content (glob patterns,
+// label names, cap numbers), so it gets the same escape-then-cap treatment
+// as the other dynamic segments. Any other value ("unknown", a merged event
+// with no determinable outcome, or an event from a hub older than the
+// field) renders the neutral "\u2014 automerge: verdict pending" statement
+// instead of silence (issue #988): readers must never read "no chip" as
+// "automergeable".
 func prAutomergeChip(f fields, eventType string) string {
 	switch f.automerge {
 	case "eligible":
@@ -2395,14 +2407,60 @@ func prAutomergeChip(f fields, eventType string) string {
 		}
 		return "\u2014 automerge"
 	case "blocked":
-		reason := oneLine(slackEscape(strings.TrimSpace(f.automergeReason)), 120)
-		if reason == "" {
+		trail := automergeReasonTrail(f)
+		if trail == "" {
 			return "\u2014 no automerge"
 		}
-		return "\u2014 no automerge (" + reason + ")"
+		return "\u2014 no automerge (" + trail + ")"
 	default:
+		// Unknown verdict (inputs not cached at publish time, an undeterminable
+		// merge, or an event from an older hub): an explicit neutral statement,
+		// never silence (issue #988). "verdictFromCache" stays the single
+		// verdict source — unknown is a rendered state, not a new verdict.
+		return "\u2014 automerge: verdict pending"
+	}
+}
+
+// maxChipReasons bounds the number of failing gates a blocked chip names
+// before the "+N more" wrap (issue #988; wave-wrap-up precedent).
+const maxChipReasons = 3
+
+// automergeReasonTrail renders the ordered gate trail behind a blocked
+// verdict (issue #988): the leading reason plus the remaining failing gates
+// joined with "; ", capped at maxChipReasons with a "(+N more)" wrap —
+// matching the full trail the board badge's policy modal exposes
+// (BoardPolicy.AutomergeReasons), so the chip never implies a label-only
+// fix while policy gates also fail. Events from hubs older than the trail
+// field fall back to the single legacy automergeReason. Each reason names
+// repo-controlled policy content, so it is escaped-then-capped like the
+// other dynamic segments, and the joined trail gets a final bound (Slack
+// rejects sections over 3000 chars).
+func automergeReasonTrail(f fields) string {
+	reasons := f.automergeReasons
+	if len(reasons) == 0 && strings.TrimSpace(f.automergeReason) != "" {
+		reasons = []string{f.automergeReason}
+	}
+	if len(reasons) == 0 {
 		return ""
 	}
+	shown := reasons
+	if len(shown) > maxChipReasons {
+		shown = shown[:maxChipReasons]
+	}
+	parts := make([]string, 0, len(shown)+1)
+	for _, r := range shown {
+		if r = oneLine(slackEscape(strings.TrimSpace(r)), 120); r != "" {
+			parts = append(parts, r)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	trail := strings.Join(parts, "; ")
+	if more := len(reasons) - len(shown); more > 0 {
+		trail += fmt.Sprintf(" (+%d more)", more)
+	}
+	return oneLine(trail, 480)
 }
 
 // slackUserIDPattern is the strict Slack user-ID pattern a stored thread

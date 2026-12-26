@@ -1823,7 +1823,8 @@ func TestPREventPayloadsRender(t *testing.T) {
 
 // TestPRCompactLinesWithDiffStats pins the issue #784 target formats for the
 // PR lines: diff stats on opened (with the inline Draft \u2192 ready-for-review
-// note) and merged; reviewer-only on review.
+// note) and merged; reviewer-only on review. Payloads carry no automerge
+// verdict, so the lines also pin the issue #988 neutral pending statement.
 func TestPRCompactLinesWithDiffStats(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -1849,9 +1850,9 @@ func TestPRCompactLinesWithDiffStats(t *testing.T) {
 		Payload: prMergedPayload(781, "Compact Slack statuses", 10, 1151, 13)})
 
 	bodies := rec.waitForPosts(t, 3)
-	wantOpened := "*PR opened:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> (Draft \u2192 ready for review) \u2014 10 files, +1151/\u221213"
-	wantReview := "*PR approved:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> \u2014 by @alice"
-	wantMerged := "*PR merged:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> \u2014 10 files, +1151/\u221213"
+	wantOpened := "*PR opened:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> (Draft \u2192 ready for review) \u2014 10 files, +1151/\u221213 \u2014 automerge: verdict pending"
+	wantReview := "*PR approved:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> \u2014 by @alice \u2014 automerge: verdict pending"
+	wantMerged := "*PR merged:* <https://github.com/o/r/pull/781|Compact Slack statuses (#781)> \u2014 10 files, +1151/\u221213 \u2014 automerge: verdict pending"
 	if got := lastBodyText(t, bodies[0]); got != wantOpened {
 		t.Errorf("pr_opened line = %q, want %q", got, wantOpened)
 	}
@@ -1865,9 +1866,10 @@ func TestPRCompactLinesWithDiffStats(t *testing.T) {
 
 // TestPRCompactLinesAutomergeChip pins the issue #785 target format: the
 // merge-gate verdict chip on the compact PR lines — "\u2014 automerge"
-// when eligible, "\u2014 no automerge (reason)" when blocked — and the
+// when eligible, "\u2014 no automerge (trail)" when blocked — and the
 // "unknown" verdict (verdict inputs not cached at publish time) rendering
-// no chip at all.
+// the neutral "\u2014 automerge: verdict pending" statement rather than
+// silence (issue #988).
 func TestPRCompactLinesAutomergeChip(t *testing.T) {
 	log := events.NewMemoryEventLog(64)
 	rec, ts := newRecorder(t)
@@ -1896,6 +1898,9 @@ func TestPRCompactLinesAutomergeChip(t *testing.T) {
 		"reviewer":         "alice",
 		"automerge":        "blocked",
 		"automerge_reason": "blocked path: .github/**",
+		// Issue #988: the full gate trail rides alongside the legacy single
+		// reason; the chip renders the trail, not just the lead.
+		"automerge_reasons": []string{"missing automerge label", "blocked path: .github/**"},
 	})
 	unknownPayload, _ := json.Marshal(map[string]any{
 		"repo":          "o/r",
@@ -1914,8 +1919,8 @@ func TestPRCompactLinesAutomergeChip(t *testing.T) {
 
 	bodies := rec.waitForPosts(t, 3)
 	wantOpened := "*PR opened:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 10 files, +1151/\u221213 \u2014 automerge"
-	wantReview := "*PR approved:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 by @alice \u2014 no automerge (blocked path: .github/**)"
-	wantMerged := "*PR merged:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 10 files, +1151/\u221213"
+	wantReview := "*PR approved:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 by @alice \u2014 no automerge (missing automerge label; blocked path: .github/**)"
+	wantMerged := "*PR merged:* <https://github.com/o/r/pull/781|Automerge chip (#781)> \u2014 10 files, +1151/\u221213 \u2014 automerge: verdict pending"
 	if got := lastBodyText(t, bodies[0]); got != wantOpened {
 		t.Errorf("pr_opened line = %q, want %q", got, wantOpened)
 	}
@@ -1923,15 +1928,16 @@ func TestPRCompactLinesAutomergeChip(t *testing.T) {
 		t.Errorf("pr_review line = %q, want %q", got, wantReview)
 	}
 	if got := lastBodyText(t, bodies[2]); got != wantMerged {
-		t.Errorf("pr_merged line (unknown verdict) = %q, want %q (no chip)", got, wantMerged)
+		t.Errorf("pr_merged line (unknown verdict) = %q, want %q (neutral pending statement)", got, wantMerged)
 	}
 }
 
-// TestPRAutomergeChip pins the chip renderer directly: the blocked reason
-// is escaped and capped like the other dynamic segments, an empty reason
-// degrades to the bare "no automerge" chip, and any non-eligible/blocked
-// value ("unknown", empty) renders nothing. Issue #967 adds the fast-path
-// pass reason and the merged-event outcome rendering.
+// TestPRAutomergeChip pins the chip renderer directly: the blocked gate
+// trail is escaped and capped like the other dynamic segments, an empty
+// trail degrades to the bare "no automerge" chip, and any non-eligible/
+// blocked value ("unknown", empty) renders the neutral "verdict pending"
+// statement rather than silence (issue #988). Issue #967 adds the
+// fast-path pass reason and the merged-event outcome rendering.
 func TestPRAutomergeChip(t *testing.T) {
 	t.Parallel()
 	if got, want := prAutomergeChip(fields{automerge: "eligible"}, "pr_opened"), "\u2014 automerge"; got != want {
@@ -1948,11 +1954,11 @@ func TestPRAutomergeChip(t *testing.T) {
 	if want := "\u2014 no automerge (blocked path: &lt;b&gt;a&amp;b&gt;)"; escaped != want {
 		t.Errorf("escaped blocked chip = %q, want %q", escaped, want)
 	}
-	if got := prAutomergeChip(fields{automerge: "unknown", automergeReason: "blocked path: .github/**"}, "pr_opened"); got != "" {
-		t.Errorf("unknown chip = %q, want empty", got)
+	if got := prAutomergeChip(fields{automerge: "unknown", automergeReason: "blocked path: .github/**"}, "pr_opened"); got != "\u2014 automerge: verdict pending" {
+		t.Errorf("unknown chip = %q, want the neutral pending statement", got)
 	}
-	if got := prAutomergeChip(fields{}, "pr_opened"); got != "" {
-		t.Errorf("absent-verdict chip = %q, want empty", got)
+	if got := prAutomergeChip(fields{}, "pr_opened"); got != "\u2014 automerge: verdict pending" {
+		t.Errorf("absent-verdict chip = %q, want the neutral pending statement", got)
 	}
 
 	// Issue #967 detail parity: the maintainer-approval fast-path pass
@@ -1989,6 +1995,39 @@ func TestPRAutomergeChip(t *testing.T) {
 	blockLabel := prAutomergeChip(fields{automerge: "blocked", automergeReason: "block label: needs-human"}, "pr_review")
 	if want := "\u2014 no automerge (block label: needs-human)"; blockLabel != want {
 		t.Errorf("block-label chip = %q, want %q", blockLabel, want)
+	}
+
+	// Issue #988 board-parity gate trail: the blocked chip exposes the full
+	// ordered trail (each gate escaped), not just the leading reason, so a
+	// label lead never implies a label-only fix when policy gates also fail.
+	trail := prAutomergeChip(fields{automerge: "blocked",
+		automergeReason:  "missing automerge label",
+		automergeReasons: []string{"missing automerge label", "over maxChangedFiles (23 > 10)", "blocked path: .github/**"}}, "pr_opened")
+	if want := "\u2014 no automerge (missing automerge label; over maxChangedFiles (23 &gt; 10); blocked path: .github/**)"; trail != want {
+		t.Errorf("trail chip = %q, want %q", trail, want)
+	}
+	// The trail is bounded: past maxChipReasons gates a "+N more" wrap
+	// stands in (wave-wrap-up precedent).
+	many := prAutomergeChip(fields{automerge: "blocked",
+		automergeReasons: []string{"block label: needs-human", "missing automerge label", "branch not in allowedBranchPrefixes", "over maxChangedFiles (23 > 10)", "over maxChangedLines (6000 > 5000)"}}, "pr_opened")
+	if want := "\u2014 no automerge (block label: needs-human; missing automerge label; branch not in allowedBranchPrefixes (+2 more))"; many != want {
+		t.Errorf("capped trail chip = %q, want %q", many, want)
+	}
+	// Events from hubs older than the trail field fall back to the legacy
+	// single reason.
+	legacy := prAutomergeChip(fields{automerge: "blocked", automergeReason: "blocked path: .github/**"}, "pr_opened")
+	if want := "\u2014 no automerge (blocked path: .github/**)"; legacy != want {
+		t.Errorf("legacy single-reason chip = %q, want %q", legacy, want)
+	}
+	// Repo-controlled reason text stays escaped inside the joined trail.
+	escapedTrail := prAutomergeChip(fields{automerge: "blocked",
+		automergeReasons: []string{"blocked path: <b>a&b>", "over maxChangedFiles (23 > 10)"}}, "pr_review")
+	if want := "\u2014 no automerge (blocked path: &lt;b&gt;a&amp;b&gt;; over maxChangedFiles (23 &gt; 10))"; escapedTrail != want {
+		t.Errorf("escaped trail chip = %q, want %q", escapedTrail, want)
+	}
+	// The compact pending statement renders for pr_merged too.
+	if got := prAutomergeChip(fields{}, "pr_merged"); got != "\u2014 automerge: verdict pending" {
+		t.Errorf("merged pending chip = %q, want the neutral pending statement", got)
 	}
 }
 

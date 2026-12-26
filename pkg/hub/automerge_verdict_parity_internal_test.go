@@ -29,6 +29,16 @@ type parityCase struct {
 	wantState string
 	// wantReason is the primary blocked reason (empty when not blocked).
 	wantReason string
+	// wantReasons is the full ordered gate trail behind a blocked verdict
+	// (issue #988): the Slack payload and the board badge must expose the
+	// same trail, not just the primary reason. Empty when not blocked.
+	wantReasons []string
+	// wantPayload is the Automerge verdict stamp publishPREvent puts on the
+	// lifecycle payload: identical to wantState except for the outcome-based
+	// merged case, where a determinable merge outcome (opt-in label under a
+	// present policy) stamps "eligible" even though the pre-merge predicate
+	// keeps the unknown shape (#967). Empty when the case does not override.
+	wantPayload string
 	// wantFastPath is the pass reason ("maintainer-approval", "policy", or
 	// "" for a badge-only / unknown outcome).
 	wantFastPath string
@@ -77,28 +87,31 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			// The core of issue #967: the label is an INPUT, not the sole
 			// determinant — an unlabeled PR over a cap reads as "over the
 			// cap", not "missing automerge label" alone.
-			name:       "label absent, over caps: detail reasons, not label-pegged",
-			policy:     overFilesPolicy,
-			pr:         parityPR(func(p *PullInfo) { p.Labels = []string{"bug"}; p.ChangedFiles = 3 }),
-			files:      []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}, {Filename: "b.go", Additions: 1}},
-			wantState:  "blocked",
-			wantReason: "missing automerge label",
+			name:        "label absent, over caps: detail reasons, not label-pegged",
+			policy:      overFilesPolicy,
+			pr:          parityPR(func(p *PullInfo) { p.Labels = []string{"bug"}; p.ChangedFiles = 3 }),
+			files:       []PullFileDetail{{Filename: "a.go", Additions: 9, Deletions: 1}, {Filename: "b.go", Additions: 1}},
+			wantState:   "blocked",
+			wantReason:  "missing automerge label",
+			wantReasons: []string{"missing automerge label", "over maxChangedFiles (3 > 1)"},
 		},
 		{
-			name:       "label present, blocked-path hit",
-			policy:     blockedPathPolicy,
-			pr:         parityPR(),
-			files:      blockedFiles,
-			wantState:  "blocked",
-			wantReason: "blocked path: .github/**",
+			name:        "label present, blocked-path hit",
+			policy:      blockedPathPolicy,
+			pr:          parityPR(),
+			files:       blockedFiles,
+			wantState:   "blocked",
+			wantReason:  "blocked path: .github/**",
+			wantReasons: []string{"blocked path: .github/**"},
 		},
 		{
-			name:       "label present, block label",
-			policy:     blockLabelPolicy,
-			pr:         parityPR(func(p *PullInfo) { p.Labels = []string{"NEEDS-HUMAN", boardAutomergeLabel} }),
-			files:      cleanFiles,
-			wantState:  "blocked",
-			wantReason: "block label: needs-human",
+			name:        "label present, block label",
+			policy:      blockLabelPolicy,
+			pr:          parityPR(func(p *PullInfo) { p.Labels = []string{"NEEDS-HUMAN", boardAutomergeLabel} }),
+			files:       cleanFiles,
+			wantState:   "blocked",
+			wantReason:  "block label: needs-human",
+			wantReasons: []string{"block label: needs-human"},
 		},
 		{
 			// The fast-path inputs: an open, mergeable, non-draft PR with
@@ -142,6 +155,10 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			pr:        parityPR(func(p *PullInfo) { p.Merged = true; p.State = "closed" }),
 			files:     cleanFiles,
 			wantState: "",
+			// The opt-in-labeled merge under a present policy has a
+			// determinable outcome, so publishPREvent stamps the outcome
+			// (not the pre-merge prediction) on the payload.
+			wantPayload: "eligible",
 		},
 		{
 			// File list never cached (a pr_opened straight off a webhook
@@ -159,8 +176,8 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			// Slack path: publishPREvent stamps the payload verdict.
-			_, w, _ := newLifecycleEnv(t)
+			// The Slack path: publishPREvent stamps the payload verdict.
+			srv, w, _ := newLifecycleEnv(t)
 			seedVerdictCache(w, tc.policy, tc.files, tc.pr)
 			if tc.reviews != nil {
 				w.mu.Lock()
@@ -177,6 +194,33 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			}
 			if got := v.primary(); got != tc.wantReason {
 				t.Fatalf("hub primary reason = %q, want %q", got, tc.wantReason)
+			}
+			if got := v.Reasons; !equalStringSlices(got, tc.wantReasons) {
+				t.Fatalf("hub gate trail = %v, want %v", got, tc.wantReasons)
+			}
+
+			// The published payload carries the same trail the badge exposes
+			// (issue #988): blocked stamps AutomergeReasons verbatim; unknown
+			// stays empty so the notifier renders the neutral "verdict
+			// pending" statement rather than a verdict it cannot make.
+			w.publishPREvent("pr_opened", PRLifecycleEvent{Repo: "o/r", PRNumber: 52})
+			pubs := listLifecycleEvents(t, srv, "pr_opened")
+			if len(pubs) != 1 {
+				t.Fatalf("pr_opened events = %d, want 1", len(pubs))
+			}
+			p := decodeLifecycleEvent(t, pubs[0])
+			wantPayloadState := tc.wantPayload
+			if wantPayloadState == "" {
+				wantPayloadState = tc.wantState
+			}
+			if got := p.Automerge; got != wantPayloadState {
+				t.Fatalf("payload automerge = %q, want %q (empty on unknown)", got, wantPayloadState)
+			}
+			if got := p.AutomergeReason; got != tc.wantReason {
+				t.Fatalf("payload automerge_reason = %q, want %q", got, tc.wantReason)
+			}
+			if got := p.AutomergeReasons; !equalStringSlices(got, tc.wantReasons) {
+				t.Fatalf("payload automerge_reasons = %v, want %v", got, tc.wantReasons)
 			}
 			wantFast := tc.wantFastPath
 			if wantFast == "policy" && v.Verdict == "eligible" {
@@ -219,6 +263,11 @@ func TestVerdictBoardSlackParity(t *testing.T) {
 			}
 			if got := firstString(cards[0].Policy.AutomergeReasons); got != tc.wantReason {
 				t.Fatalf("Policy.AutomergeReasons[0] = %q, want %q", got, tc.wantReason)
+			}
+			// Board-parity trail (issue #988): the badge's full ordered gate
+			// trail must equal the Slack payload's trail, not just the lead.
+			if got := cards[0].Policy.AutomergeReasons; !equalStringSlices(got, tc.wantReasons) {
+				t.Fatalf("Policy.AutomergeReasons = %v, want %v", got, tc.wantReasons)
 			}
 			if got := cards[0].Policy.AutomergeFastPath; got != tc.wantFastPath {
 				t.Fatalf("Policy.AutomergeFastPath = %q, want %q", got, tc.wantFastPath)
@@ -586,6 +635,20 @@ func firstString(xs []string) string {
 		return ""
 	}
 	return xs[0]
+}
+
+// equalStringSlices reports whether xs and ys hold the same strings in the
+// same order (nil and empty compare equal).
+func equalStringSlices(xs, ys []string) bool {
+	if len(xs) != len(ys) {
+		return false
+	}
+	for i := range xs {
+		if xs[i] != ys[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestVerdictRequireAgentAuditAdvisory pins the issue #976 determination:
