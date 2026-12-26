@@ -13105,6 +13105,72 @@ test("metrics cost trend chart draws exactly one x-tick when all sessions share 
   assert.equal(spanTicks[4].getAttribute("text-anchor"), "end", "rightmost tick end-anchored against edge clipping");
 });
 
+// ── issue #996: session time prefers ended_at/started_at over updated_at ──
+
+test("metrics cost trend plots backfilled sessions at ended_at, not the backfill updated_at (issue #996)", async () => {
+  // Hub-side backfill/archival touches stamp updated_at with the backfill
+  // date (2026-12-20); the chart must plot both a/repo sessions at their
+  // ended_at run times, not cluster them on the backfill date. b/repo
+  // carries no started_at/ended_at, so it keeps exercising the updated_at
+  // fallback path and still plots.
+  const backfill = "2026-12-20T00:00:00Z";
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: [
+      { session_id: "b1", session_name: "b1", session_kind: "interactive", repo: "a/repo", status: "closed", started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T02:00:00Z", updated_at: backfill, tokens: { input: 1000000, output: 0 } },
+      { session_id: "b2", session_name: "b2", session_kind: "interactive", repo: "a/repo", status: "closed", started_at: "2025-01-03T00:00:00Z", ended_at: "2025-01-03T02:00:00Z", updated_at: backfill, tokens: { input: 2000000, output: 0 } },
+      { session_id: "b3", session_name: "b3", session_kind: "interactive", repo: "b/repo", status: "closed", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 3000000, output: 0 } },
+    ],
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "cost trend chart" });
+  const chart = findChildrenByClass(env.element("#metrics"), "metrics-cost-chart")[0];
+  // The backfilled a/repo sessions plot once each at ended_at: exactly one
+  // 2-point polyline (if updated_at won, they would sit at 2026-12-20 and
+  // stretch the x axis onto the backfill date).
+  const aLine = findChildrenByClass(chart, "metrics-cost-line").find((l) => l.getAttribute("points").trim().split(/\s+/).length === 2);
+  assert.ok(aLine, "a/repo's 2-point cumulative line present at the ended_at run times");
+  // No x tick carries the backfill date, and the span runs Jan 1 → Jan 3.
+  const dateTicks = findChildrenByClass(chart, "metrics-cost-tick").filter((n) => /^\d{4}-\d{2}-\d{2}$/.test(n.textContent || "")).map((n) => n.textContent);
+  assert.ok(!dateTicks.includes("2026-12-20"), `no tick on the backfill date, got: ${JSON.stringify(dateTicks)}`);
+  assert.equal(dateTicks[0], "2025-01-01", `x span starts at the first ended_at, got: ${JSON.stringify(dateTicks)}`);
+  assert.equal(dateTicks[dateTicks.length - 1], "2025-01-03", `x span ends at the last ended_at, got: ${JSON.stringify(dateTicks)}`);
+  // Fallback: the session with neither started_at nor ended_at still plots
+  // at its updated_at (single-point b/repo series + legend entry).
+  const legend = textTree(findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0]);
+  assert.ok(legend.includes("b/repo"), `updated_at fallback session still plotted, got: ${legend}`);
+  assert.equal(findChildrenByClass(chart, "metrics-cost-dot").length, 1, "single-point fallback series keeps its dot");
+});
+
+test("metrics window filters on ended_at/started_at so backfilled old sessions stay out of recent windows (issue #996)", async () => {
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: [
+      // Old closed session whose updated_at was stamped by a recent hub
+      // backfill: must stay out of the 24h window (its run time is 30d ago).
+      { session_id: "wold", session_name: "wold", session_kind: "interactive", repo: "a/repo", status: "closed", started_at: iso(now - 30 * 86400000), ended_at: iso(now - 30 * 86400000 + 3600000), updated_at: iso(now), tokens: { input: 1000000, output: 0 } },
+      // Actively running session (no ended_at): plots at started_at, in-window.
+      { session_id: "wact", session_name: "wact", session_kind: "interactive", repo: "a/repo", status: "active", started_at: iso(now - 3600000), updated_at: iso(now), tokens: { input: 100000, output: 0 } },
+    ],
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => textTree(env.element("#metrics")).includes("metrics — 2 of 2 sessions"), { what: "metrics rendered" });
+  // 24h window: the backfill-touched old session drops out, the active one stays.
+  const winSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  winSel.value = "24h";
+  winSel._fire("change", { target: winSel });
+  await waitFor(() => textTree(env.element("#metrics")).includes("metrics — 1 of 2 sessions"), { what: "window re-render" });
+  // Widening back to All restores both: the exclusion is the run-time filter,
+  // not the session disappearing.
+  winSel.value = "all";
+  winSel._fire("change", { target: winSel });
+  await waitFor(() => textTree(env.element("#metrics")).includes("metrics — 2 of 2 sessions"), { what: "window reset" });
+});
+
 test("metrics cost trend chart fails closed without rates or costable sessions (issue #981)", async () => {
   // Rates unavailable (default cost-rates stub returns a null table): no chart.
   const noRates = await bootApp({
