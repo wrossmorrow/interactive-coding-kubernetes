@@ -388,6 +388,22 @@ function metricsCostFocusSnapshot() {
   return null;
 }
 
+// metricsCostPanelFocused gates the panel-unmount sites (the
+// zero-sessions branch of renderMetrics and renderMetricsError): focus must
+// be moved onto the view-level Window select BEFORE the persistent panel
+// detaches, or document.activeElement resets to <body> with the subtree.
+// This is a subtree check (the panel contains document.activeElement), not
+// an enumeration of focusable controls: it covers the focusable panel
+// heading (metricsCostTableExitFocus's fallback anchor, which
+// metricsCostFocusSnapshot does not recognize) and any control the panel
+// gains in the future in one shot.
+function metricsCostPanelFocused() {
+  if (typeof document === "undefined" || !metricsCostPanelEl) return false;
+  const a = document.activeElement;
+  if (!a || typeof metricsCostPanelEl.contains !== "function") return false;
+  return metricsCostPanelEl.contains(a);
+}
+
 // metricsCostTableExitFocus is the fallback for a repaint that transitions
 // the panel OUT of the table state — no rates, no costable cards, or zero
 // rows under the current filters: the controls metricsCostFocusSnapshot
@@ -901,9 +917,12 @@ function renderMetrics() {
   // empty-state contract (no .metrics-panel nodes) by unmounting anyway, so
   // anchor focus onto the persistent view-level Window select first — even
   // an empty-sessions transition never strands focus (renderMetricsError
-  // applies the same anchor before it clears the panels region).
+  // applies the same anchor before it clears the panels region). The gate is
+  // a subtree check (metricsCostPanelFocused), so focus parked on the
+  // heading fallback anchor — invisible to metricsCostFocusSnapshot — is
+  // covered too.
   if (!keptCost && metricsCostPanelEl && panelKids.includes(metricsCostPanelEl)
-      && metricsCostFocusSnapshot() && metricsWinSel && typeof metricsWinSel.focus === "function") {
+      && metricsCostPanelFocused() && metricsWinSel && typeof metricsWinSel.focus === "function") {
     metricsWinSel.focus();
   }
   for (const c of panelKids) {
@@ -938,9 +957,11 @@ function renderMetricsError(e) {
   if (!metricsPanelsEl) mountMetricsChrome(box);
   // The error state unmounts the persistent cost panel like the
   // zero-sessions state (issue #985), so anchor focus onto the persistent
-  // view-level Window select first when focus sits inside the panel — a
-  // transient fetch failure must not strand activeElement on <body>.
-  if (metricsCostPanelEl && metricsCostFocusSnapshot()
+  // view-level Window select first when focus sits anywhere in the panel's
+  // subtree (metricsCostPanelFocused — covers the heading fallback anchor
+  // metricsCostFocusSnapshot misses) — a transient fetch failure must not
+  // strand activeElement on <body>.
+  if (metricsCostPanelEl && metricsCostPanelFocused()
       && metricsWinSel && typeof metricsWinSel.focus === "function") {
     metricsWinSel.focus();
   }

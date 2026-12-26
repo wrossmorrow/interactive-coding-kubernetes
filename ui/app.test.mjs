@@ -199,6 +199,18 @@ class FakeElement {
     }
     return null;
   }
+  // Real-DOM fidelity (issue #987 review): contains(node) walks self +
+  // ancestors so the metrics cost panel's subtree focus gate at the
+  // panel-unmount sites (renderMetrics zero-sessions / renderMetricsError)
+  // behaves as in the browser.
+  contains(other) {
+    let n = other;
+    while (n instanceof FakeElement) {
+      if (n === this) return true;
+      n = n.parentNode;
+    }
+    return false;
+  }
   querySelector() { return null; }
   querySelectorAll() { return []; }
   set innerHTML(_v) {}
@@ -12670,6 +12682,61 @@ test("metrics cost panel anchors focus on the Window select when renderMetricsEr
   vm.runInContext("renderMetricsError(new Error('boom2'));", env.context);
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted again");
   assert.equal(env.document.activeElement, costSelect(env, "metrics-filter-window"), "focused sort header also anchors on the Window select");
+});
+
+test("metrics cost panel anchors focus on the Window select when the heading holds it across an unmount (issue #987 review)", async () => {
+  // The panel heading is metricsCostTableExitFocus's focusable fallback
+  // anchor, but metricsCostFocusSnapshot does not recognize it (no data-col,
+  // no pager class, not a Repo/Model select). The unmount anchor gates must
+  // therefore be a subtree check (metricsCostPanelFocused), so focus parked
+  // on the heading still lands on the view-level Window select instead of
+  // stranding on <body> when a repaint unmounts the panel.
+  const cards = [];
+  for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const sessions = metricsFixtureSessions();
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: sessions,
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+  const costTitle = () => findChildrenByClass(env.element("#metrics"), "metrics-panel-title").find((h) => h.textContent === "Estimated cost") || null;
+
+  // Park focus on the heading via the rates-unavailable teardown (a focused
+  // sort <th> exits onto the heading when the bar hides with the table).
+  const th = costSortHeader(env, "total");
+  th.focus();
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  const title = costTitle();
+  assert.ok(title, "cost panel heading exists");
+  assert.equal(env.document.activeElement, title, "heading holds focus after the rates teardown");
+
+  // (a) Zero-sessions repaint unmounts the panel while the heading holds
+  // focus: the Window-select anchor must fire (subtree gate recognizes the
+  // heading), not strand focus on <body>.
+  vm.runInContext("lastMetricsSessions = []; renderMetrics();", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted with zero sessions");
+  let winSel = costSelect(env, "metrics-filter-window");
+  assert.ok(winSel, "view-level Window select still mounted");
+  assert.equal(env.document.activeElement, winSel, "heading-focused -> Window select, not stranded on <body> (zero-sessions unmount)");
+
+  // (b) renderMetricsError twin: restore state, park focus on the heading
+  // again, then a fetch failure must anchor on the Window select.
+  vm.runInContext(
+    `lastMetricsSessions = ${JSON.stringify(sessions)}; costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`,
+    env.context,
+  );
+  const th2 = costSortHeader(env, "total");
+  th2.focus();
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  const title2 = costTitle();
+  assert.ok(title2, "cost panel heading exists after the restore");
+  assert.equal(env.document.activeElement, title2, "heading holds focus again after the rates teardown");
+  vm.runInContext("renderMetricsError(new Error('boom3'));", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted by the error state");
+  winSel = costSelect(env, "metrics-filter-window");
+  assert.equal(env.document.activeElement, winSel, "heading-focused -> Window select, not stranded on <body> (error unmount)");
 });
 
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
