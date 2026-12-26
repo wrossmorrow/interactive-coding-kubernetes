@@ -12605,6 +12605,73 @@ test("metrics cost panel anchors focus in-panel when a repaint leaves the table 
   assert.equal(env.document.activeElement, winSel, "focus anchors on the Window select after the panel unmounts, not stranded on <body>");
 });
 
+test("metrics cost pager focus anchors in-panel when a shrink clamps both pager buttons disabled (issue #987 review)", async () => {
+  // A repaint that shrinks the costable-row set from >1 page to <=25 rows
+  // clamps page to 0, so the rebuilt pager has BOTH Prev and Next disabled.
+  // The enabled-sibling fallback has nothing to land on then: focus must
+  // anchor via metricsCostTableExitFocus (persistent Repo select, bar
+  // visible) instead of stranding on <body>.
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Mid-page with Next enabled, focus parked on Next; then the row set
+  // shrinks to a single page of 10 rows and repaints.
+  vm.runInContext("metricsCostState.page = 1; renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "26–50 of 60", "paged to page 2 where Next is enabled");
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before the shrinking repaint");
+  vm.runInContext("lastMetricsBoard.cards = lastMetricsBoard.cards.slice(0, 10); renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "1–10 of 10", "row set shrank to a single page");
+  assert.equal(vm.runInContext("metricsCostState.page", env.context), 0, "page clamped to 0");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0].disabled, true, "Prev disabled on the clamped page");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0].disabled, true, "Next disabled on the clamped page");
+  assert.equal(env.document.activeElement, costSelect(env, "metrics-cost-repo"), "focus anchors on the Repo select, not stranded on <body>");
+});
+
+test("metrics cost panel anchors focus on the Window select when renderMetricsError unmounts it (issue #987 review)", async () => {
+  // The fetch-error state unmounts the persistent cost panel like the
+  // zero-sessions state: renderMetricsError clears the panels region, so
+  // focus parked on a cost-panel control must anchor on the persistent
+  // view-level Window select instead of stranding on <body>.
+  const cards = [];
+  for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Focused panel-local select when a fetch error lands.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.focus();
+  assert.equal(env.document.activeElement, repoSel, "Repo select focused before the error repaint");
+  vm.runInContext("renderMetricsError(new Error('boom'));", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted by the error state");
+  assert.ok(textTree(env.element("#metrics")).includes("metrics failed: boom"), "error line rendered in the panels region");
+  const winSel = costSelect(env, "metrics-filter-window");
+  assert.ok(winSel, "view-level Window select still mounted");
+  assert.equal(env.document.activeElement, winSel, "focus anchors on the Window select after the error unmount, not stranded on <body>");
+
+  // Same anchor when focus sits on a sort <th>.
+  vm.runInContext("renderMetrics();", env.context);
+  const th = costSortHeader(env, "total");
+  th.focus();
+  assert.equal(env.document.activeElement, th, "sort header focused before the error repaint");
+  vm.runInContext("renderMetricsError(new Error('boom2'));", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted again");
+  assert.equal(env.document.activeElement, costSelect(env, "metrics-filter-window"), "focused sort header also anchors on the Window select");
+});
+
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
   const cards = [];
   for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));

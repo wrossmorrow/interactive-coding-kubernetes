@@ -332,7 +332,10 @@ function metricsCostSortHeaderFocus(col) {
 // otherwise be stranded on <body>. A disabled rebuilt counterpart cannot
 // take focus in a real browser (a focused disabled button strands focus on
 // <body>), so fall back to the enabled sibling — paging forward on the last
-// page lands focus on Prev, and vice versa.
+// page lands focus on Prev, and vice versa. When BOTH are disabled (a
+// repaint shrank the row set from >1 page to <=25 rows, clamping page to 0),
+// metricsCostTableExitFocus anchors onto the persistent Repo select (bar
+// visible) or the panel heading instead of stranding focus on <body>.
 function metricsCostPagerFocus(which) {
   if (!metricsCostPanelEl) return;
   const prevCls = "metrics-cost-prev";
@@ -349,7 +352,11 @@ function metricsCostPagerFocus(which) {
   }
   const other = which === "prev" ? btns.next : btns.prev;
   const target = btns[which] && !btns[which].disabled ? btns[which] : other;
-  if (target && !target.disabled) target.focus();
+  if (target && !target.disabled) {
+    target.focus();
+    return;
+  }
+  metricsCostTableExitFocus();
 }
 
 // metricsCostFocusSnapshot records what (if anything) currently holds focus
@@ -893,7 +900,8 @@ function renderMetrics() {
   // <body> along with the subtree. The zero-sessions/error states keep the
   // empty-state contract (no .metrics-panel nodes) by unmounting anyway, so
   // anchor focus onto the persistent view-level Window select first — even
-  // an empty-sessions transition never strands focus.
+  // an empty-sessions transition never strands focus (renderMetricsError
+  // applies the same anchor before it clears the panels region).
   if (!keptCost && metricsCostPanelEl && panelKids.includes(metricsCostPanelEl)
       && metricsCostFocusSnapshot() && metricsWinSel && typeof metricsWinSel.focus === "function") {
     metricsWinSel.focus();
@@ -928,6 +936,14 @@ function renderMetrics() {
 function renderMetricsError(e) {
   const box = $("#metrics");
   if (!metricsPanelsEl) mountMetricsChrome(box);
+  // The error state unmounts the persistent cost panel like the
+  // zero-sessions state (issue #985), so anchor focus onto the persistent
+  // view-level Window select first when focus sits inside the panel — a
+  // transient fetch failure must not strand activeElement on <body>.
+  if (metricsCostPanelEl && metricsCostFocusSnapshot()
+      && metricsWinSel && typeof metricsWinSel.focus === "function") {
+    metricsWinSel.focus();
+  }
   metricsPanelsEl.textContent = "";
   metricsPanelsEl.append(el("div", "board-error", `metrics failed: ${e.message}`));
 }
