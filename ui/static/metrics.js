@@ -330,13 +330,15 @@ function renderMetricsCostTrend(sessions, rates) {
     const v = (maxY * i) / 4;
     svg.append(svgNode("text", { x: padL - 6, y: y(v) + 3, "text-anchor": "end", class: "metrics-cost-tick" }, fmtCost(v)));
   }
-  // x ticks: up to 5 date labels across the time span (one tick when all
-  // costable sessions share a timestamp).
+  // x ticks: up to 5 date labels across the time span (exactly one centered
+  // tick when all costable sessions share a timestamp). The rightmost tick
+  // anchors at its end so the trailing date cannot clip the viewBox edge.
   const span = maxT - minT;
-  const nTicks = span > 0 ? 4 : 1;
+  const nTicks = span > 0 ? 4 : 0;
   for (let i = 0; i <= nTicks && i < 5; i++) {
     const t = span > 0 ? minT + (span * i) / nTicks : minT;
-    svg.append(svgNode("text", { x: x(t), y: H - padB + 14, "text-anchor": "middle", class: "metrics-cost-tick" }, new Date(t).toISOString().slice(0, 10)));
+    const last = span > 0 && i === nTicks;
+    svg.append(svgNode("text", { x: x(t), y: H - padB + 14, "text-anchor": last ? "end" : "middle", class: "metrics-cost-tick" }, new Date(t).toISOString().slice(0, 10)));
   }
   // One polyline + dot markers per repo; dots keep single-point series visible.
   for (let i = 0; i < series.length; i++) {

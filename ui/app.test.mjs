@@ -12460,6 +12460,41 @@ test("metrics cost trend chart respects the Window/Repo filters (issue #981)", a
   assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length, 0, "chart absent when the window drops every costable session");
 });
 
+test("metrics cost trend chart draws exactly one x-tick when all sessions share a timestamp (issue #984)", async () => {
+  // Degenerate span: both costable sessions at the same instant → the x
+  // axis must draw exactly one date tick (centered), not overlapping twins.
+  const same = "2025-01-02T00:00:00Z";
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: [
+      { session_id: "d1", session_name: "d1", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: same, tokens: { input: 1000000, output: 0 } },
+      { session_id: "d2", session_name: "d2", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: same, tokens: { input: 2000000, output: 0 } },
+    ],
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "cost trend chart" });
+  const chart = findChildrenByClass(env.element("#metrics"), "metrics-cost-chart")[0];
+  const dateTicks = findChildrenByClass(chart, "metrics-cost-tick").filter((n) => /^\d{4}-\d{2}-\d{2}$/.test(n.textContent || ""));
+  assert.equal(dateTicks.length, 1, `exactly one date tick for a degenerate span, got ${dateTicks.length}`);
+  assert.equal(dateTicks[0].textContent, "2025-01-02", "the lone tick labels the shared timestamp");
+  assert.equal(dateTicks[0].getAttribute("text-anchor"), "middle", "single span === 0 tick stays centered");
+
+  // Multi-day span: the rightmost tick anchors at its end so the trailing
+  // date label cannot clip the 640-wide viewBox.
+  const spanned = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsTrendSessions(),
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(spanned.element("#metrics"), "metrics-cost-chart").length === 1, { what: "multi-day cost trend chart" });
+  const spanChart = findChildrenByClass(spanned.element("#metrics"), "metrics-cost-chart")[0];
+  const spanTicks = findChildrenByClass(spanChart, "metrics-cost-tick").filter((n) => /^\d{4}-\d{2}-\d{2}$/.test(n.textContent || ""));
+  assert.equal(spanTicks.length, 5, `five date ticks across the span, got ${spanTicks.length}`);
+  assert.equal(spanTicks[4].getAttribute("text-anchor"), "end", "rightmost tick end-anchored against edge clipping");
+});
+
 test("metrics cost trend chart fails closed without rates or costable sessions (issue #981)", async () => {
   // Rates unavailable (default cost-rates stub returns a null table): no chart.
   const noRates = await bootApp({
