@@ -12390,6 +12390,95 @@ test("metrics cost table clamps the page when rows shrink on a hub-event refresh
   assert.equal(vm.runInContext("metricsCostState.sort", env.context), "total", "sort state survived the repaint");
 });
 
+// ── issue #985: keyboard/ARIA sort headers + repaint-stable filter selects
+
+test("metrics cost table sort headers activate via Enter/Space and expose aria-sort (issue #985)", async () => {
+  // Same fixture as the #980 sort test: #101 $3 (01-01), #202 $12.30 (01-03),
+  // #303 $0.10 compute bill (01-02).
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard([
+      metricsCostCard(101, { tokens: { input: 1000000, output: 0 }, updatedAt: "2025-01-01T00:00:00Z" }),
+      metricsCostCard(202, { tokens: { input: 4100000, output: 0 }, updatedAt: "2025-01-03T00:00:00Z" }),
+      metricsCostCard(303, {
+        tokens: {},
+        updatedAt: "2025-01-02T00:00:00Z",
+        sessionExtra: { active_sec: 3600, pod_requests: { cpu_millis: 1000, mem_bytes: 0, ephemeral_bytes: 0 } },
+      }),
+    ]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Sortable headers are focusable (tabindex=0) and expose aria-sort.
+  for (const col of ["llm", "compute", "total", "date"]) {
+    assert.equal(costSortHeader(env, col).tabIndex, 0, `${col} header is focusable`);
+  }
+  assert.equal(costSortHeader(env, "total").getAttribute("aria-sort"), "descending", "default Total desc is aria-marked");
+  assert.equal(costSortHeader(env, "llm").getAttribute("aria-sort"), "none", "inactive sortable headers are aria-sort none");
+
+  // Enter on an inactive column sorts by it descending (same as click).
+  costSortHeader(env, "compute")._fire("keydown", { key: "Enter", preventDefault() {} });
+  assert.deepEqual(costTableRows(env), ["owner/repo#303", "owner/repo#101", "owner/repo#202"], "Enter sorts Compute $ desc");
+  assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "descending", "activated column is aria-sort descending");
+
+  // Space on the active column flips direction to ascending, suppressing
+  // the browser's default page-scroll.
+  let prevented = false;
+  costSortHeader(env, "compute")._fire("keydown", { key: " ", preventDefault() { prevented = true; } });
+  assert.ok(prevented, "Space keydown preventDefaults (no page scroll)");
+  assert.deepEqual(costTableRows(env), ["owner/repo#101", "owner/repo#202", "owner/repo#303"], "Space flips Compute $ to ascending");
+  assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "ascending", "flipped column is aria-sort ascending");
+
+  // Non-activation keys leave the sort untouched.
+  costSortHeader(env, "compute")._fire("keydown", { key: "a", preventDefault() {} });
+  assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "ascending", "unrelated key is inert");
+});
+
+test("metrics cost table filter selects survive repaints with the same DOM node (issue #985)", async () => {
+  // #101 (owner/repo, $3) and #202 (other/repo, $12.30) → two repo options.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard([
+      metricsCostCard(101),
+      metricsCostCard(202, { repo: "other/repo" }),
+    ]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  const modelSel = costSelect(env, "metrics-cost-model");
+  assert.ok(repoSel && modelSel, "panel-local repo/model selects exist");
+  const repoOptions = repoSel.children.filter((c) => c instanceof FakeElement);
+  assert.equal(repoOptions.length, 3, "All repos + two repo options");
+
+  // A filter repaint (change event) re-attaches the SAME select DOM nodes
+  // (issue #338/#271 chrome pattern) instead of rebuilding them.
+  repoSel.value = "owner/repo";
+  repoSel._fire("change", { target: repoSel });
+  const repoSel2 = costSelect(env, "metrics-cost-repo");
+  const modelSel2 = costSelect(env, "metrics-cost-model");
+  assert.equal(repoSel2, repoSel, "repo select node survives the filter repaint");
+  assert.equal(modelSel2, modelSel, "model select node survives the filter repaint");
+  assert.equal(repoSel2.value, "owner/repo", "selection syncs after repaint");
+  assert.ok(repoSel2.isConnected, "re-attached select is connected");
+  assert.deepEqual(repoSel2.children, repoOptions, "option list is not rebuilt when the value set is unchanged");
+
+  // A hub-event-style debounced refresh also preserves the select node and
+  // the selection (the pre-#985 repaint tore the dropdown down mid-interaction).
+  const before = countSessionsGets(env);
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:10Z" });
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+  const repoSel3 = costSelect(env, "metrics-cost-repo");
+  assert.equal(repoSel3, repoSel, "repo select node survives the hub-event repaint");
+  assert.equal(repoSel3.value, "owner/repo", "selection survives the hub-event repaint");
+  assert.deepEqual(costTableRows(env), ["owner/repo#101"], "filter still applies after the repaint");
+});
+
 // ── issue #981: per-repo cost trend line chart ───────────────
 
 // Fixed-timestamp trend sessions (all costable at metricsCostRates' default

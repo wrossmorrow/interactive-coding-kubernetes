@@ -244,6 +244,31 @@ const METRICS_COST_PAGE_SIZE = 25;
 const METRICS_COST_SORTS = new Set(["llm", "compute", "total", "date"]);
 let metricsCostState = { sort: "total", dir: -1, repo: "all", model: "all", page: 0 };
 
+// Persistent panel-local filter selects (issue #985, issue #338/#271 chrome
+// pattern applied to the cost table): the Repo/Model select DOM is mounted
+// once and re-attached on repaint, with the option list rebuilt only when
+// the distinct value set changes — so an open dropdown and focus survive the
+// debounced ~3s hub-event repaints instead of being torn down mid-interaction.
+let metricsCostRepoSel = null;
+let metricsCostModelSel = null;
+const metricsCostOptionKeys = { repo: null, model: null };
+
+// syncCostFilterOptions rebuilds a select's options only when the distinct
+// (value, label) list changes (mirrors syncMetricsRepoOptions, issue #271);
+// the select DOM node itself always survives. The caller syncs the value
+// from metricsCostState afterwards.
+function syncCostFilterOptions(sel, options, keyName) {
+  const key = options.map(([value, label]) => `${value}\u0000${label}`).join("\u0001");
+  if (metricsCostOptionKeys[keyName] === key) return;
+  metricsCostOptionKeys[keyName] = key;
+  sel.textContent = "";
+  for (const [value, label] of options) {
+    const o = el("option", null, label);
+    o.value = value;
+    sel.append(o);
+  }
+}
+
 // Card date for the sortable Date column: newest session time (over
 // card.sessions), falling back to issue.updated_at then pr.merged_at; 0
 // (rendered "—") when the card carries none.
@@ -460,35 +485,37 @@ function renderMetricsCostPanel(sessions, board) {
   const start = metricsCostState.page * METRICS_COST_PAGE_SIZE;
   const pageRows = rows.slice(start, start + METRICS_COST_PAGE_SIZE);
 
-  // Panel-local Repo/Model selects. The selects are repainted each time (the
-  // panel region is rebuilt); the selected values and page live in
-  // metricsCostState and survive the repaint.
+  // Panel-local Repo/Model selects. Repaint-stable (issue #985, issue #338
+  // pattern): the select DOM is mounted once and re-attached each repaint;
+  // the option list is rebuilt only when the distinct value set changes
+  // (syncCostFilterOptions), so an open dropdown and focus survive the
+  // ~3s hub-event repaints. Selected values and the page live in
+  // metricsCostState and survive regardless.
   const bar = el("div", "board-filters");
-  const addOpt = (sel, value, label) => { const o = el("option", null, label); o.value = value; sel.append(o); };
+  if (!metricsCostRepoSel) {
+    metricsCostRepoSel = el("select", "board-filter-repo metrics-cost-repo");
+    metricsCostRepoSel.addEventListener("change", () => {
+      metricsCostState.repo = metricsCostRepoSel.value;
+      metricsCostState.page = 0;
+      renderMetrics();
+    });
+  }
+  syncCostFilterOptions(metricsCostRepoSel, [["all", "All repos"], ...repos.map((r) => [r, r || "(no repo)"])], "repo");
+  metricsCostRepoSel.value = metricsCostState.repo;
   const repoWrap = el("label", "board-filter-item");
-  repoWrap.append(el("span", "board-filter-label", "Repo"));
-  const repoSel = el("select", "board-filter-repo metrics-cost-repo");
-  addOpt(repoSel, "all", "All repos");
-  for (const r of repos) addOpt(repoSel, r, r || "(no repo)");
-  repoSel.value = metricsCostState.repo;
-  repoSel.addEventListener("change", () => {
-    metricsCostState.repo = repoSel.value;
-    metricsCostState.page = 0;
-    renderMetrics();
-  });
-  repoWrap.append(repoSel);
+  repoWrap.append(el("span", "board-filter-label", "Repo"), metricsCostRepoSel);
+  if (!metricsCostModelSel) {
+    metricsCostModelSel = el("select", "board-filter-repo metrics-cost-model");
+    metricsCostModelSel.addEventListener("change", () => {
+      metricsCostState.model = metricsCostModelSel.value;
+      metricsCostState.page = 0;
+      renderMetrics();
+    });
+  }
+  syncCostFilterOptions(metricsCostModelSel, [["all", "All models"], ...models.map((m) => [m, m])], "model");
+  metricsCostModelSel.value = metricsCostState.model;
   const modelWrap = el("label", "board-filter-item");
-  modelWrap.append(el("span", "board-filter-label", "Model"));
-  const modelSel = el("select", "board-filter-repo metrics-cost-model");
-  addOpt(modelSel, "all", "All models");
-  for (const m of models) addOpt(modelSel, m, m);
-  modelSel.value = metricsCostState.model;
-  modelSel.addEventListener("change", () => {
-    metricsCostState.model = modelSel.value;
-    metricsCostState.page = 0;
-    renderMetrics();
-  });
-  modelWrap.append(modelSel);
+  modelWrap.append(el("span", "board-filter-label", "Model"), metricsCostModelSel);
   bar.append(repoWrap, modelWrap);
   panel.append(bar);
 
@@ -497,8 +524,11 @@ function renderMetricsCostPanel(sessions, board) {
     return panel;
   }
 
-  // Sortable headers (issue #980): clicking a column sorts by it descending,
-  // clicking the active column again flips the direction; default Total desc.
+  // Sortable headers (issue #980; keyboard/ARIA semantics in issue #985):
+  // clicking a column sorts by it descending, clicking the active column
+  // again flips the direction; default Total desc. Headers are focusable
+  // (tabindex=0) and Enter/Space activate the same toggle, with aria-sort
+  // exposing the active column/direction to assistive tech.
   const table = el("table", "metrics-table metrics-cost-table");
   const hr = el("tr");
   for (const [label, col] of [["task/card", null], ["LLM $", "llm"], ["Compute $", "compute"], ["Total", "total"], ["Date", "date"]]) {
@@ -506,12 +536,23 @@ function renderMetricsCostPanel(sessions, board) {
     if (!col) { hr.append(th); continue; }
     th.className = "metrics-cost-sort";
     th.setAttribute("data-col", col);
+    th.tabIndex = 0;
+    th.setAttribute("aria-sort", metricsCostState.sort === col ? (metricsCostState.dir < 0 ? "descending" : "ascending") : "none");
     if (metricsCostState.sort === col) th.textContent = label + (metricsCostState.dir < 0 ? " ▾" : " ▴");
-    th.addEventListener("click", () => {
+    const toggleSort = () => {
       if (metricsCostState.sort === col) metricsCostState.dir = -metricsCostState.dir;
       else { metricsCostState.sort = col; metricsCostState.dir = -1; }
       metricsCostState.page = 0;
       renderMetrics();
+    };
+    th.addEventListener("click", toggleSort);
+    th.addEventListener("keydown", (e) => {
+      // Enter/Space mirror the click toggle; Space also scrolls the page in
+      // a real browser, so suppress the default.
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+        e.preventDefault();
+        toggleSort();
+      }
     });
     hr.append(th);
   }
