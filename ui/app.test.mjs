@@ -143,6 +143,24 @@ class FakeElement {
     this.parentNode = null;
     this._detached = true;
   }
+  // Real-DOM fidelity (issue #985): insertBefore(node, ref) moves node in
+  // before ref (appending when ref is null or not a child), mirroring the
+  // browser so the metrics panels rebuild can position rebuilt panels ahead
+  // of the persistent cost panel.
+  insertBefore(node, ref) {
+    if (node instanceof FakeElement) {
+      if (node.parentNode instanceof FakeElement) {
+        const old = node.parentNode.children.indexOf(node);
+        if (old >= 0) node.parentNode.children.splice(old, 1);
+      }
+      node.parentNode = this; node._detached = false;
+      const i = ref ? this.children.indexOf(ref) : -1;
+      if (ref && i >= 0) this.children.splice(i, 0, node);
+      else this.children.push(node);
+    } else {
+      this.children.push({ text: String(node) });
+    }
+  }
   replaceChildren(...nodes) {
     for (const c of this.children) if (c instanceof FakeElement) c._detached = true;
     this.children = [];
@@ -180,6 +198,18 @@ class FakeElement {
       n = n.parentNode;
     }
     return null;
+  }
+  // Real-DOM fidelity (issue #987 review): contains(node) walks self +
+  // ancestors so the metrics cost panel's subtree focus gate at the
+  // panel-unmount sites (renderMetrics zero-sessions / renderMetricsError)
+  // behaves as in the browser.
+  contains(other) {
+    let n = other;
+    while (n instanceof FakeElement) {
+      if (n === this) return true;
+      n = n.parentNode;
+    }
+    return false;
   }
   querySelector() { return null; }
   querySelectorAll() { return []; }
@@ -12362,6 +12392,353 @@ test("metrics cost table paginates at 25 rows with Prev/Next and a page indicato
   assert.equal(costIndicator(env), "1–25 of 30", "filter change reset to page 1");
 });
 
+test("metrics cost pager keeps keyboard focus across repaints (issue #985 review)", async () => {
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // The repaint rebuilds the pager DOM, replacing the focused <button> with
+  // a fresh node; the click handler must re-focus the rebuilt counterpart
+  // instead of stranding focus on <body> (metricsCostSortHeaderFocus /
+  // cardDetailFocusRestore pattern, issue #357).
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  // Mid-page activation keeps the rebuilt Next enabled: focus lands directly
+  // on it, not stranded on <body>.
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before activation");
+  next.click();
+  const nextMid = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.ok(nextMid && nextMid !== next, "the repaint rebuilt the pager buttons");
+  assert.equal(costIndicator(env), "26–50 of 60", "page advanced while focus was preserved");
+  assert.equal(env.document.activeElement, nextMid, "focus lands on the rebuilt Next, not stranded on <body>");
+
+  // Page 3 is the last page of 60 rows, so the rebuilt Next is disabled (a
+  // disabled button cannot take focus in a real browser): focus falls back
+  // to the enabled sibling (Prev) instead of stranding on <body>.
+  nextMid.click();
+  const next3 = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.equal(next3.disabled, true, "Next disabled on the last page");
+  const prevLast = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  assert.equal(env.document.activeElement, prevLast, "focus falls back to the enabled sibling instead of stranding on <body>");
+
+  // Activating the enabled Prev returns to page 2 (mid-page): the rebuilt
+  // Prev is enabled again, so focus restores directly onto it.
+  prevLast.focus();
+  assert.equal(env.document.activeElement, prevLast, "Prev focused before activation");
+  prevLast.click();
+  const prevBack = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  assert.equal(prevBack.disabled, false, "Prev enabled on the middle page");
+  assert.equal(costIndicator(env), "26–50 of 60", "paged back to page 2");
+  assert.equal(env.document.activeElement, prevBack, "focus restored to the rebuilt Prev after paging back");
+
+  // Mouse-style activation on an unfocused button does not steal focus.
+  env.document.activeElement = env.document.body;
+  findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0].click();
+  assert.equal(env.document.activeElement, env.document.body, "unfocused click activation leaves activeElement untouched");
+});
+
+test("metrics cost sort headers and pager keep focus across unrelated repaints (issue #985 review)", async () => {
+  // The per-gesture hadFocus capture only covers activation-driven repaints.
+  // An unrelated hub-event refresh (scheduleMetricsRefresh on board_updated /
+  // session_updated) rebuilds the thead and pager too, so focus parked on a
+  // sort <th> or Prev/Next must survive via the render-path snapshot
+  // (metricsCostFocusSnapshot), not just the click handlers.
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Focus parked on a pager button when an unrelated repaint lands: the
+  // rebuilt pager replaces the focused node, but focus must land on the
+  // rebuilt Next rather than stranding on <body>.
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before repaint");
+  vm.runInContext("renderMetrics();", env.context); // unrelated repaint, no click
+  const nextAfter = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.ok(nextAfter && nextAfter !== next, "the repaint rebuilt the pager buttons");
+  assert.equal(costIndicator(env), "1–25 of 60", "repaint did not page or mutate state");
+  assert.equal(env.document.activeElement, nextAfter, "focus restored to the rebuilt Next, not stranded on <body>");
+
+  // Focus parked on a sort <th> when an unrelated repaint lands.
+  const th = costSortHeader(env, "llm");
+  th.focus();
+  assert.equal(env.document.activeElement, th, "LLM $ header focused before repaint");
+  vm.runInContext("renderMetrics();", env.context);
+  const thAfter = costSortHeader(env, "llm");
+  assert.ok(thAfter && thAfter !== th, "the repaint rebuilt the thead");
+  assert.equal(env.document.activeElement, thAfter, "focus restored to the rebuilt LLM $ header");
+  assert.equal(vm.runInContext("metricsCostState.sort", env.context), "total", "repaint did not change the sort state");
+
+  // A repaint while focus sits outside the cost panel does not steal focus.
+  env.document.activeElement = env.document.body;
+  vm.runInContext("renderMetrics();", env.context);
+  assert.equal(env.document.activeElement, env.document.body, "repaint with external focus leaves activeElement untouched");
+});
+
+test("metrics cost repaint leaves a focused panel-local Repo/Model select alone on paged views (issue #987 review)", async () => {
+  // The {filter: true} snapshot (focus on the persistent Repo/Model select)
+  // must not fall through to the pager restore: metricsCostPagerFocus()
+  // would resolve the rebuilt Prev and yank focus off the select on every
+  // ~3s hub-event repaint. The select stays visible across repaints, so it
+  // simply keeps focus (issue #987 regression: page > 0 across >25 rows).
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  vm.runInContext("metricsCostState.page = 1; renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "26–50 of 60", "paged to a page > 0 where Prev is enabled");
+
+  // Repo select focused across an unrelated repaint: focus must stay on the
+  // (persistent, unbuilt-again) select, not snap to the rebuilt Prev.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.focus();
+  assert.equal(env.document.activeElement, repoSel, "Repo select focused before repaint");
+  vm.runInContext("renderMetrics();", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0].disabled, false, "Prev still enabled on page 2");
+  assert.equal(env.document.activeElement, repoSel, "focused Repo select survives the repaint, not yanked to Prev");
+
+  // Same for the Model select.
+  const modelSel = costSelect(env, "metrics-cost-model");
+  modelSel.focus();
+  assert.equal(env.document.activeElement, modelSel, "Model select focused before repaint");
+  vm.runInContext("renderMetrics();", env.context);
+  assert.equal(env.document.activeElement, modelSel, "focused Model select survives the repaint, not yanked to Prev");
+  assert.equal(costIndicator(env), "26–50 of 60", "repaint did not mutate pager state");
+});
+
+test("metrics cost panel anchors focus in-panel when a repaint leaves the table state (issue #987 review)", async () => {
+  // A repaint that transitions the panel OUT of the table state (no rates,
+  // no costable cards, or zero rows under the filters) tears down the very
+  // sort <th> / pager buttons metricsCostFocusSnapshot records, so the
+  // snapshot has no table counterpart to restore onto. Focus must anchor
+  // within the panel instead of stranding on <body>: the Repo select while
+  // the filter bar stays visible, the panel heading otherwise.
+  const cards = [
+    metricsCostCard(101, {
+      sessions: [
+        { session_id: "s_a1", session_name: "a1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 1000000, output: 0 }, model_config: { provider: "anthropic", modelId: "claude-x" } },
+        { session_id: "s_a2", session_name: "a2", session_kind: "interactive", status: "active", updated_at: "2025-01-02T01:00:00Z", tokens: { input: 2000000, output: 0 }, model_config: { provider: "openai", modelId: "gpt-y" } },
+      ],
+    }),
+    metricsCostCard(202, { repo: "other/repo", tokens: { input: 4100000, output: 0 }, model: { provider: "openai", modelId: "gpt-y" } }),
+  ];
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+  const costTitle = () => findChildrenByClass(env.element("#metrics"), "metrics-panel-title").find((h) => h.textContent === "Estimated cost") || null;
+
+  // (a) Zero rows under the filters: costable cards remain but repo
+  // other/repo + model claude-x matches none — the bar stays visible, so
+  // focus parked on a pager button lands on the persistent Repo select.
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before the filtering repaint");
+  vm.runInContext("metricsCostState.repo = 'other/repo'; metricsCostState.model = 'anthropic/claude-x'; renderMetrics();", env.context);
+  assert.equal(costTableOf(env), null, "table torn down when zero rows match the filters");
+  assert.ok(textTree(env.element("#metrics")).includes("No costable cards match the selected filters."), "empty-filter line rendered");
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), false, "filter bar stays visible");
+  assert.equal(env.document.activeElement, costSelect(env, "metrics-cost-repo"), "focus anchors on the Repo select, not stranded on <body>");
+
+  // (b) No costable cards: the bar hides with the table, so focus parked on
+  // a sort <th> lands on the panel heading (tabIndex=-1) instead.
+  vm.runInContext("metricsCostState.repo = 'all'; metricsCostState.model = 'all'; renderMetrics();", env.context);
+  const th = costSortHeader(env, "total");
+  th.focus();
+  assert.equal(env.document.activeElement, th, "Total header focused before the teardown repaint");
+  vm.runInContext("lastMetricsBoard.cards = []; renderMetrics();", env.context);
+  assert.equal(costTableOf(env), null, "table torn down with no costable cards");
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), true, "filter bar hidden with the table");
+  const title = costTitle();
+  assert.ok(title, "cost panel heading exists");
+  assert.equal(title.tabIndex, -1, "heading is focusable without entering the tab order");
+  assert.equal(env.document.activeElement, title, "focus falls back to the panel heading, not stranded on <body>");
+
+  // (c) Cost rates unavailable: same bar-hidden teardown, focus again
+  // anchors on the heading.
+  vm.runInContext(`lastMetricsBoard.cards = ${JSON.stringify(cards)}; renderMetrics();`, env.context);
+  const prev = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  prev.focus();
+  assert.equal(env.document.activeElement, prev, "Prev focused before the rates teardown repaint");
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  assert.equal(costTableOf(env), null, "table torn down when rates are unavailable");
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), true, "filter bar hidden with the table");
+  assert.equal(env.document.activeElement, costTitle(), "focus falls back to the heading when rates vanish");
+
+  // Restoring rates rebuilds the table; the heading anchor is inert and
+  // focus is simply not stolen while the table returns.
+  vm.runInContext(`costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`, env.context);
+  assert.ok(costTableOf(env), "table re-renders once rates are available");
+
+  // (d) Focused panel-local select when the bar hides with the table: a
+  // display:none'd focused <select> would strand focus on <body>, so the
+  // bar-hiding branches must recognize the {filter: true} snapshot and
+  // exit-focus onto the heading.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.focus();
+  assert.equal(env.document.activeElement, repoSel, "Repo select focused before the rates teardown repaint");
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), true, "filter bar hidden with the table");
+  assert.equal(env.document.activeElement, costTitle(), "focused Repo select -> focus falls back to the heading, not stranded on <body>");
+
+  // (e) Focused panel-local select when a zero-sessions repaint unmounts
+  // the panel: the empty-state contract (0 .metrics-panel nodes) stays,
+  // but focus anchors on the persistent view-level Window select instead
+  // of stranding on <body>.
+  vm.runInContext(`costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`, env.context);
+  const repoSel2 = costSelect(env, "metrics-cost-repo");
+  repoSel2.focus();
+  assert.equal(env.document.activeElement, repoSel2, "Repo select focused before the zero-sessions repaint");
+  vm.runInContext("lastMetricsSessions = []; renderMetrics();", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted with zero sessions");
+  const winSel = costSelect(env, "metrics-filter-window");
+  assert.ok(winSel, "view-level Window select still mounted");
+  assert.equal(env.document.activeElement, winSel, "focus anchors on the Window select after the panel unmounts, not stranded on <body>");
+});
+
+test("metrics cost pager focus anchors in-panel when a shrink clamps both pager buttons disabled (issue #987 review)", async () => {
+  // A repaint that shrinks the costable-row set from >1 page to <=25 rows
+  // clamps page to 0, so the rebuilt pager has BOTH Prev and Next disabled.
+  // The enabled-sibling fallback has nothing to land on then: focus must
+  // anchor via metricsCostTableExitFocus (persistent Repo select, bar
+  // visible) instead of stranding on <body>.
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Mid-page with Next enabled, focus parked on Next; then the row set
+  // shrinks to a single page of 10 rows and repaints.
+  vm.runInContext("metricsCostState.page = 1; renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "26–50 of 60", "paged to page 2 where Next is enabled");
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before the shrinking repaint");
+  vm.runInContext("lastMetricsBoard.cards = lastMetricsBoard.cards.slice(0, 10); renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "1–10 of 10", "row set shrank to a single page");
+  assert.equal(vm.runInContext("metricsCostState.page", env.context), 0, "page clamped to 0");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0].disabled, true, "Prev disabled on the clamped page");
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0].disabled, true, "Next disabled on the clamped page");
+  assert.equal(env.document.activeElement, costSelect(env, "metrics-cost-repo"), "focus anchors on the Repo select, not stranded on <body>");
+});
+
+test("metrics cost panel anchors focus on the Window select when renderMetricsError unmounts it (issue #987 review)", async () => {
+  // The fetch-error state unmounts the persistent cost panel like the
+  // zero-sessions state: renderMetricsError clears the panels region, so
+  // focus parked on a cost-panel control must anchor on the persistent
+  // view-level Window select instead of stranding on <body>.
+  const cards = [];
+  for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Focused panel-local select when a fetch error lands.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.focus();
+  assert.equal(env.document.activeElement, repoSel, "Repo select focused before the error repaint");
+  vm.runInContext("renderMetricsError(new Error('boom'));", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted by the error state");
+  assert.ok(textTree(env.element("#metrics")).includes("metrics failed: boom"), "error line rendered in the panels region");
+  const winSel = costSelect(env, "metrics-filter-window");
+  assert.ok(winSel, "view-level Window select still mounted");
+  assert.equal(env.document.activeElement, winSel, "focus anchors on the Window select after the error unmount, not stranded on <body>");
+
+  // Same anchor when focus sits on a sort <th>.
+  vm.runInContext("renderMetrics();", env.context);
+  const th = costSortHeader(env, "total");
+  th.focus();
+  assert.equal(env.document.activeElement, th, "sort header focused before the error repaint");
+  vm.runInContext("renderMetricsError(new Error('boom2'));", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted again");
+  assert.equal(env.document.activeElement, costSelect(env, "metrics-filter-window"), "focused sort header also anchors on the Window select");
+});
+
+test("metrics cost panel anchors focus on the Window select when the heading holds it across an unmount (issue #987 review)", async () => {
+  // The panel heading is metricsCostTableExitFocus's focusable fallback
+  // anchor, but metricsCostFocusSnapshot does not recognize it (no data-col,
+  // no pager class, not a Repo/Model select). The unmount anchor gates must
+  // therefore be a subtree check (metricsCostPanelFocused), so focus parked
+  // on the heading still lands on the view-level Window select instead of
+  // stranding on <body> when a repaint unmounts the panel.
+  const cards = [];
+  for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const sessions = metricsFixtureSessions();
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: sessions,
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+  const costTitle = () => findChildrenByClass(env.element("#metrics"), "metrics-panel-title").find((h) => h.textContent === "Estimated cost") || null;
+
+  // Park focus on the heading via the rates-unavailable teardown (a focused
+  // sort <th> exits onto the heading when the bar hides with the table).
+  const th = costSortHeader(env, "total");
+  th.focus();
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  const title = costTitle();
+  assert.ok(title, "cost panel heading exists");
+  assert.equal(env.document.activeElement, title, "heading holds focus after the rates teardown");
+
+  // (a) Zero-sessions repaint unmounts the panel while the heading holds
+  // focus: the Window-select anchor must fire (subtree gate recognizes the
+  // heading), not strand focus on <body>.
+  vm.runInContext("lastMetricsSessions = []; renderMetrics();", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted with zero sessions");
+  let winSel = costSelect(env, "metrics-filter-window");
+  assert.ok(winSel, "view-level Window select still mounted");
+  assert.equal(env.document.activeElement, winSel, "heading-focused -> Window select, not stranded on <body> (zero-sessions unmount)");
+
+  // (b) renderMetricsError twin: restore state, park focus on the heading
+  // again, then a fetch failure must anchor on the Window select.
+  vm.runInContext(
+    `lastMetricsSessions = ${JSON.stringify(sessions)}; costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`,
+    env.context,
+  );
+  const th2 = costSortHeader(env, "total");
+  th2.focus();
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  const title2 = costTitle();
+  assert.ok(title2, "cost panel heading exists after the restore");
+  assert.equal(env.document.activeElement, title2, "heading holds focus again after the rates teardown");
+  vm.runInContext("renderMetricsError(new Error('boom3'));", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted by the error state");
+  winSel = costSelect(env, "metrics-filter-window");
+  assert.equal(env.document.activeElement, winSel, "heading-focused -> Window select, not stranded on <body> (error unmount)");
+});
+
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
   const cards = [];
   for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
@@ -12388,6 +12765,138 @@ test("metrics cost table clamps the page when rows shrink on a hub-event refresh
   assert.equal(costIndicator(env), "1–3 of 3", "indicator tracks the shrunken row set");
   assert.equal(costTableRows(env).length, 3, "rows still render (no blank table)");
   assert.equal(vm.runInContext("metricsCostState.sort", env.context), "total", "sort state survived the repaint");
+});
+
+// ── issue #985: keyboard/ARIA sort headers + repaint-stable filter selects
+
+test("metrics cost table sort headers activate via Enter/Space and expose aria-sort (issue #985)", async () => {
+  // Same fixture as the #980 sort test: #101 $3 (01-01), #202 $12.30 (01-03),
+  // #303 $0.10 compute bill (01-02).
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard([
+      metricsCostCard(101, { tokens: { input: 1000000, output: 0 }, updatedAt: "2025-01-01T00:00:00Z" }),
+      metricsCostCard(202, { tokens: { input: 4100000, output: 0 }, updatedAt: "2025-01-03T00:00:00Z" }),
+      metricsCostCard(303, {
+        tokens: {},
+        updatedAt: "2025-01-02T00:00:00Z",
+        sessionExtra: { active_sec: 3600, pod_requests: { cpu_millis: 1000, mem_bytes: 0, ephemeral_bytes: 0 } },
+      }),
+    ]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Sortable headers are focusable (tabindex=0) and expose aria-sort.
+  for (const col of ["llm", "compute", "total", "date"]) {
+    assert.equal(costSortHeader(env, col).tabIndex, 0, `${col} header is focusable`);
+  }
+  assert.equal(costSortHeader(env, "total").getAttribute("aria-sort"), "descending", "default Total desc is aria-marked");
+  assert.equal(costSortHeader(env, "llm").getAttribute("aria-sort"), "none", "inactive sortable headers are aria-sort none");
+
+  // Enter on an inactive column sorts by it descending (same as click).
+  costSortHeader(env, "compute")._fire("keydown", { key: "Enter", preventDefault() {} });
+  assert.deepEqual(costTableRows(env), ["owner/repo#303", "owner/repo#101", "owner/repo#202"], "Enter sorts Compute $ desc");
+  assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "descending", "activated column is aria-sort descending");
+
+  // Space on the active column flips direction to ascending, suppressing
+  // the browser's default page-scroll.
+  let prevented = false;
+  costSortHeader(env, "compute")._fire("keydown", { key: " ", preventDefault() { prevented = true; } });
+  assert.ok(prevented, "Space keydown preventDefaults (no page scroll)");
+  assert.deepEqual(costTableRows(env), ["owner/repo#101", "owner/repo#202", "owner/repo#303"], "Space flips Compute $ to ascending");
+  assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "ascending", "flipped column is aria-sort ascending");
+
+  // Non-activation keys leave the sort untouched.
+  costSortHeader(env, "compute")._fire("keydown", { key: "a", preventDefault() {} });
+  assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "ascending", "unrelated key is inert");
+
+  // Sort-header focus survives keyboard activation (issue #985 review,
+  // cardDetailFocusRestore pattern from issue #357): the repaint rebuilds
+  // the thead and replaces the focused <th> with a fresh node; the toggle
+  // must re-focus the rebuilt header instead of stranding focus on <body>.
+  const total = costSortHeader(env, "total");
+  total.focus();
+  assert.equal(env.document.activeElement, total, "header focused before activation");
+  total._fire("keydown", { key: "Enter", preventDefault() {} });
+  const totalRebuilt = costSortHeader(env, "total");
+  assert.ok(totalRebuilt && totalRebuilt !== total, "the repaint rebuilt the header row");
+  assert.equal(env.document.activeElement, totalRebuilt, "focus lands on the rebuilt header, not stranded on <body>");
+  assert.equal(totalRebuilt.getAttribute("aria-sort"), "descending", "Enter on an inactive column sorted it descending");
+  assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#101", "owner/repo#303"], "Total desc after activating the Total header");
+
+  // Mouse-style activation on an unfocused header does not steal focus.
+  env.document.activeElement = env.document.body;
+  costSortHeader(env, "llm").click();
+  assert.equal(env.document.activeElement, env.document.body, "unfocused click activation leaves activeElement untouched");
+});
+
+test("metrics cost table filter selects survive repaints with the same DOM node (issue #985)", async () => {
+  // #101 (owner/repo, $3) and #202 (other/repo, $12.30) → two repo options.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard([
+      metricsCostCard(101),
+      metricsCostCard(202, { repo: "other/repo" }),
+    ]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  const modelSel = costSelect(env, "metrics-cost-model");
+  assert.ok(repoSel && modelSel, "panel-local repo/model selects exist");
+  const repoOptions = repoSel.children.filter((c) => c instanceof FakeElement);
+  assert.equal(repoOptions.length, 3, "All repos + two repo options");
+
+  // The cost panel is persistent (issue #985): renderMetrics() never removes
+  // it from the document. A focused <select> detached from the document
+  // resets document.activeElement to <body> and closes an open native
+  // dropdown, and re-attaching the same nodes synchronously restores
+  // neither — and the fake DOM cannot observe focus loss on its own
+  // (activeElement is never reset on removal), so count detachments of the
+  // persistent panel node directly (both the textContent-clear and remove()
+  // paths set _detached).
+  const panel = vm.runInContext("metricsCostPanelEl", env.context);
+  assert.ok(panel, "cost panel is a persistent module-level node");
+  let panelDetaches = 0;
+  let panelDetached = false;
+  Object.defineProperty(panel, "_detached", {
+    configurable: true,
+    get: () => panelDetached,
+    set: (v) => { if (v === true && !panelDetached) panelDetaches++; panelDetached = v; },
+  });
+
+  // A filter repaint (change event) keeps the SAME select DOM nodes in the
+  // tree (issue #338/#271 chrome pattern) instead of rebuilding them.
+  repoSel.focus();
+  repoSel.value = "owner/repo";
+  repoSel._fire("change", { target: repoSel });
+  const repoSel2 = costSelect(env, "metrics-cost-repo");
+  const modelSel2 = costSelect(env, "metrics-cost-model");
+  assert.equal(repoSel2, repoSel, "repo select node survives the filter repaint");
+  assert.equal(modelSel2, modelSel, "model select node survives the filter repaint");
+  assert.equal(repoSel2.value, "owner/repo", "selection syncs after repaint");
+  assert.ok(repoSel2.isConnected, "select stays connected across the filter repaint");
+  assert.deepEqual(repoSel2.children, repoOptions, "option list is not rebuilt when the value set is unchanged");
+  assert.equal(panelDetaches, 0, "cost panel subtree is never removed from the document by the filter repaint");
+  assert.equal(env.document.activeElement, repoSel, "the focused select keeps focus across the filter repaint");
+
+  // A hub-event-style debounced refresh also preserves the select node and
+  // the selection without ever detaching the panel (the pre-#985 repaint
+  // tore the dropdown down mid-interaction).
+  const before = countSessionsGets(env);
+  env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:10Z" });
+  await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
+  await new Promise((r) => setTimeout(r, 80)); // let the repaint settle
+  const repoSel3 = costSelect(env, "metrics-cost-repo");
+  assert.equal(repoSel3, repoSel, "repo select node survives the hub-event repaint");
+  assert.equal(repoSel3.value, "owner/repo", "selection survives the hub-event repaint");
+  assert.equal(panelDetaches, 0, "cost panel subtree is never removed from the document by the hub-event repaint");
+  assert.equal(env.document.activeElement, repoSel, "the focused select keeps focus across the hub-event repaint");
+  assert.deepEqual(costTableRows(env), ["owner/repo#101"], "filter still applies after the repaint");
 });
 
 // ── issue #981: per-repo cost trend line chart ───────────────
@@ -12426,11 +12935,13 @@ test("metrics cost trend chart renders per-repo cumulative polylines above the r
   const legend = findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0];
   assert.ok(legend, "legend renders");
   assert.ok(textTree(legend).includes("a/repo") && textTree(legend).includes("b/repo"), `legend lists both repos, got: ${textTree(legend)}`);
-  // Chart sits ABOVE the raw per-card table inside the Estimated cost panel.
+  // Chart sits ABOVE the raw per-card table inside the Estimated cost panel
+  // (the persistent cost panel wraps them in dynamic zones — issue #985 —
+  // so compare the zones' positions within the panel).
   const panel = findChildrenByClass(env.element("#metrics"), "metrics-panel")[3];
   assert.ok(textTree(panel).includes("Estimated cost"), `cost panel last, got: ${textTree(panel)}`);
-  const trendIdx = panel.children.indexOf(findChildrenByClass(env.element("#metrics"), "metrics-cost-trend")[0]);
-  const tableIdx = panel.children.indexOf(costTableOf(env));
+  const trendIdx = panel.children.indexOf(findChildrenByClass(env.element("#metrics"), "metrics-cost-trend")[0].parentNode);
+  const tableIdx = panel.children.indexOf(costTableOf(env).parentNode);
   assert.ok(trendIdx >= 0 && tableIdx >= 0 && trendIdx < tableIdx, `chart above table (trend@${trendIdx} < table@${tableIdx})`);
 });
 

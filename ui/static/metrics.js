@@ -244,6 +244,199 @@ const METRICS_COST_PAGE_SIZE = 25;
 const METRICS_COST_SORTS = new Set(["llm", "compute", "total", "date"]);
 let metricsCostState = { sort: "total", dir: -1, repo: "all", model: "all", page: 0 };
 
+// Persistent cost panel (issue #985, issue #338/#271 chrome pattern applied
+// panel-locally): the cost panel section, its Repo/Model filter bar, and two
+// dynamic zones are mounted once and synced in place per repaint — renderMetrics()
+// never removes this subtree from the document. That distinction matters: a
+// focused <select> detached from the document resets document.activeElement to
+// <body> and closes an open native dropdown, and synchronously re-attaching the
+// same node restores neither. Only the zone contents, the option lists
+// (rebuilt only when the distinct value set changes), and the selected values
+// (from metricsCostState) are re-synced; the panel, the bar, and the selects
+// themselves are never detached, so focus and an open dropdown survive the
+// ~3s hub-event repaints.
+let metricsCostPanelEl = null;
+let metricsCostTitleEl = null; // panel heading (also the fallback focus anchor)
+let metricsCostTopEl = null;  // trend chart + totals line (rebuilt per repaint)
+let metricsCostBarEl = null;  // persistent Repo/Model filter bar
+let metricsCostBodyEl = null; // cost table + pager, or the empty-state line
+let metricsCostRepoSel = null;
+let metricsCostModelSel = null;
+const metricsCostOptionKeys = { repo: null, model: null };
+
+// ensureMetricsCostPanel builds the persistent cost panel once (mirrors
+// mountMetricsChrome, issue #338): title, top zone, filter bar with the
+// Repo/Model selects (change handlers wired once), and the table/pager zone.
+function ensureMetricsCostPanel() {
+  if (metricsCostPanelEl) return;
+  const panel = el("section", "metrics-panel");
+  // The heading doubles as the fallback focus anchor for repaints that
+  // transition the panel out of the table state (metricsCostTableExitFocus):
+  // tabIndex=-1 keeps it out of the tab order while remaining focusable.
+  metricsCostTitleEl = el("h3", "metrics-panel-title", "Estimated cost");
+  metricsCostTitleEl.tabIndex = -1;
+  panel.append(metricsCostTitleEl);
+  metricsCostTopEl = el("div", "metrics-cost-zone");
+  metricsCostBarEl = el("div", "board-filters");
+  // Panel-local Repo/Model selects (not the global metrics Window/Repo
+  // filters): /api/board cards are not scoped by those filters (issue #980).
+  // Mounted once with their change handlers; only options/values are synced
+  // per repaint.
+  metricsCostRepoSel = el("select", "board-filter-repo metrics-cost-repo");
+  metricsCostRepoSel.addEventListener("change", () => {
+    metricsCostState.repo = metricsCostRepoSel.value;
+    metricsCostState.page = 0;
+    renderMetrics();
+  });
+  const repoWrap = el("label", "board-filter-item");
+  repoWrap.append(el("span", "board-filter-label", "Repo"), metricsCostRepoSel);
+  metricsCostModelSel = el("select", "board-filter-repo metrics-cost-model");
+  metricsCostModelSel.addEventListener("change", () => {
+    metricsCostState.model = metricsCostModelSel.value;
+    metricsCostState.page = 0;
+    renderMetrics();
+  });
+  const modelWrap = el("label", "board-filter-item");
+  modelWrap.append(el("span", "board-filter-label", "Model"), metricsCostModelSel);
+  metricsCostBarEl.append(repoWrap, modelWrap);
+  metricsCostBodyEl = el("div", "metrics-cost-zone");
+  panel.append(metricsCostTopEl, metricsCostBarEl, metricsCostBodyEl);
+  metricsCostPanelEl = panel;
+}
+
+// metricsCostSortHeaderFocus re-focuses the rebuilt sort header carrying
+// col's data-col after a repaint (issue #985 review, mirroring the
+// cardDetailFocusRestore capture/restore pattern in board.js, issue #357):
+// the thead rebuild replaces the focused <th> with a fresh node, so a
+// keyboard user activating a header would otherwise be stranded on <body>.
+// Children walk (not querySelector) — same lookup shape as
+// cardDetailFocusRestore.
+function metricsCostSortHeaderFocus(col) {
+  if (!metricsCostPanelEl) return;
+  const stack = [...metricsCostPanelEl.children];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n.getAttribute !== "function") continue;
+    if (n.getAttribute("data-col") === col && String(n.className || "").split(/\s+/).includes("metrics-cost-sort")) {
+      n.focus();
+      return;
+    }
+    for (const c of n.children || []) stack.push(c);
+  }
+}
+
+// metricsCostPagerFocus re-focuses the rebuilt Prev/Next pager button after
+// a repaint (issue #985 review, same hadFocus/restore pattern as
+// metricsCostSortHeaderFocus): the pager is rebuilt from scratch on every
+// renderMetrics(), so a keyboard user activating ← Prev / Next → would
+// otherwise be stranded on <body>. A disabled rebuilt counterpart cannot
+// take focus in a real browser (a focused disabled button strands focus on
+// <body>), so fall back to the enabled sibling — paging forward on the last
+// page lands focus on Prev, and vice versa. When BOTH are disabled (a
+// repaint shrank the row set from >1 page to <=25 rows, clamping page to 0),
+// metricsCostTableExitFocus anchors onto the persistent Repo select (bar
+// visible) or the panel heading instead of stranding focus on <body>.
+function metricsCostPagerFocus(which) {
+  if (!metricsCostPanelEl) return;
+  const prevCls = "metrics-cost-prev";
+  const nextCls = "metrics-cost-next";
+  const stack = [...metricsCostPanelEl.children];
+  const btns = {};
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n.getAttribute !== "function") continue;
+    const cls = String(n.className || "").split(/\s+/);
+    if (cls.includes(prevCls)) btns.prev = n;
+    else if (cls.includes(nextCls)) btns.next = n;
+    for (const c of n.children || []) stack.push(c);
+  }
+  const other = which === "prev" ? btns.next : btns.prev;
+  const target = btns[which] && !btns[which].disabled ? btns[which] : other;
+  if (target && !target.disabled) {
+    target.focus();
+    return;
+  }
+  metricsCostTableExitFocus();
+}
+
+// metricsCostFocusSnapshot records what (if anything) currently holds focus
+// inside the cost panel — a [data-col] sort <th>, a Prev/Next pager button,
+// or one of the panel-local Repo/Model selects — BEFORE renderMetricsCostPanel
+// clears and rebuilds those zones. The
+// per-gesture hadFocus capture in the click handlers only covers
+// activation-driven repaints; hub-event refreshes (scheduleMetricsRefresh on
+// board_updated / session_updated) repaint on the same ~3s cadence, and a
+// keyboard user parked on a sort <th> or pager button would otherwise have
+// the focused node detached and document.activeElement reset to <body>.
+// renderMetricsCostPanel re-asserts focus from this snapshot on every
+// repaint, activation or not. The {filter: true} case covers the panel-local
+// selects: a repaint that hides the filter bar (no rates / no costable cards)
+// display:none's a focused select, which would strand focus on <body>, so the
+// bar-hiding branches must run metricsCostTableExitFocus for it too — while
+// the bar-visible paths leave a focused select alone (it stays visible and
+// keeps focus).
+function metricsCostFocusSnapshot() {
+  if (typeof document === "undefined") return null;
+  const a = document.activeElement;
+  if (!a || typeof a.getAttribute !== "function") return null;
+  if (a === metricsCostRepoSel || a === metricsCostModelSel) return { filter: true };
+  const cls = String(a.className || "").split(/\s+/);
+  if (cls.includes("metrics-cost-prev")) return { which: "prev" };
+  if (cls.includes("metrics-cost-next")) return { which: "next" };
+  const col = a.getAttribute("data-col");
+  if (col && cls.includes("metrics-cost-sort")) return { col };
+  return null;
+}
+
+// metricsCostPanelFocused gates the panel-unmount sites (the
+// zero-sessions branch of renderMetrics and renderMetricsError): focus must
+// be moved onto the view-level Window select BEFORE the persistent panel
+// detaches, or document.activeElement resets to <body> with the subtree.
+// This is a subtree check (the panel contains document.activeElement), not
+// an enumeration of focusable controls: it covers the focusable panel
+// heading (metricsCostTableExitFocus's fallback anchor, which
+// metricsCostFocusSnapshot does not recognize) and any control the panel
+// gains in the future in one shot.
+function metricsCostPanelFocused() {
+  if (typeof document === "undefined" || !metricsCostPanelEl) return false;
+  const a = document.activeElement;
+  if (!a || typeof metricsCostPanelEl.contains !== "function") return false;
+  return metricsCostPanelEl.contains(a);
+}
+
+// metricsCostTableExitFocus is the fallback for a repaint that transitions
+// the panel OUT of the table state — no rates, no costable cards, or zero
+// rows under the current filters: the controls metricsCostFocusSnapshot
+// records (sort <th> / pager buttons) are being torn down with no table
+// counterpart to restore onto. Anchor focus within the panel instead of
+// letting it strand on <body>: the persistent Repo select when the filter
+// bar stays visible (zero-rows-under-filters case), otherwise the panel
+// heading (tabIndex=-1) when the bar itself is hidden with the table.
+function metricsCostTableExitFocus() {
+  if (!metricsCostPanelEl) return;
+  if (metricsCostBarEl && !metricsCostBarEl.hidden && metricsCostRepoSel) {
+    metricsCostRepoSel.focus();
+    return;
+  }
+  if (metricsCostTitleEl) metricsCostTitleEl.focus();
+}
+
+// syncCostFilterOptions rebuilds a select's options only when the distinct
+// (value, label) list changes (mirrors syncMetricsRepoOptions, issue #271);
+// the select DOM node itself always survives. The caller syncs the value
+// from metricsCostState afterwards.
+function syncCostFilterOptions(sel, options, keyName) {
+  const key = options.map(([value, label]) => `${value}\u0000${label}`).join("\u0001");
+  if (metricsCostOptionKeys[keyName] === key) return;
+  metricsCostOptionKeys[keyName] = key;
+  sel.textContent = "";
+  for (const [value, label] of options) {
+    const o = el("option", null, label);
+    o.value = value;
+    sel.append(o);
+  }
+}
+
 // Card date for the sortable Date column: newest session time (over
 // card.sessions), falling back to issue.updated_at then pr.merged_at; 0
 // (rendered "—") when the card carries none.
@@ -372,14 +565,24 @@ function renderMetricsCostTrend(sessions, rates) {
 // (task) rollups from the board payload. Purely render-time: nothing is
 // written back to sessions/tasks/jobs rows. The per-card table gained
 // sortable columns, panel-local Repo/Model filters, and 25/page pagination
-// in issue #980.
+// in issue #980. The panel is persistent (issue #985): this syncs the
+// dynamic zones of the mounted-once structure and returns it — the filter
+// bar and selects are never detached from the document.
 function renderMetricsCostPanel(sessions, board) {
-  const panel = el("section", "metrics-panel");
-  panel.append(el("h3", "metrics-panel-title", "Estimated cost"));
+  ensureMetricsCostPanel();
+  // Snapshot focus before the zones are cleared: the thead and pager are
+  // rebuilt from scratch on every repaint (hub-event refreshes included),
+  // so a focused sort <th> / pager button must be re-asserted after the
+  // rebuild or focus strands on <body>.
+  const focusSave = metricsCostFocusSnapshot();
+  metricsCostTopEl.textContent = "";
+  metricsCostBodyEl.textContent = "";
   const rates = costRatesCache;
   if (!rates) {
-    panel.append(el("div", "metrics-line dim", "Cost rates unavailable — cost rollups hidden."));
-    return panel;
+    metricsCostTopEl.append(el("div", "metrics-line dim", "Cost rates unavailable — cost rollups hidden."));
+    metricsCostBarEl.hidden = true;
+    if (focusSave) metricsCostTableExitFocus();
+    return metricsCostPanelEl;
   }
   let llm = 0, compute = 0, any = false, util = null;
   for (const s of sessions) {
@@ -391,7 +594,7 @@ function renderMetricsCostPanel(sessions, board) {
   // Fails closed like the rest of the panel: null when no session in the
   // filtered set carries costable telemetry or a plottable timestamp.
   const trend = renderMetricsCostTrend(sessions, rates);
-  if (trend) panel.append(trend);
+  if (trend) metricsCostTopEl.append(trend);
   // Skip the aggregate line when no session carries costable telemetry
   // (issue #891, consistency with #881): never render a misleading $0.00
   // total row.
@@ -400,25 +603,26 @@ function renderMetricsCostPanel(sessions, board) {
       `LLM ${fmtCost(llm)} · Compute ${fmtCost(compute)} · total ${fmtCost(llm + compute)} (estimated from #settings rates)`);
     const utilTitle = costUtilTitle({ util });
     if (utilTitle) line.title = utilTitle;
-    panel.append(line);
+    metricsCostTopEl.append(line);
   } else {
     // Scope the wording to the window/repo-filtered session list: the
     // per-card rollups below come from the unfiltered /api/board payload,
     // so an unqualified claim could contradict visible costable card rows.
-    panel.append(el("div", "metrics-line dim", "No costable session telemetry in the selected view."));
+    metricsCostTopEl.append(el("div", "metrics-line dim", "No costable session telemetry in the selected view."));
   }
   // Per-card (task) rollups: one row per board card with costable sessions.
-  // The Repo/Model selects are panel-local (not the global metrics
-  // Window/Repo filters): /api/board cards are not scoped by those filters
-  // (issue #980). The model filter re-estimates each card through
-  // cardCostEstimate's sessions override with card.sessions filtered by
-  // metricsModelKey.
+  // The model filter re-estimates each card through cardCostEstimate's
+  // sessions override with card.sessions filtered by metricsModelKey.
   const cards = board && Array.isArray(board.cards) ? board.cards : [];
   const costable = cards.filter((c) => {
     const e = cardCostEstimate(c, rates);
     return e && (e.llm || e.compute);
   });
-  if (!costable.length) return panel;
+  if (!costable.length) {
+    metricsCostBarEl.hidden = true;
+    if (focusSave) metricsCostTableExitFocus();
+    return metricsCostPanelEl;
+  }
 
   // Distinct filter values derived from the costable rows; a selected value
   // that is no longer present falls back to "all" instead of stranding the
@@ -460,45 +664,31 @@ function renderMetricsCostPanel(sessions, board) {
   const start = metricsCostState.page * METRICS_COST_PAGE_SIZE;
   const pageRows = rows.slice(start, start + METRICS_COST_PAGE_SIZE);
 
-  // Panel-local Repo/Model selects. The selects are repainted each time (the
-  // panel region is rebuilt); the selected values and page live in
-  // metricsCostState and survive the repaint.
-  const bar = el("div", "board-filters");
-  const addOpt = (sel, value, label) => { const o = el("option", null, label); o.value = value; sel.append(o); };
-  const repoWrap = el("label", "board-filter-item");
-  repoWrap.append(el("span", "board-filter-label", "Repo"));
-  const repoSel = el("select", "board-filter-repo metrics-cost-repo");
-  addOpt(repoSel, "all", "All repos");
-  for (const r of repos) addOpt(repoSel, r, r || "(no repo)");
-  repoSel.value = metricsCostState.repo;
-  repoSel.addEventListener("change", () => {
-    metricsCostState.repo = repoSel.value;
-    metricsCostState.page = 0;
-    renderMetrics();
-  });
-  repoWrap.append(repoSel);
-  const modelWrap = el("label", "board-filter-item");
-  modelWrap.append(el("span", "board-filter-label", "Model"));
-  const modelSel = el("select", "board-filter-repo metrics-cost-model");
-  addOpt(modelSel, "all", "All models");
-  for (const m of models) addOpt(modelSel, m, m);
-  modelSel.value = metricsCostState.model;
-  modelSel.addEventListener("change", () => {
-    metricsCostState.model = modelSel.value;
-    metricsCostState.page = 0;
-    renderMetrics();
-  });
-  modelWrap.append(modelSel);
-  bar.append(repoWrap, modelWrap);
-  panel.append(bar);
+  // Panel-local Repo/Model filter bar (persistent since issue #985): the
+  // bar and selects are never detached from the document — only the option
+  // lists (rebuilt when the distinct value set changes, syncCostFilterOptions)
+  // and the selected values (from metricsCostState) are synced. The page
+  // lives in metricsCostState and survives regardless.
+  metricsCostBarEl.hidden = false;
+  syncCostFilterOptions(metricsCostRepoSel, [["all", "All repos"], ...repos.map((r) => [r, r || "(no repo)"])], "repo");
+  metricsCostRepoSel.value = metricsCostState.repo;
+  syncCostFilterOptions(metricsCostModelSel, [["all", "All models"], ...models.map((m) => [m, m])], "model");
+  metricsCostModelSel.value = metricsCostState.model;
 
   if (!n) {
-    panel.append(el("div", "metrics-line dim", "No costable cards match the selected filters."));
-    return panel;
+    metricsCostBodyEl.append(el("div", "metrics-line dim", "No costable cards match the selected filters."));
+    // A focused panel-local select stays visible and keeps focus here (the
+    // bar is still shown) — only sort/pager focus needs the repo-select
+    // anchor on this path.
+    if (focusSave && !focusSave.filter) metricsCostTableExitFocus();
+    return metricsCostPanelEl;
   }
 
-  // Sortable headers (issue #980): clicking a column sorts by it descending,
-  // clicking the active column again flips the direction; default Total desc.
+  // Sortable headers (issue #980; keyboard/ARIA semantics in issue #985):
+  // clicking a column sorts by it descending, clicking the active column
+  // again flips the direction; default Total desc. Headers are focusable
+  // (tabindex=0) and Enter/Space activate the same toggle, with aria-sort
+  // exposing the active column/direction to assistive tech.
   const table = el("table", "metrics-table metrics-cost-table");
   const hr = el("tr");
   for (const [label, col] of [["task/card", null], ["LLM $", "llm"], ["Compute $", "compute"], ["Total", "total"], ["Date", "date"]]) {
@@ -506,12 +696,27 @@ function renderMetricsCostPanel(sessions, board) {
     if (!col) { hr.append(th); continue; }
     th.className = "metrics-cost-sort";
     th.setAttribute("data-col", col);
+    th.tabIndex = 0;
+    th.setAttribute("aria-sort", metricsCostState.sort === col ? (metricsCostState.dir < 0 ? "descending" : "ascending") : "none");
     if (metricsCostState.sort === col) th.textContent = label + (metricsCostState.dir < 0 ? " ▾" : " ▴");
-    th.addEventListener("click", () => {
+    const toggleSort = () => {
       if (metricsCostState.sort === col) metricsCostState.dir = -metricsCostState.dir;
       else { metricsCostState.sort = col; metricsCostState.dir = -1; }
       metricsCostState.page = 0;
+      // The repaint rebuilds the thead, replacing the focused <th> with a
+      // fresh node. renderMetricsCostPanel's focus snapshot re-focuses the
+      // rebuilt header carrying the same data-col on every repaint
+      // (issue #985 review, cardDetailFocusRestore pattern from #357).
       renderMetrics();
+    };
+    th.addEventListener("click", toggleSort);
+    th.addEventListener("keydown", (e) => {
+      // Enter/Space mirror the click toggle; Space also scrolls the page in
+      // a real browser, so suppress the default.
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+        e.preventDefault();
+        toggleSort();
+      }
     });
     hr.append(th);
   }
@@ -525,7 +730,7 @@ function renderMetricsCostPanel(sessions, board) {
     tbody.append(tr);
   }
   table.append(tbody);
-  panel.append(table);
+  metricsCostBodyEl.append(table);
 
   // Prev/Next + "x–y of n" pager (client-side, issue #980).
   const pager = el("div", "metrics-cost-pager");
@@ -533,6 +738,10 @@ function renderMetricsCostPanel(sessions, board) {
   prev.type = "button";
   if (metricsCostState.page <= 0) prev.disabled = true;
   prev.addEventListener("click", () => {
+    // The repaint rebuilds the pager; the focus snapshot taken at the top
+    // of renderMetricsCostPanel re-focuses the rebuilt Prev (falling back to
+    // the enabled sibling at a page boundary) — no per-handler capture
+    // needed (issue #985 review).
     metricsCostState.page = Math.max(0, metricsCostState.page - 1);
     renderMetrics();
   });
@@ -545,8 +754,20 @@ function renderMetricsCostPanel(sessions, board) {
   });
   const end = Math.min(start + METRICS_COST_PAGE_SIZE, n);
   pager.append(prev, el("span", "metrics-cost-indicator", `${start + 1}–${end} of ${n}`), next);
-  panel.append(pager);
-  return panel;
+  metricsCostBodyEl.append(pager);
+  // Re-assert focus onto the rebuilt sort <th> / pager button whenever the
+  // repaint detached the focused node — including hub-event refreshes that
+  // are unrelated to any activation gesture (issue #985 review).
+  if (focusSave) {
+    if (focusSave.col) metricsCostSortHeaderFocus(focusSave.col);
+    // Guard the pager restore with focusSave.which: the {filter: true}
+    // snapshot (a focused panel-local Repo/Model select) has no col and no
+    // which, and the bar-visible repaint leaves the select alone — it stays
+    // visible and keeps focus. Falling through to metricsCostPagerFocus
+    // would yank focus onto the rebuilt Prev button on every repaint.
+    else if (focusSave.which) metricsCostPagerFocus(focusSave.which);
+  }
+  return metricsCostPanelEl;
 }
 
 function renderMetricsFunnelPanel(sessions, board) {
@@ -679,16 +900,51 @@ function renderMetrics() {
   syncMetricsRepoOptions(all);
   if (metricsWinSel.value !== metricsFilters.window) metricsWinSel.value = metricsFilters.window;
 
-  metricsPanelsEl.textContent = "";
+  // Panels-region rebuild (issue #985): the tokens/compute/funnel panels are
+  // replaced every repaint, but the persistent cost panel is synced in place
+  // instead of being removed and re-attached — a focused <select> detached
+  // from the document resets document.activeElement to <body> and closes an
+  // open native dropdown, and synchronous re-attachment restores neither,
+  // so the cost panel's subtree must never leave the tree. The cost panel
+  // is persistent across NON-EMPTY repaints only: the zero-sessions and
+  // fetch-error states intentionally unmount it (kept empty-state/error
+  // contracts — the panel is meaningless without sessions/rates), while
+  // renderMetricsCostPanel syncs it in place on every non-empty repaint.
+  const panelKids = Array.from(metricsPanelsEl.children);
+  const keptCost = sessions.length > 0 && !!metricsCostPanelEl && panelKids.includes(metricsCostPanelEl);
+  // Unmounting a focused cost panel would reset document.activeElement to
+  // <body> along with the subtree. The zero-sessions/error states keep the
+  // empty-state contract (no .metrics-panel nodes) by unmounting anyway, so
+  // anchor focus onto the persistent view-level Window select first — even
+  // an empty-sessions transition never strands focus (renderMetricsError
+  // applies the same anchor before it clears the panels region). The gate is
+  // a subtree check (metricsCostPanelFocused), so focus parked on the
+  // heading fallback anchor — invisible to metricsCostFocusSnapshot — is
+  // covered too.
+  if (!keptCost && metricsCostPanelEl && panelKids.includes(metricsCostPanelEl)
+      && metricsCostPanelFocused() && metricsWinSel && typeof metricsWinSel.focus === "function") {
+    metricsWinSel.focus();
+  }
+  for (const c of panelKids) {
+    if (keptCost && c === metricsCostPanelEl) continue;
+    if (c && typeof c.remove === "function") c.remove();
+  }
   if (!sessions.length) {
     metricsPanelsEl.append(el("div", "board-empty dim", all.length ? "No sessions in the selected window." : "No sessions yet."));
   } else {
-    metricsPanelsEl.append(renderMetricsTokensPanel(sessions));
-    metricsPanelsEl.append(renderMetricsComputePanel(sessions));
-    metricsPanelsEl.append(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
+    const addPanel = (node) => {
+      if (keptCost) metricsPanelsEl.insertBefore(node, metricsCostPanelEl);
+      else metricsPanelsEl.append(node);
+    };
+    addPanel(renderMetricsTokensPanel(sessions));
+    addPanel(renderMetricsComputePanel(sessions));
+    addPanel(renderMetricsFunnelPanel(sessions, lastMetricsBoard));
     // Cost panel last (issue #980): the per-card table is the tallest panel;
-    // keeping it below the funnel stops it pushing the other panels off-screen.
-    metricsPanelsEl.append(renderMetricsCostPanel(sessions, lastMetricsBoard));
+    // keeping it below the funnel stops it pushing the other panels
+    // off-screen. When kept, renderMetricsCostPanel synced the persistent
+    // panel in place — it is already the last child, nothing to attach.
+    const costPanel = renderMetricsCostPanel(sessions, lastMetricsBoard);
+    if (!keptCost) metricsPanelsEl.append(costPanel);
   }
   box.scrollTop = scrollTop;
 }
@@ -699,6 +955,16 @@ function renderMetrics() {
 function renderMetricsError(e) {
   const box = $("#metrics");
   if (!metricsPanelsEl) mountMetricsChrome(box);
+  // The error state unmounts the persistent cost panel like the
+  // zero-sessions state (issue #985), so anchor focus onto the persistent
+  // view-level Window select first when focus sits anywhere in the panel's
+  // subtree (metricsCostPanelFocused — covers the heading fallback anchor
+  // metricsCostFocusSnapshot misses) — a transient fetch failure must not
+  // strand activeElement on <body>.
+  if (metricsCostPanelEl && metricsCostPanelFocused()
+      && metricsWinSel && typeof metricsWinSel.focus === "function") {
+    metricsWinSel.focus();
+  }
   metricsPanelsEl.textContent = "";
   metricsPanelsEl.append(el("div", "board-error", `metrics failed: ${e.message}`));
 }
