@@ -13019,6 +13019,31 @@ test("metrics cost trend y ticks share one precision when the nice step is fract
   assert.equal(precisions.size, 1, `all y ticks share one decimal precision, got: ${JSON.stringify(yTicks)}`);
 });
 
+test("metrics cost trend y ticks derive decimals from sub-0.05 nice steps (issue #994)", async () => {
+  // One $0.09 session (30k input tokens × $3/M) → maxY $0.09, raw step
+  // $0.0225 → nice step 2.5 × 10⁻² = $0.025 → axisMax $0.10. A fixed
+  // toFixed(2) would render 0.025 as $0.03 (and every tick in the
+  // pow ≤ 10⁻³ bucket as $0.00); the decimals must derive from the step's
+  // magnitude so all ticks render at 3 decimals without collapsing.
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: [
+      { session_id: "g1", session_name: "g1", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 30000, output: 0 } },
+    ],
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "sub-cent cost trend chart" });
+  const chart = findChildrenByClass(env.element("#metrics"), "metrics-cost-chart")[0];
+  const yTicks = findChildrenByClass(chart, "metrics-cost-tick")
+    .filter((n) => !/^\d{4}-\d{2}-\d{2}$/.test(n.textContent || ""))
+    .map((n) => n.textContent);
+  assert.deepEqual(yTicks, ["$0.000", "$0.025", "$0.050", "$0.075", "$0.100"], `sub-0.05 step renders every tick at 3 decimals, got: ${JSON.stringify(yTicks)}`);
+  assert.ok(!yTicks.some((t) => t === "$0.00"), "no tick collapses to $0.00");
+  const precisions = new Set(yTicks.map((t) => t.split(".")[1].length));
+  assert.equal(precisions.size, 1, `all y ticks share one decimal precision, got: ${JSON.stringify(yTicks)}`);
+});
+
 test("metrics cost trend chart respects the Window/Repo filters (issue #981)", async () => {
   const env = await bootApp({
     storedView: "metrics",
