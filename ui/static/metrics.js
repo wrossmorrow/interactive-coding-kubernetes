@@ -256,6 +256,115 @@ function metricsCardDate(c) {
 }
 const fmtCostDate = (t) => t ? new Date(t).toISOString().slice(0, 10) : "—";
 
+// ── cost trend chart (issue #981) ──────────────────────────
+//
+// Aggregation choice: CUMULATIVE cost per repo over time — one polyline per
+// repo, x = session datetime, y = the repo's running total $ at that session.
+// Cumulative totals read best for spend trends (the slope shows the burn
+// rate); the raw per-card table below keeps the per-task detail.
+//
+// metricsCostTrend groups the (Window/Repo-filtered) sessions by s.repo and
+// accumulates each repo's estimateSessionCost total chronologically.
+// Sessions without a costable estimate or without a parseable session time
+// (metricsSessionTime) are dropped; returns null when nothing costable is
+// left so callers fail closed (issue #872 pattern — never render a
+// misleading empty/zero chart).
+function metricsCostTrend(sessions, rates) {
+  if (!rates) return null;
+  const byRepo = new Map();
+  for (const s of sessions) {
+    const t = metricsSessionTime(s);
+    if (!t) continue;
+    const e = estimateSessionCost(s, rates);
+    if (!e) continue;
+    const repo = s.repo || "(no repo)";
+    if (!byRepo.has(repo)) byRepo.set(repo, []);
+    byRepo.get(repo).push({ t, cost: Number(e.total) || 0 });
+  }
+  if (!byRepo.size) return null;
+  return [...byRepo.entries()].map(([repo, pts]) => {
+    pts.sort((a, b) => a.t - b.t);
+    let cum = 0;
+    return { repo, points: pts.map((p) => ({ t: p.t, cum: (cum += p.cost) })) };
+  });
+}
+
+// Line colors cycled per repo in the legend (Tableau-10 subset).
+const METRICS_TREND_COLORS = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#b07aa1", "#76b7b2", "#edc948", "#9c755f"];
+
+// renderMetricsCostTrend builds the inline-SVG chart (zero dependencies,
+// in the spirit of metricsSparkline, issue #140): a fixed viewBox with
+// preserveAspectRatio, $-labeled y ticks, date-labeled x ticks, one polyline
+// + dot markers per repo, and an HTML legend. Returns null when no series
+// can be drawn (no costable sessions or a degenerate all-zero span).
+function renderMetricsCostTrend(sessions, rates) {
+  const series = metricsCostTrend(sessions, rates);
+  if (!series) return null;
+  let minT = Infinity, maxT = -Infinity, maxY = 0;
+  for (const s of series) {
+    for (const p of s.points) {
+      if (p.t < minT) minT = p.t;
+      if (p.t > maxT) maxT = p.t;
+      if (p.cum > maxY) maxY = p.cum;
+    }
+  }
+  // Fail closed on a degenerate span (single or no costable points cannot
+  // shape a trend line; an all-zero y-axis would be a misleading flat line).
+  if (!isFinite(minT) || maxY <= 0) return null;
+  const W = 640, H = 260, padL = 56, padR = 16, padT = 12, padB = 30;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const x = (t) => padL + (maxT === minT ? iw / 2 : ((t - minT) / (maxT - minT)) * iw);
+  const y = (v) => padT + ih - (Math.min(v, maxY) / maxY) * ih;
+  const svgNode = (tag, attrs, text) => {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const k of Object.keys(attrs)) n.setAttribute(k, String(attrs[k]));
+    if (text != null) n.textContent = text;
+    return n;
+  };
+  const svg = svgNode("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "xMidYMid meet", class: "metrics-cost-chart" });
+  // Axes: y (left) and x (bottom).
+  svg.append(svgNode("line", { x1: padL, y1: padT, x2: padL, y2: H - padB, class: "metrics-cost-axis" }));
+  svg.append(svgNode("line", { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, class: "metrics-cost-axis" }));
+  // y ticks: 4 even divisions of the max cumulative $, labeled via fmtCost.
+  for (let i = 0; i <= 4; i++) {
+    const v = (maxY * i) / 4;
+    svg.append(svgNode("text", { x: padL - 6, y: y(v) + 3, "text-anchor": "end", class: "metrics-cost-tick" }, fmtCost(v)));
+  }
+  // x ticks: up to 5 date labels across the time span (one tick when all
+  // costable sessions share a timestamp).
+  const span = maxT - minT;
+  const nTicks = span > 0 ? 4 : 1;
+  for (let i = 0; i <= nTicks && i < 5; i++) {
+    const t = span > 0 ? minT + (span * i) / nTicks : minT;
+    svg.append(svgNode("text", { x: x(t), y: H - padB + 14, "text-anchor": "middle", class: "metrics-cost-tick" }, new Date(t).toISOString().slice(0, 10)));
+  }
+  // One polyline + dot markers per repo; dots keep single-point series visible.
+  for (let i = 0; i < series.length; i++) {
+    const s = series[i];
+    const color = METRICS_TREND_COLORS[i % METRICS_TREND_COLORS.length];
+    svg.append(svgNode("polyline", {
+      class: "metrics-cost-line",
+      stroke: color,
+      points: s.points.map((p) => `${x(p.t).toFixed(1)},${y(p.cum).toFixed(1)}`).join(" "),
+    }));
+    for (const p of s.points) {
+      svg.append(svgNode("circle", { class: "metrics-cost-dot", cx: x(p.t).toFixed(1), cy: y(p.cum).toFixed(1), r: 2.5, fill: color }));
+    }
+  }
+  const wrap = el("div", "metrics-cost-trend");
+  wrap.append(svg);
+  const legend = el("div", "metrics-cost-legend");
+  for (let i = 0; i < series.length; i++) {
+    const item = el("span", "metrics-cost-legend-item");
+    const swatch = el("span", "metrics-cost-swatch", "▬");
+    swatch.style.color = METRICS_TREND_COLORS[i % METRICS_TREND_COLORS.length];
+    item.append(swatch, series[i].repo);
+    legend.append(item);
+  }
+  wrap.append(legend);
+  return wrap;
+}
+
 // Estimated-cost panel (issue #872): derived LLM $ vs Compute $ rollups at
 // the hub's settings rates — a per-session total line plus the per-card
 // (task) rollups from the board payload. Purely render-time: nothing is
@@ -275,6 +384,12 @@ function renderMetricsCostPanel(sessions, board) {
     const e = estimateSessionCost(s, rates);
     if (e) { any = true; llm += e.llm; compute += e.compute; util = addCostUtil(util, e.util); }
   }
+  // Cost trend chart (issue #981): per-repo cumulative $ over time, above
+  // the totals line and the raw per-card table (chart → totals → table).
+  // Fails closed like the rest of the panel: null when no session in the
+  // filtered set carries costable telemetry or a plottable timestamp.
+  const trend = renderMetricsCostTrend(sessions, rates);
+  if (trend) panel.append(trend);
   // Skip the aggregate line when no session carries costable telemetry
   // (issue #891, consistency with #881): never render a misleading $0.00
   // total row.
