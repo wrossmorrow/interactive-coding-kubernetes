@@ -12475,6 +12475,43 @@ test("metrics cost sort headers and pager keep focus across unrelated repaints (
   assert.equal(env.document.activeElement, env.document.body, "repaint with external focus leaves activeElement untouched");
 });
 
+test("metrics cost repaint leaves a focused panel-local Repo/Model select alone on paged views (issue #987 review)", async () => {
+  // The {filter: true} snapshot (focus on the persistent Repo/Model select)
+  // must not fall through to the pager restore: metricsCostPagerFocus()
+  // would resolve the rebuilt Prev and yank focus off the select on every
+  // ~3s hub-event repaint. The select stays visible across repaints, so it
+  // simply keeps focus (issue #987 regression: page > 0 across >25 rows).
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  vm.runInContext("metricsCostState.page = 1; renderMetrics();", env.context);
+  assert.equal(costIndicator(env), "26–50 of 60", "paged to a page > 0 where Prev is enabled");
+
+  // Repo select focused across an unrelated repaint: focus must stay on the
+  // (persistent, unbuilt-again) select, not snap to the rebuilt Prev.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.focus();
+  assert.equal(env.document.activeElement, repoSel, "Repo select focused before repaint");
+  vm.runInContext("renderMetrics();", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0].disabled, false, "Prev still enabled on page 2");
+  assert.equal(env.document.activeElement, repoSel, "focused Repo select survives the repaint, not yanked to Prev");
+
+  // Same for the Model select.
+  const modelSel = costSelect(env, "metrics-cost-model");
+  modelSel.focus();
+  assert.equal(env.document.activeElement, modelSel, "Model select focused before repaint");
+  vm.runInContext("renderMetrics();", env.context);
+  assert.equal(env.document.activeElement, modelSel, "focused Model select survives the repaint, not yanked to Prev");
+  assert.equal(costIndicator(env), "26–50 of 60", "repaint did not mutate pager state");
+});
+
 test("metrics cost panel anchors focus in-panel when a repaint leaves the table state (issue #987 review)", async () => {
   // A repaint that transitions the panel OUT of the table state (no rates,
   // no costable cards, or zero rows under the filters) tears down the very

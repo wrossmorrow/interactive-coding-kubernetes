@@ -737,7 +737,12 @@ function renderMetricsCostPanel(sessions, board) {
   // are unrelated to any activation gesture (issue #985 review).
   if (focusSave) {
     if (focusSave.col) metricsCostSortHeaderFocus(focusSave.col);
-    else metricsCostPagerFocus(focusSave.which);
+    // Guard the pager restore with focusSave.which: the {filter: true}
+    // snapshot (a focused panel-local Repo/Model select) has no col and no
+    // which, and the bar-visible repaint leaves the select alone — it stays
+    // visible and keeps focus. Falling through to metricsCostPagerFocus
+    // would yank focus onto the rebuilt Prev button on every repaint.
+    else if (focusSave.which) metricsCostPagerFocus(focusSave.which);
   }
   return metricsCostPanelEl;
 }
