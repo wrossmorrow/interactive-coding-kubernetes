@@ -353,19 +353,26 @@ function metricsCostPagerFocus(which) {
 }
 
 // metricsCostFocusSnapshot records what (if anything) currently holds focus
-// inside the cost panel — a [data-col] sort <th> or a Prev/Next pager button
-// — BEFORE renderMetricsCostPanel clears and rebuilds those zones. The
+// inside the cost panel — a [data-col] sort <th>, a Prev/Next pager button,
+// or one of the panel-local Repo/Model selects — BEFORE renderMetricsCostPanel
+// clears and rebuilds those zones. The
 // per-gesture hadFocus capture in the click handlers only covers
 // activation-driven repaints; hub-event refreshes (scheduleMetricsRefresh on
 // board_updated / session_updated) repaint on the same ~3s cadence, and a
 // keyboard user parked on a sort <th> or pager button would otherwise have
 // the focused node detached and document.activeElement reset to <body>.
 // renderMetricsCostPanel re-asserts focus from this snapshot on every
-// repaint, activation or not.
+// repaint, activation or not. The {filter: true} case covers the panel-local
+// selects: a repaint that hides the filter bar (no rates / no costable cards)
+// display:none's a focused select, which would strand focus on <body>, so the
+// bar-hiding branches must run metricsCostTableExitFocus for it too — while
+// the bar-visible paths leave a focused select alone (it stays visible and
+// keeps focus).
 function metricsCostFocusSnapshot() {
   if (typeof document === "undefined") return null;
   const a = document.activeElement;
   if (!a || typeof a.getAttribute !== "function") return null;
+  if (a === metricsCostRepoSel || a === metricsCostModelSel) return { filter: true };
   const cls = String(a.className || "").split(/\s+/);
   if (cls.includes("metrics-cost-prev")) return { which: "prev" };
   if (cls.includes("metrics-cost-next")) return { which: "next" };
@@ -647,7 +654,10 @@ function renderMetricsCostPanel(sessions, board) {
 
   if (!n) {
     metricsCostBodyEl.append(el("div", "metrics-line dim", "No costable cards match the selected filters."));
-    if (focusSave) metricsCostTableExitFocus();
+    // A focused panel-local select stays visible and keeps focus here (the
+    // bar is still shown) — only sort/pager focus needs the repo-select
+    // anchor on this path.
+    if (focusSave && !focusSave.filter) metricsCostTableExitFocus();
     return metricsCostPanelEl;
   }
 
@@ -874,6 +884,15 @@ function renderMetrics() {
   // renderMetricsCostPanel syncs it in place on every non-empty repaint.
   const panelKids = Array.from(metricsPanelsEl.children);
   const keptCost = sessions.length > 0 && !!metricsCostPanelEl && panelKids.includes(metricsCostPanelEl);
+  // Unmounting a focused cost panel would reset document.activeElement to
+  // <body> along with the subtree. The zero-sessions/error states keep the
+  // empty-state contract (no .metrics-panel nodes) by unmounting anyway, so
+  // anchor focus onto the persistent view-level Window select first — even
+  // an empty-sessions transition never strands focus.
+  if (!keptCost && metricsCostPanelEl && panelKids.includes(metricsCostPanelEl)
+      && metricsCostFocusSnapshot() && metricsWinSel && typeof metricsWinSel.focus === "function") {
+    metricsWinSel.focus();
+  }
   for (const c of panelKids) {
     if (keptCost && c === metricsCostPanelEl) continue;
     if (c && typeof c.remove === "function") c.remove();

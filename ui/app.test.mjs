@@ -12541,6 +12541,31 @@ test("metrics cost panel anchors focus in-panel when a repaint leaves the table 
   // focus is simply not stolen while the table returns.
   vm.runInContext(`costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`, env.context);
   assert.ok(costTableOf(env), "table re-renders once rates are available");
+
+  // (d) Focused panel-local select when the bar hides with the table: a
+  // display:none'd focused <select> would strand focus on <body>, so the
+  // bar-hiding branches must recognize the {filter: true} snapshot and
+  // exit-focus onto the heading.
+  const repoSel = costSelect(env, "metrics-cost-repo");
+  repoSel.focus();
+  assert.equal(env.document.activeElement, repoSel, "Repo select focused before the rates teardown repaint");
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), true, "filter bar hidden with the table");
+  assert.equal(env.document.activeElement, costTitle(), "focused Repo select -> focus falls back to the heading, not stranded on <body>");
+
+  // (e) Focused panel-local select when a zero-sessions repaint unmounts
+  // the panel: the empty-state contract (0 .metrics-panel nodes) stays,
+  // but focus anchors on the persistent view-level Window select instead
+  // of stranding on <body>.
+  vm.runInContext(`costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`, env.context);
+  const repoSel2 = costSelect(env, "metrics-cost-repo");
+  repoSel2.focus();
+  assert.equal(env.document.activeElement, repoSel2, "Repo select focused before the zero-sessions repaint");
+  vm.runInContext("lastMetricsSessions = []; renderMetrics();", env.context);
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-panel").length, 0, "cost panel unmounted with zero sessions");
+  const winSel = costSelect(env, "metrics-filter-window");
+  assert.ok(winSel, "view-level Window select still mounted");
+  assert.equal(env.document.activeElement, winSel, "focus anchors on the Window select after the panel unmounts, not stranded on <body>");
 });
 
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
