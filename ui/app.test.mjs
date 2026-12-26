@@ -12380,6 +12380,57 @@ test("metrics cost table paginates at 25 rows with Prev/Next and a page indicato
   assert.equal(costIndicator(env), "1–25 of 30", "filter change reset to page 1");
 });
 
+test("metrics cost pager keeps keyboard focus across repaints (issue #985 review)", async () => {
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // The repaint rebuilds the pager DOM, replacing the focused <button> with
+  // a fresh node; the click handler must re-focus the rebuilt counterpart
+  // instead of stranding focus on <body> (metricsCostSortHeaderFocus /
+  // cardDetailFocusRestore pattern, issue #357).
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  // Mid-page activation keeps the rebuilt Next enabled: focus lands directly
+  // on it, not stranded on <body>.
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before activation");
+  next.click();
+  const nextMid = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.ok(nextMid && nextMid !== next, "the repaint rebuilt the pager buttons");
+  assert.equal(costIndicator(env), "26–50 of 60", "page advanced while focus was preserved");
+  assert.equal(env.document.activeElement, nextMid, "focus lands on the rebuilt Next, not stranded on <body>");
+
+  // Page 3 is the last page of 60 rows, so the rebuilt Next is disabled (a
+  // disabled button cannot take focus in a real browser): focus falls back
+  // to the enabled sibling (Prev) instead of stranding on <body>.
+  nextMid.click();
+  const next3 = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.equal(next3.disabled, true, "Next disabled on the last page");
+  const prevLast = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  assert.equal(env.document.activeElement, prevLast, "focus falls back to the enabled sibling instead of stranding on <body>");
+
+  // Activating the enabled Prev returns to page 2 (mid-page): the rebuilt
+  // Prev is enabled again, so focus restores directly onto it.
+  prevLast.focus();
+  assert.equal(env.document.activeElement, prevLast, "Prev focused before activation");
+  prevLast.click();
+  const prevBack = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  assert.equal(prevBack.disabled, false, "Prev enabled on the middle page");
+  assert.equal(costIndicator(env), "26–50 of 60", "paged back to page 2");
+  assert.equal(env.document.activeElement, prevBack, "focus restored to the rebuilt Prev after paging back");
+
+  // Mouse-style activation on an unfocused button does not steal focus.
+  env.document.activeElement = env.document.body;
+  findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0].click();
+  assert.equal(env.document.activeElement, env.document.body, "unfocused click activation leaves activeElement untouched");
+});
+
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
   const cards = [];
   for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));

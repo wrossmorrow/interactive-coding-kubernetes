@@ -319,6 +319,33 @@ function metricsCostSortHeaderFocus(col) {
   }
 }
 
+// metricsCostPagerFocus re-focuses the rebuilt Prev/Next pager button after
+// a repaint (issue #985 review, same hadFocus/restore pattern as
+// metricsCostSortHeaderFocus): the pager is rebuilt from scratch on every
+// renderMetrics(), so a keyboard user activating ← Prev / Next → would
+// otherwise be stranded on <body>. A disabled rebuilt counterpart cannot
+// take focus in a real browser (a focused disabled button strands focus on
+// <body>), so fall back to the enabled sibling — paging forward on the last
+// page lands focus on Prev, and vice versa.
+function metricsCostPagerFocus(which) {
+  if (!metricsCostPanelEl) return;
+  const prevCls = "metrics-cost-prev";
+  const nextCls = "metrics-cost-next";
+  const stack = [...metricsCostPanelEl.children];
+  const btns = {};
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n.getAttribute !== "function") continue;
+    const cls = String(n.className || "").split(/\s+/);
+    if (cls.includes(prevCls)) btns.prev = n;
+    else if (cls.includes(nextCls)) btns.next = n;
+    for (const c of n.children || []) stack.push(c);
+  }
+  const other = which === "prev" ? btns.next : btns.prev;
+  const target = btns[which] && !btns[which].disabled ? btns[which] : other;
+  if (target && !target.disabled) target.focus();
+}
+
 // syncCostFilterOptions rebuilds a select's options only when the distinct
 // (value, label) list changes (mirrors syncMetricsRepoOptions, issue #271);
 // the select DOM node itself always survives. The caller syncs the value
@@ -628,15 +655,22 @@ function renderMetricsCostPanel(sessions, board) {
   prev.type = "button";
   if (metricsCostState.page <= 0) prev.disabled = true;
   prev.addEventListener("click", () => {
+    // The repaint rebuilds the pager, replacing the focused button with a
+    // fresh node: re-focus the rebuilt counterpart when the activated one
+    // had focus (issue #985 review, metricsCostSortHeaderFocus pattern).
+    const hadFocus = typeof document !== "undefined" && document.activeElement === prev;
     metricsCostState.page = Math.max(0, metricsCostState.page - 1);
     renderMetrics();
+    if (hadFocus) metricsCostPagerFocus("prev");
   });
   const next = el("button", "metrics-cost-next", "Next →");
   next.type = "button";
   if (metricsCostState.page >= maxPage) next.disabled = true;
   next.addEventListener("click", () => {
+    const hadFocus = typeof document !== "undefined" && document.activeElement === next;
     metricsCostState.page = Math.min(maxPage, metricsCostState.page + 1);
     renderMetrics();
+    if (hadFocus) metricsCostPagerFocus("next");
   });
   const end = Math.min(start + METRICS_COST_PAGE_SIZE, n);
   pager.append(prev, el("span", "metrics-cost-indicator", `${start + 1}–${end} of ${n}`), next);
