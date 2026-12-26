@@ -12475,6 +12475,74 @@ test("metrics cost sort headers and pager keep focus across unrelated repaints (
   assert.equal(env.document.activeElement, env.document.body, "repaint with external focus leaves activeElement untouched");
 });
 
+test("metrics cost panel anchors focus in-panel when a repaint leaves the table state (issue #987 review)", async () => {
+  // A repaint that transitions the panel OUT of the table state (no rates,
+  // no costable cards, or zero rows under the filters) tears down the very
+  // sort <th> / pager buttons metricsCostFocusSnapshot records, so the
+  // snapshot has no table counterpart to restore onto. Focus must anchor
+  // within the panel instead of stranding on <body>: the Repo select while
+  // the filter bar stays visible, the panel heading otherwise.
+  const cards = [
+    metricsCostCard(101, {
+      sessions: [
+        { session_id: "s_a1", session_name: "a1", session_kind: "interactive", status: "active", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 1000000, output: 0 }, model_config: { provider: "anthropic", modelId: "claude-x" } },
+        { session_id: "s_a2", session_name: "a2", session_kind: "interactive", status: "active", updated_at: "2025-01-02T01:00:00Z", tokens: { input: 2000000, output: 0 }, model_config: { provider: "openai", modelId: "gpt-y" } },
+      ],
+    }),
+    metricsCostCard(202, { repo: "other/repo", tokens: { input: 4100000, output: 0 }, model: { provider: "openai", modelId: "gpt-y" } }),
+  ];
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+  const costTitle = () => findChildrenByClass(env.element("#metrics"), "metrics-panel-title").find((h) => h.textContent === "Estimated cost") || null;
+
+  // (a) Zero rows under the filters: costable cards remain but repo
+  // other/repo + model claude-x matches none — the bar stays visible, so
+  // focus parked on a pager button lands on the persistent Repo select.
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before the filtering repaint");
+  vm.runInContext("metricsCostState.repo = 'other/repo'; metricsCostState.model = 'anthropic/claude-x'; renderMetrics();", env.context);
+  assert.equal(costTableOf(env), null, "table torn down when zero rows match the filters");
+  assert.ok(textTree(env.element("#metrics")).includes("No costable cards match the selected filters."), "empty-filter line rendered");
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), false, "filter bar stays visible");
+  assert.equal(env.document.activeElement, costSelect(env, "metrics-cost-repo"), "focus anchors on the Repo select, not stranded on <body>");
+
+  // (b) No costable cards: the bar hides with the table, so focus parked on
+  // a sort <th> lands on the panel heading (tabIndex=-1) instead.
+  vm.runInContext("metricsCostState.repo = 'all'; metricsCostState.model = 'all'; renderMetrics();", env.context);
+  const th = costSortHeader(env, "total");
+  th.focus();
+  assert.equal(env.document.activeElement, th, "Total header focused before the teardown repaint");
+  vm.runInContext("lastMetricsBoard.cards = []; renderMetrics();", env.context);
+  assert.equal(costTableOf(env), null, "table torn down with no costable cards");
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), true, "filter bar hidden with the table");
+  const title = costTitle();
+  assert.ok(title, "cost panel heading exists");
+  assert.equal(title.tabIndex, -1, "heading is focusable without entering the tab order");
+  assert.equal(env.document.activeElement, title, "focus falls back to the panel heading, not stranded on <body>");
+
+  // (c) Cost rates unavailable: same bar-hidden teardown, focus again
+  // anchors on the heading.
+  vm.runInContext(`lastMetricsBoard.cards = ${JSON.stringify(cards)}; renderMetrics();`, env.context);
+  const prev = findChildrenByClass(env.element("#metrics"), "metrics-cost-prev")[0];
+  prev.focus();
+  assert.equal(env.document.activeElement, prev, "Prev focused before the rates teardown repaint");
+  vm.runInContext("costRatesCache = null; renderMetrics();", env.context);
+  assert.equal(costTableOf(env), null, "table torn down when rates are unavailable");
+  assert.equal(vm.runInContext("metricsCostBarEl.hidden", env.context), true, "filter bar hidden with the table");
+  assert.equal(env.document.activeElement, costTitle(), "focus falls back to the heading when rates vanish");
+
+  // Restoring rates rebuilds the table; the heading anchor is inert and
+  // focus is simply not stolen while the table returns.
+  vm.runInContext(`costRatesCache = ${JSON.stringify(metricsCostRates.cost_rates)}; renderMetrics();`, env.context);
+  assert.ok(costTableOf(env), "table re-renders once rates are available");
+});
+
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
   const cards = [];
   for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));

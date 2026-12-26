@@ -256,6 +256,7 @@ let metricsCostState = { sort: "total", dir: -1, repo: "all", model: "all", page
 // themselves are never detached, so focus and an open dropdown survive the
 // ~3s hub-event repaints.
 let metricsCostPanelEl = null;
+let metricsCostTitleEl = null; // panel heading (also the fallback focus anchor)
 let metricsCostTopEl = null;  // trend chart + totals line (rebuilt per repaint)
 let metricsCostBarEl = null;  // persistent Repo/Model filter bar
 let metricsCostBodyEl = null; // cost table + pager, or the empty-state line
@@ -269,7 +270,12 @@ const metricsCostOptionKeys = { repo: null, model: null };
 function ensureMetricsCostPanel() {
   if (metricsCostPanelEl) return;
   const panel = el("section", "metrics-panel");
-  panel.append(el("h3", "metrics-panel-title", "Estimated cost"));
+  // The heading doubles as the fallback focus anchor for repaints that
+  // transition the panel out of the table state (metricsCostTableExitFocus):
+  // tabIndex=-1 keeps it out of the tab order while remaining focusable.
+  metricsCostTitleEl = el("h3", "metrics-panel-title", "Estimated cost");
+  metricsCostTitleEl.tabIndex = -1;
+  panel.append(metricsCostTitleEl);
   metricsCostTopEl = el("div", "metrics-cost-zone");
   metricsCostBarEl = el("div", "board-filters");
   // Panel-local Repo/Model selects (not the global metrics Window/Repo
@@ -366,6 +372,23 @@ function metricsCostFocusSnapshot() {
   const col = a.getAttribute("data-col");
   if (col && cls.includes("metrics-cost-sort")) return { col };
   return null;
+}
+
+// metricsCostTableExitFocus is the fallback for a repaint that transitions
+// the panel OUT of the table state — no rates, no costable cards, or zero
+// rows under the current filters: the controls metricsCostFocusSnapshot
+// records (sort <th> / pager buttons) are being torn down with no table
+// counterpart to restore onto. Anchor focus within the panel instead of
+// letting it strand on <body>: the persistent Repo select when the filter
+// bar stays visible (zero-rows-under-filters case), otherwise the panel
+// heading (tabIndex=-1) when the bar itself is hidden with the table.
+function metricsCostTableExitFocus() {
+  if (!metricsCostPanelEl) return;
+  if (metricsCostBarEl && !metricsCostBarEl.hidden && metricsCostRepoSel) {
+    metricsCostRepoSel.focus();
+    return;
+  }
+  if (metricsCostTitleEl) metricsCostTitleEl.focus();
 }
 
 // syncCostFilterOptions rebuilds a select's options only when the distinct
@@ -528,6 +551,7 @@ function renderMetricsCostPanel(sessions, board) {
   if (!rates) {
     metricsCostTopEl.append(el("div", "metrics-line dim", "Cost rates unavailable — cost rollups hidden."));
     metricsCostBarEl.hidden = true;
+    if (focusSave) metricsCostTableExitFocus();
     return metricsCostPanelEl;
   }
   let llm = 0, compute = 0, any = false, util = null;
@@ -566,6 +590,7 @@ function renderMetricsCostPanel(sessions, board) {
   });
   if (!costable.length) {
     metricsCostBarEl.hidden = true;
+    if (focusSave) metricsCostTableExitFocus();
     return metricsCostPanelEl;
   }
 
@@ -622,6 +647,7 @@ function renderMetricsCostPanel(sessions, board) {
 
   if (!n) {
     metricsCostBodyEl.append(el("div", "metrics-line dim", "No costable cards match the selected filters."));
+    if (focusSave) metricsCostTableExitFocus();
     return metricsCostPanelEl;
   }
 
@@ -841,7 +867,11 @@ function renderMetrics() {
   // instead of being removed and re-attached — a focused <select> detached
   // from the document resets document.activeElement to <body> and closes an
   // open native dropdown, and synchronous re-attachment restores neither,
-  // so the cost panel's subtree must never leave the tree.
+  // so the cost panel's subtree must never leave the tree. The cost panel
+  // is persistent across NON-EMPTY repaints only: the zero-sessions and
+  // fetch-error states intentionally unmount it (kept empty-state/error
+  // contracts — the panel is meaningless without sessions/rates), while
+  // renderMetricsCostPanel syncs it in place on every non-empty repaint.
   const panelKids = Array.from(metricsPanelsEl.children);
   const keptCost = sessions.length > 0 && !!metricsCostPanelEl && panelKids.includes(metricsCostPanelEl);
   for (const c of panelKids) {
