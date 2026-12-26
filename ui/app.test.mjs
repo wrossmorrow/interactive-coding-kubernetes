@@ -12390,6 +12390,103 @@ test("metrics cost table clamps the page when rows shrink on a hub-event refresh
   assert.equal(vm.runInContext("metricsCostState.sort", env.context), "total", "sort state survived the repaint");
 });
 
+// ── issue #981: per-repo cost trend line chart ───────────────
+
+// Fixed-timestamp trend sessions (all costable at metricsCostRates' default
+// model rate of $3/M input tokens): a/repo has two $3 sessions (cumulative
+// $3 → $6), b/repo one $6 session.
+const metricsTrendSessions = () => [
+  { session_id: "t1", session_name: "t1", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-01T00:00:00Z", tokens: { input: 1000000, output: 0 } },
+  { session_id: "t2", session_name: "t2", session_kind: "interactive", repo: "a/repo", status: "closed", updated_at: "2025-01-03T00:00:00Z", tokens: { input: 1000000, output: 0 } },
+  { session_id: "t3", session_name: "t3", session_kind: "interactive", repo: "b/repo", status: "closed", updated_at: "2025-01-02T00:00:00Z", tokens: { input: 2000000, output: 0 } },
+];
+
+test("metrics cost trend chart renders per-repo cumulative polylines above the raw table (issue #981)", async () => {
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsTrendSessions(),
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "cost trend chart" });
+  const chart = findChildrenByClass(env.element("#metrics"), "metrics-cost-chart")[0];
+  assert.equal(chart.tagName, "SVG", "chart is an inline <svg>");
+  assert.ok(chart.getAttribute("viewBox"), "fixed viewBox for scaling");
+  assert.equal(chart.getAttribute("preserveAspectRatio"), "xMidYMid meet", "aspect-ratio preserved");
+  const lines = findChildrenByClass(chart, "metrics-cost-line");
+  assert.equal(lines.length, 2, `one polyline per repo (a/repo, b/repo), got ${lines.length}`);
+  // a/repo is the 2-point series: cumulative growth plots upward (2nd y smaller).
+  const aLine = lines.find((l) => l.getAttribute("points").trim().split(/\s+/).length === 2);
+  assert.ok(aLine, "a/repo's 2-point cumulative line present");
+  const ys = aLine.getAttribute("points").trim().split(/\s+/).map((p) => Number(p.split(",")[1]));
+  assert.ok(ys[1] < ys[0], `cumulative cost rises over time (y ${ys[0]} → ${ys[1]})`);
+  // Date-labeled x ticks.
+  assert.ok(textTree(chart).includes("2025-01-01"), `x ticks are date-labeled, got: ${textTree(chart)}`);
+  // Per-repo legend.
+  const legend = findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0];
+  assert.ok(legend, "legend renders");
+  assert.ok(textTree(legend).includes("a/repo") && textTree(legend).includes("b/repo"), `legend lists both repos, got: ${textTree(legend)}`);
+  // Chart sits ABOVE the raw per-card table inside the Estimated cost panel.
+  const panel = findChildrenByClass(env.element("#metrics"), "metrics-panel")[3];
+  assert.ok(textTree(panel).includes("Estimated cost"), `cost panel last, got: ${textTree(panel)}`);
+  const trendIdx = panel.children.indexOf(findChildrenByClass(env.element("#metrics"), "metrics-cost-trend")[0]);
+  const tableIdx = panel.children.indexOf(costTableOf(env));
+  assert.ok(trendIdx >= 0 && tableIdx >= 0 && trendIdx < tableIdx, `chart above table (trend@${trendIdx} < table@${tableIdx})`);
+});
+
+test("metrics cost trend chart respects the Window/Repo filters (issue #981)", async () => {
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsTrendSessions(),
+    boardResponse: metricsCostBoard([metricsCostCard(11, { repo: "a/repo" })]),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length === 1, { what: "cost trend chart" });
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-line").length, 2, "both repos plotted initially");
+
+  // Repo filter narrows to b/repo: one line, legend drops a/repo.
+  const repoSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-repo")[0];
+  repoSel.value = "b/repo";
+  repoSel._fire("change", { target: repoSel });
+  await waitFor(() => findChildrenByClass(env.element("#metrics"), "metrics-cost-line").length === 1, { what: "repo-filtered trend" });
+  const legend = textTree(findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0]);
+  assert.ok(legend.includes("b/repo") && !legend.includes("a/repo"), `legend scoped to the filtered repo, got: ${legend}`);
+
+  // Window 24h drops every fixed 2025-01-* session: no chart at all.
+  const winSel = findChildrenByClass(env.element("#metrics"), "metrics-filter-window")[0];
+  winSel.value = "24h";
+  winSel._fire("change", { target: winSel });
+  await waitFor(() => textTree(env.element("#metrics")).includes("metrics — 0 of 3 sessions"), { what: "window re-render" });
+  assert.equal(findChildrenByClass(env.element("#metrics"), "metrics-cost-chart").length, 0, "chart absent when the window drops every costable session");
+});
+
+test("metrics cost trend chart fails closed without rates or costable sessions (issue #981)", async () => {
+  // Rates unavailable (default cost-rates stub returns a null table): no chart.
+  const noRates = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsTrendSessions(),
+    boardResponse: metricsCostBoard([metricsCostCard(11)]),
+  });
+  await waitFor(() => textTree(noRates.element("#metrics")).includes("Estimated cost"), { what: "estimated cost panel" });
+  assert.ok(textTree(noRates.element("#metrics")).includes("Cost rates unavailable"), "rates-unavailable placeholder");
+  assert.equal(findChildrenByClass(noRates.element("#metrics"), "metrics-cost-chart").length, 0, "no chart when rates are unavailable");
+
+  // Rates resolve but no session in the filtered set carries costable
+  // telemetry (no tokens, no resource summary, no reservation): no chart,
+  // only the dim placeholder (issue #891 pattern).
+  const plain = (id, iso) => ({ session_id: id, session_name: id, session_kind: "review", repo: "owner/repo", status: "closed", updated_at: iso, tokens: {} });
+  const flat = await bootApp({
+    storedView: "metrics",
+    sessionsList: [plain("p1", "2025-01-01T00:00:00Z"), plain("p2", "2025-01-02T00:00:00Z")],
+    boardResponse: metricsFunnelBoard,
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => textTree(flat.element("#metrics")).includes("Estimated cost"), { what: "estimated cost panel" });
+  const text = textTree(flat.element("#metrics"));
+  assert.ok(text.includes("No costable session telemetry in the selected view."), `dim placeholder, got: ${text}`);
+  assert.equal(findChildrenByClass(flat.element("#metrics"), "metrics-cost-chart").length, 0, "no chart without costable sessions");
+});
+
 test("metrics view window + repo filters re-aggregate in place and persist", async () => {
   const env = await bootApp({
     storedView: "metrics",
