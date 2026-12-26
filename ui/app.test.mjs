@@ -143,6 +143,24 @@ class FakeElement {
     this.parentNode = null;
     this._detached = true;
   }
+  // Real-DOM fidelity (issue #985): insertBefore(node, ref) moves node in
+  // before ref (appending when ref is null or not a child), mirroring the
+  // browser so the metrics panels rebuild can position rebuilt panels ahead
+  // of the persistent cost panel.
+  insertBefore(node, ref) {
+    if (node instanceof FakeElement) {
+      if (node.parentNode instanceof FakeElement) {
+        const old = node.parentNode.children.indexOf(node);
+        if (old >= 0) node.parentNode.children.splice(old, 1);
+      }
+      node.parentNode = this; node._detached = false;
+      const i = ref ? this.children.indexOf(ref) : -1;
+      if (ref && i >= 0) this.children.splice(i, 0, node);
+      else this.children.push(node);
+    } else {
+      this.children.push({ text: String(node) });
+    }
+  }
   replaceChildren(...nodes) {
     for (const c of this.children) if (c instanceof FakeElement) c._detached = true;
     this.children = [];
@@ -12434,6 +12452,25 @@ test("metrics cost table sort headers activate via Enter/Space and expose aria-s
   // Non-activation keys leave the sort untouched.
   costSortHeader(env, "compute")._fire("keydown", { key: "a", preventDefault() {} });
   assert.equal(costSortHeader(env, "compute").getAttribute("aria-sort"), "ascending", "unrelated key is inert");
+
+  // Sort-header focus survives keyboard activation (issue #985 review,
+  // cardDetailFocusRestore pattern from issue #357): the repaint rebuilds
+  // the thead and replaces the focused <th> with a fresh node; the toggle
+  // must re-focus the rebuilt header instead of stranding focus on <body>.
+  const total = costSortHeader(env, "total");
+  total.focus();
+  assert.equal(env.document.activeElement, total, "header focused before activation");
+  total._fire("keydown", { key: "Enter", preventDefault() {} });
+  const totalRebuilt = costSortHeader(env, "total");
+  assert.ok(totalRebuilt && totalRebuilt !== total, "the repaint rebuilt the header row");
+  assert.equal(env.document.activeElement, totalRebuilt, "focus lands on the rebuilt header, not stranded on <body>");
+  assert.equal(totalRebuilt.getAttribute("aria-sort"), "descending", "Enter on an inactive column sorted it descending");
+  assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#101", "owner/repo#303"], "Total desc after activating the Total header");
+
+  // Mouse-style activation on an unfocused header does not steal focus.
+  env.document.activeElement = env.document.body;
+  costSortHeader(env, "llm").click();
+  assert.equal(env.document.activeElement, env.document.body, "unfocused click activation leaves activeElement untouched");
 });
 
 test("metrics cost table filter selects survive repaints with the same DOM node (issue #985)", async () => {
@@ -12455,8 +12492,27 @@ test("metrics cost table filter selects survive repaints with the same DOM node 
   const repoOptions = repoSel.children.filter((c) => c instanceof FakeElement);
   assert.equal(repoOptions.length, 3, "All repos + two repo options");
 
-  // A filter repaint (change event) re-attaches the SAME select DOM nodes
-  // (issue #338/#271 chrome pattern) instead of rebuilding them.
+  // The cost panel is persistent (issue #985): renderMetrics() never removes
+  // it from the document. A focused <select> detached from the document
+  // resets document.activeElement to <body> and closes an open native
+  // dropdown, and re-attaching the same nodes synchronously restores
+  // neither — and the fake DOM cannot observe focus loss on its own
+  // (activeElement is never reset on removal), so count detachments of the
+  // persistent panel node directly (both the textContent-clear and remove()
+  // paths set _detached).
+  const panel = vm.runInContext("metricsCostPanelEl", env.context);
+  assert.ok(panel, "cost panel is a persistent module-level node");
+  let panelDetaches = 0;
+  let panelDetached = false;
+  Object.defineProperty(panel, "_detached", {
+    configurable: true,
+    get: () => panelDetached,
+    set: (v) => { if (v === true && !panelDetached) panelDetaches++; panelDetached = v; },
+  });
+
+  // A filter repaint (change event) keeps the SAME select DOM nodes in the
+  // tree (issue #338/#271 chrome pattern) instead of rebuilding them.
+  repoSel.focus();
   repoSel.value = "owner/repo";
   repoSel._fire("change", { target: repoSel });
   const repoSel2 = costSelect(env, "metrics-cost-repo");
@@ -12464,11 +12520,14 @@ test("metrics cost table filter selects survive repaints with the same DOM node 
   assert.equal(repoSel2, repoSel, "repo select node survives the filter repaint");
   assert.equal(modelSel2, modelSel, "model select node survives the filter repaint");
   assert.equal(repoSel2.value, "owner/repo", "selection syncs after repaint");
-  assert.ok(repoSel2.isConnected, "re-attached select is connected");
+  assert.ok(repoSel2.isConnected, "select stays connected across the filter repaint");
   assert.deepEqual(repoSel2.children, repoOptions, "option list is not rebuilt when the value set is unchanged");
+  assert.equal(panelDetaches, 0, "cost panel subtree is never removed from the document by the filter repaint");
+  assert.equal(env.document.activeElement, repoSel, "the focused select keeps focus across the filter repaint");
 
   // A hub-event-style debounced refresh also preserves the select node and
-  // the selection (the pre-#985 repaint tore the dropdown down mid-interaction).
+  // the selection without ever detaching the panel (the pre-#985 repaint
+  // tore the dropdown down mid-interaction).
   const before = countSessionsGets(env);
   env.fireHubEvent({ type: "board_updated", at: "2025-01-04T00:00:10Z" });
   await waitFor(() => countSessionsGets(env) > before, { timeoutMs: 500, what: "debounced metrics refetch" });
@@ -12476,6 +12535,8 @@ test("metrics cost table filter selects survive repaints with the same DOM node 
   const repoSel3 = costSelect(env, "metrics-cost-repo");
   assert.equal(repoSel3, repoSel, "repo select node survives the hub-event repaint");
   assert.equal(repoSel3.value, "owner/repo", "selection survives the hub-event repaint");
+  assert.equal(panelDetaches, 0, "cost panel subtree is never removed from the document by the hub-event repaint");
+  assert.equal(env.document.activeElement, repoSel, "the focused select keeps focus across the hub-event repaint");
   assert.deepEqual(costTableRows(env), ["owner/repo#101"], "filter still applies after the repaint");
 });
 
@@ -12515,11 +12576,13 @@ test("metrics cost trend chart renders per-repo cumulative polylines above the r
   const legend = findChildrenByClass(env.element("#metrics"), "metrics-cost-legend")[0];
   assert.ok(legend, "legend renders");
   assert.ok(textTree(legend).includes("a/repo") && textTree(legend).includes("b/repo"), `legend lists both repos, got: ${textTree(legend)}`);
-  // Chart sits ABOVE the raw per-card table inside the Estimated cost panel.
+  // Chart sits ABOVE the raw per-card table inside the Estimated cost panel
+  // (the persistent cost panel wraps them in dynamic zones — issue #985 —
+  // so compare the zones' positions within the panel).
   const panel = findChildrenByClass(env.element("#metrics"), "metrics-panel")[3];
   assert.ok(textTree(panel).includes("Estimated cost"), `cost panel last, got: ${textTree(panel)}`);
-  const trendIdx = panel.children.indexOf(findChildrenByClass(env.element("#metrics"), "metrics-cost-trend")[0]);
-  const tableIdx = panel.children.indexOf(costTableOf(env));
+  const trendIdx = panel.children.indexOf(findChildrenByClass(env.element("#metrics"), "metrics-cost-trend")[0].parentNode);
+  const tableIdx = panel.children.indexOf(costTableOf(env).parentNode);
   assert.ok(trendIdx >= 0 && tableIdx >= 0 && trendIdx < tableIdx, `chart above table (trend@${trendIdx} < table@${tableIdx})`);
 });
 
