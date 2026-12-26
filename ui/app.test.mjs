@@ -12234,7 +12234,7 @@ test("metrics Estimated cost panel renders after the Factory funnel (issue #980)
   assert.ok(panels[3].includes("Estimated cost"), `cost panel last, got: ${panels.join(" | ")}`);
 });
 
-test("metrics cost table sorts by LLM $/Compute $/Date on header click and toggles direction (issue #980)", async () => {
+test("metrics cost table sorts by Total/LLM $/Compute $/Date on header click and toggles direction (issue #980)", async () => {
   // #101: $3 LLM (1M input), session 2025-01-01; #202: $12.3 LLM (4.1M
   // input), session 2025-01-03; #303: $0.1 compute bill (1 core × $0.1/h ×
   // 1h), session 2025-01-02.
@@ -12256,6 +12256,13 @@ test("metrics cost table sorts by LLM $/Compute $/Date on header click and toggl
 
   // Default: Total descending — $12.30, $3.00, $0.10.
   assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#101", "owner/repo#303"], "default Total-desc ordering");
+
+  // Click the active Total column again: direction flips to ascending, and a
+  // second click restores descending.
+  costSortHeader(env, "total").click();
+  assert.deepEqual(costTableRows(env), ["owner/repo#303", "owner/repo#101", "owner/repo#202"], "Total asc ordering after toggle");
+  costSortHeader(env, "total").click();
+  assert.deepEqual(costTableRows(env), ["owner/repo#202", "owner/repo#101", "owner/repo#303"], "Total desc ordering restored");
 
   // Sort by Compute $ desc: the $0.10 compute card leads.
   costSortHeader(env, "compute").click();
