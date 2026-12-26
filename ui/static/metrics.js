@@ -346,6 +346,28 @@ function metricsCostPagerFocus(which) {
   if (target && !target.disabled) target.focus();
 }
 
+// metricsCostFocusSnapshot records what (if anything) currently holds focus
+// inside the cost panel — a [data-col] sort <th> or a Prev/Next pager button
+// — BEFORE renderMetricsCostPanel clears and rebuilds those zones. The
+// per-gesture hadFocus capture in the click handlers only covers
+// activation-driven repaints; hub-event refreshes (scheduleMetricsRefresh on
+// board_updated / session_updated) repaint on the same ~3s cadence, and a
+// keyboard user parked on a sort <th> or pager button would otherwise have
+// the focused node detached and document.activeElement reset to <body>.
+// renderMetricsCostPanel re-asserts focus from this snapshot on every
+// repaint, activation or not.
+function metricsCostFocusSnapshot() {
+  if (typeof document === "undefined") return null;
+  const a = document.activeElement;
+  if (!a || typeof a.getAttribute !== "function") return null;
+  const cls = String(a.className || "").split(/\s+/);
+  if (cls.includes("metrics-cost-prev")) return { which: "prev" };
+  if (cls.includes("metrics-cost-next")) return { which: "next" };
+  const col = a.getAttribute("data-col");
+  if (col && cls.includes("metrics-cost-sort")) return { col };
+  return null;
+}
+
 // syncCostFilterOptions rebuilds a select's options only when the distinct
 // (value, label) list changes (mirrors syncMetricsRepoOptions, issue #271);
 // the select DOM node itself always survives. The caller syncs the value
@@ -495,6 +517,11 @@ function renderMetricsCostTrend(sessions, rates) {
 // bar and selects are never detached from the document.
 function renderMetricsCostPanel(sessions, board) {
   ensureMetricsCostPanel();
+  // Snapshot focus before the zones are cleared: the thead and pager are
+  // rebuilt from scratch on every repaint (hub-event refreshes included),
+  // so a focused sort <th> / pager button must be re-asserted after the
+  // rebuild or focus strands on <body>.
+  const focusSave = metricsCostFocusSnapshot();
   metricsCostTopEl.textContent = "";
   metricsCostBodyEl.textContent = "";
   const rates = costRatesCache;
@@ -618,13 +645,10 @@ function renderMetricsCostPanel(sessions, board) {
       else { metricsCostState.sort = col; metricsCostState.dir = -1; }
       metricsCostState.page = 0;
       // The repaint rebuilds the thead, replacing the focused <th> with a
-      // fresh node (which would strand focus on <body>). Re-focus the
-      // rebuilt header carrying the same data-col when the activated one
-      // had focus — the keyboard-activation path (issue #985 review,
-      // cardDetailFocusRestore pattern from issue #357).
-      const hadFocus = typeof document !== "undefined" && document.activeElement === th;
+      // fresh node. renderMetricsCostPanel's focus snapshot re-focuses the
+      // rebuilt header carrying the same data-col on every repaint
+      // (issue #985 review, cardDetailFocusRestore pattern from #357).
       renderMetrics();
-      if (hadFocus) metricsCostSortHeaderFocus(col);
     };
     th.addEventListener("click", toggleSort);
     th.addEventListener("keydown", (e) => {
@@ -655,26 +679,30 @@ function renderMetricsCostPanel(sessions, board) {
   prev.type = "button";
   if (metricsCostState.page <= 0) prev.disabled = true;
   prev.addEventListener("click", () => {
-    // The repaint rebuilds the pager, replacing the focused button with a
-    // fresh node: re-focus the rebuilt counterpart when the activated one
-    // had focus (issue #985 review, metricsCostSortHeaderFocus pattern).
-    const hadFocus = typeof document !== "undefined" && document.activeElement === prev;
+    // The repaint rebuilds the pager; the focus snapshot taken at the top
+    // of renderMetricsCostPanel re-focuses the rebuilt Prev (falling back to
+    // the enabled sibling at a page boundary) — no per-handler capture
+    // needed (issue #985 review).
     metricsCostState.page = Math.max(0, metricsCostState.page - 1);
     renderMetrics();
-    if (hadFocus) metricsCostPagerFocus("prev");
   });
   const next = el("button", "metrics-cost-next", "Next →");
   next.type = "button";
   if (metricsCostState.page >= maxPage) next.disabled = true;
   next.addEventListener("click", () => {
-    const hadFocus = typeof document !== "undefined" && document.activeElement === next;
     metricsCostState.page = Math.min(maxPage, metricsCostState.page + 1);
     renderMetrics();
-    if (hadFocus) metricsCostPagerFocus("next");
   });
   const end = Math.min(start + METRICS_COST_PAGE_SIZE, n);
   pager.append(prev, el("span", "metrics-cost-indicator", `${start + 1}–${end} of ${n}`), next);
   metricsCostBodyEl.append(pager);
+  // Re-assert focus onto the rebuilt sort <th> / pager button whenever the
+  // repaint detached the focused node — including hub-event refreshes that
+  // are unrelated to any activation gesture (issue #985 review).
+  if (focusSave) {
+    if (focusSave.col) metricsCostSortHeaderFocus(focusSave.col);
+    else metricsCostPagerFocus(focusSave.which);
+  }
   return metricsCostPanelEl;
 }
 

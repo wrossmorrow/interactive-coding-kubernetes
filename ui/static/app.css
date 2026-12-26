@@ -1077,6 +1077,12 @@ button.release-chip { cursor: pointer; background: transparent; font-family: inh
    so wrapping them (around the persistent filter bar) preserves the panel's
    8px gap rhythm. */
 .metrics-cost-zone { display: flex; flex-direction: column; gap: 8px; }
+/* The persistent cost filter bar is hidden via .hidden in the
+   cost-rates-unavailable / no-costable-cards states, but the author
+   .board-filters display:flex rule above overrides the UA [hidden] rule —
+   same cascade gotcha as .mini-btn.icon-btn[hidden], so pair it with an
+   explicit [hidden] rule. */
+.board-filters[hidden] { display: none; }
 .metrics-cost-pager { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 /* Cost trend chart (issue #981): inline SVG line chart above the cost table. */
 .metrics-cost-trend { margin: 4px 0 8px; }

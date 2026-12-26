@@ -12431,6 +12431,50 @@ test("metrics cost pager keeps keyboard focus across repaints (issue #985 review
   assert.equal(env.document.activeElement, env.document.body, "unfocused click activation leaves activeElement untouched");
 });
 
+test("metrics cost sort headers and pager keep focus across unrelated repaints (issue #985 review)", async () => {
+  // The per-gesture hadFocus capture only covers activation-driven repaints.
+  // An unrelated hub-event refresh (scheduleMetricsRefresh on board_updated /
+  // session_updated) rebuilds the thead and pager too, so focus parked on a
+  // sort <th> or Prev/Next must survive via the render-path snapshot
+  // (metricsCostFocusSnapshot), not just the click handlers.
+  const cards = [];
+  for (let i = 1; i <= 60; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
+  const env = await bootApp({
+    storedView: "metrics",
+    sessionsList: metricsFixtureSessions(),
+    boardResponse: metricsCostBoard(cards),
+    costRatesResponse: metricsCostRates,
+  });
+  await waitFor(() => costTableOf(env), { what: "cost table" });
+
+  // Focus parked on a pager button when an unrelated repaint lands: the
+  // rebuilt pager replaces the focused node, but focus must land on the
+  // rebuilt Next rather than stranding on <body>.
+  const next = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  next.focus();
+  assert.equal(env.document.activeElement, next, "Next focused before repaint");
+  vm.runInContext("renderMetrics();", env.context); // unrelated repaint, no click
+  const nextAfter = findChildrenByClass(env.element("#metrics"), "metrics-cost-next")[0];
+  assert.ok(nextAfter && nextAfter !== next, "the repaint rebuilt the pager buttons");
+  assert.equal(costIndicator(env), "1–25 of 60", "repaint did not page or mutate state");
+  assert.equal(env.document.activeElement, nextAfter, "focus restored to the rebuilt Next, not stranded on <body>");
+
+  // Focus parked on a sort <th> when an unrelated repaint lands.
+  const th = costSortHeader(env, "llm");
+  th.focus();
+  assert.equal(env.document.activeElement, th, "LLM $ header focused before repaint");
+  vm.runInContext("renderMetrics();", env.context);
+  const thAfter = costSortHeader(env, "llm");
+  assert.ok(thAfter && thAfter !== th, "the repaint rebuilt the thead");
+  assert.equal(env.document.activeElement, thAfter, "focus restored to the rebuilt LLM $ header");
+  assert.equal(vm.runInContext("metricsCostState.sort", env.context), "total", "repaint did not change the sort state");
+
+  // A repaint while focus sits outside the cost panel does not steal focus.
+  env.document.activeElement = env.document.body;
+  vm.runInContext("renderMetrics();", env.context);
+  assert.equal(env.document.activeElement, env.document.body, "repaint with external focus leaves activeElement untouched");
+});
+
 test("metrics cost table clamps the page when rows shrink on a hub-event refresh (issue #980)", async () => {
   const cards = [];
   for (let i = 1; i <= 30; i++) cards.push(metricsCostCard(100 + i, { tokens: { input: 100000, output: 0 } }));
