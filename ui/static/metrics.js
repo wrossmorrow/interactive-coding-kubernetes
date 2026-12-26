@@ -67,9 +67,9 @@ const fmtSecs = (n) => n == null ? "?" : String(Math.round(n * 10) / 10) + "s";
 
 // Session run time (issue #996): ended_at → started_at, with updated_at only
 // as a last-resort fallback for legacy sessions that carry no run-time field.
-// Prefer updated_at and hub-side backfills/archival touches stamp old
-// sessions with the backfill timestamp, which shifts cost-trend points and
-// window filters onto the backfill date.
+// Previously preferred updated_at — hub-side backfills/archival touches
+// stamp old sessions with the backfill timestamp, which shifted cost-trend
+// points and window filters onto the backfill date (issue #996).
 function metricsSessionTime(s) { return Date.parse((s && (s.ended_at || s.started_at || s.updated_at)) || "") || 0; }
 
 // Window (over ended_at/started_at, updated_at fallback — metricsSessionTime) + repo filter over the raw session list.
